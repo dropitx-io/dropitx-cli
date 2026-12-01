@@ -11,7 +11,7 @@ dropitx-cli/
 │   ├── http.ts           fetch with timeout, "Network error: ..." mapping, FastAPI detail extraction
 │   ├── uploader.ts       /api/cli/upload (multipart) and /api/cli/upload/text (urlencoded)
 │   ├── v1-client.ts      /api/v1/documents* CRUD + revisions, Bearer auth, error mapping
-│   ├── mcp-server.ts     8 MCP tools over stdio (@modelcontextprotocol/sdk)
+│   ├── mcp-server.ts     10 MCP tools over stdio (@modelcontextprotocol/sdk)
 │   ├── output.ts         upload result block, column tables, key masking, ANSI colors
 │   ├── prompt.ts         hidden password prompt (/dev/tty), confirmation loop, y/N line prompt
 │   ├── qr.ts             terminal QR and PNG QR (qrcode)
@@ -74,7 +74,7 @@ closed-port URL for network-failure cases, and an in-memory `CliIO`.
 | config | env > file > default precedence, trailing-slash stripping, Python-written config files, corrupt files |
 | uploader | multipart and urlencoded field names, `X-API-Key`, option omission, HTTP/network errors, stdin |
 | v1-client | Bearer auth, missing-key guard, 401/404/410/other mapping, content-length and empty-update guards, paths and query params |
-| mcp-server | 8 tool names, Python-equivalent input schemas, result shapes, list truncation, isError for every tool, no stdout writes |
+| mcp-server | 10 tool names, Python-equivalent input schemas, result shapes, list truncation, isError for every tool, no stdout writes |
 | cli | help/version, bare pipe upload, password prompt, multi-file table, missing paths, config actions, qr |
 | skill-install | fresh install, no-overwrite, `--force` confirm/abort |
 | find-latest-plan | plan.md vs phase files, html vs md twins, docs/plans, script exit codes |

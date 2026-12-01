@@ -38,7 +38,7 @@ DropItX CLI (`dropitx`) is a Node.js command-line client for the DropItX file-sh
 - **Image QR codes:** PNG via `--qr-file` / `qr -o`, built in
 
 ### Agent Integration
-- **MCP server:** `npx -y dropitx mcp` exposes publish_page, update_page, get_page, list_pages, delete_page, list_revisions, get_revision, restore_revision
+- **MCP server:** `npx -y dropitx mcp` exposes publish_page, update_page, get_page, list_pages, delete_page, list_revisions, get_revision, restore_revision, list_comments, add_comment
 - **Claude Code skill:** `dropitx skill install` installs `drop-plan`
 
 ### Configuration
