@@ -35,7 +35,7 @@ describe("help and version", () => {
     const io = await fakeIO();
     expect(await run(["--help"], io)).toBe(0);
     expect(io.stdout()).toContain("DropItX");
-    for (const cmd of ["upload", "text", "config", "qr", "mcp", "skill"]) expect(io.stdout()).toMatch(new RegExp(`\\n\\s+${cmd}\\b`));
+    for (const cmd of ["upload", "text", "config", "qr", "mcp", "skill", "comments"]) expect(io.stdout()).toMatch(new RegExp(`\\n\\s+${cmd}\\b`));
   });
 
   it("--version prints the package version", async () => {
@@ -268,5 +268,58 @@ describe("help layout", () => {
     const io = await fakeIO();
     expect(await run(["mcp", "--help"], io)).toBe(0);
     expect(io.stdout()).toContain("npx -y dropitx mcp");
+  });
+});
+
+describe("comments", () => {
+  const COMMENT = {
+    id: "c1",
+    share_slug: "abc123",
+    author_name: "claude-code",
+    content: "looks good",
+    created_at: "2026-01-03T00:00:00Z",
+    user_id: "u1",
+    parent_id: null,
+    verified: true,
+  };
+  let api: Stub;
+  beforeEach(async () => {
+    api = await startStub((req) =>
+      req.method === "GET"
+        ? { status: 200, json: { comments: [COMMENT, { ...COMMENT, id: "c2", author_name: "Anon", verified: false, user_id: null }], total: 2, page: 1, per_page: 20 } }
+        : { status: 200, json: COMMENT },
+    );
+    process.env.DROPITX_API_URL = api.url;
+    process.env.DROPITX_API_KEY = "shk_test";
+  });
+  afterEach(() => api.close());
+
+  it("comments list prints each comment with its author and whether it is verified", async () => {
+    const io = await fakeIO();
+    expect(await run(["comments", "list", "abc123", "--since", "2026-01-02T00:00:00Z", "--password", "pw"], io)).toBe(0);
+    expect(api.requests[0].path).toBe("/api/shares/abc123/comments");
+    expect(new URLSearchParams(api.requests[0].search).get("since")).toBe("2026-01-02T00:00:00Z");
+    expect(api.requests[0].headers["x-share-password"]).toBe("pw");
+    expect(io.stdout()).toContain("c1");
+    expect(io.stdout()).toContain("claude-code (verified)");
+    expect(io.stdout()).toContain("Anon (unverified)");
+    expect(io.stdout()).toContain("looks good");
+  });
+
+  it("comments add posts the text and --reply-to as parent_id", async () => {
+    const io = await fakeIO();
+    expect(await run(["comments", "add", "abc123", "looks good", "--reply-to", "c0"], io)).toBe(0);
+    expect(api.requests[0].method).toBe("POST");
+    expect(JSON.parse(api.requests[0].body.toString("utf8"))).toEqual({ content: "looks good", parent_id: "c0" });
+    expect(io.stdout()).toContain("c1");
+  });
+
+  it("exits 1 with the API message when the call fails", async () => {
+    await api.close();
+    api = await startStub(() => ({ status: 404, json: { detail: "Share not found" } }));
+    process.env.DROPITX_API_URL = api.url;
+    const io = await fakeIO();
+    expect(await run(["comments", "list", "nope"], io)).toBe(1);
+    expect(io.stderr()).toContain("Not found: Share not found");
   });
 });

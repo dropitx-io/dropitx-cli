@@ -125,7 +125,7 @@ Any MCP client that launches stdio servers works:
 }
 ```
 
-See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the eight tools.
+See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the ten tools, including `list_comments` and `add_comment`.
 
 ## Commands
 
@@ -179,6 +179,15 @@ Usage: dropitx qr [options] <url>
 Options:
   -o, --output <path>  Save the QR code image to a file instead of printing it
 ```
+
+### `dropitx comments`
+
+```
+Usage: dropitx comments list <slug> [--since <timestamp>] [--password <password>]
+       dropitx comments add <slug> <text> [--reply-to <id>] [--password <password>]
+```
+
+Needs an API key. Comments are signed by the key's name.
 
 ### `dropitx mcp`
 

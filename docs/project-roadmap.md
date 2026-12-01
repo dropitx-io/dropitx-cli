@@ -7,7 +7,7 @@
 - Password protection (hidden prompt), expiration, burn-after-reading, custom slug
 - Terminal QR codes and PNG QR files (built in, no extras)
 - Config management (API key, URL) with env override
-- MCP stdio server with 8 page tools for AI agents (`npx -y dropitx mcp`)
+- MCP stdio server with 10 page tools for AI agents (`npx -y dropitx mcp`)
 - `drop-plan` Claude Code skill, installed with `dropitx skill install`
 - **Runtime:** Node.js >= 20, published to npm as `dropitx` (replaces the never-published Python package)
 - **Tests:** vitest, network-free (local HTTP stubs), run in CI on Node 20 and 22

@@ -56,13 +56,15 @@ set-key` hint.
 | `listDocuments` | `GET /api/v1/documents?page=&limit=` |
 | `updateDocument` | `PATCH /api/v1/documents/{slug}` (only provided fields; empty -> 400 locally) |
 | `deleteDocument` | `DELETE /api/v1/documents/{slug}` |
-| `listRevisions` | `GET /api/v1/documents/{slug}/revisions?page=&limit=` |
+| `listRevisions` | `GET /api/v1/documents/{slug}/revisions?page=&limit=&since=` |
+| `listComments` | `GET /api/shares/{slug}/comments?since=&page=&per_page=` (`X-Share-Password` optional) |
+| `addComment` | `POST /api/shares/{slug}/comments` |
 | `getRevision` | `GET /api/v1/documents/{slug}/revisions/{n}` |
 | `restoreRevision` | `POST /api/v1/documents/{slug}/revisions/{n}/restore` |
 
 Errors map to `V1ClientError(status, message)`: 401 -> `Invalid or missing API
 key (...)`, 404 -> `Not found: ...`, 410 -> `Document has expired: ...`, other
--> `API error (<status>): ...`, transport failure -> status 0 `Network error: ...`.
+-> `API error (<status>): ...`, 409 `revision_conflict` -> `Page changed since you read it (now revision N): re-read and merge.`, 401 about the share password (comment routes) -> the API's message plus a password hint, transport failure -> status 0 `Network error: ...`.
 Content over 5,000,000 characters is rejected locally.
 
 ## MCP Server
@@ -70,9 +72,12 @@ Content over 5,000,000 characters is rejected locally.
 - SDK: `@modelcontextprotocol/sdk` 1.x `McpServer` + `StdioServerTransport`;
   input schemas are zod shapes.
 - Tools: `publish_page`, `update_page`, `get_page`, `list_pages`,
-  `delete_page`, `list_revisions`, `get_revision`, `restore_revision`. Names,
-  descriptions, parameter names, types, nullability and defaults match the
-  earlier Python (FastMCP) server.
+  `delete_page`, `list_revisions`, `get_revision`, `restore_revision`,
+  `list_comments`, `add_comment`. The first eight keep the names, parameter
+  names, types and defaults of the earlier Python (FastMCP) server; later
+  additions are optional parameters only (`expected_revision`, `since`).
+  Tools that return page text or comments carry the untrusted-content notice
+  in their description.
 - Results: one text block with 2-space JSON; `list_pages` returns one block per
   page plus `structuredContent: {result: [...]}`. List results carry 200-char
   `content_preview` and `content_size` instead of full content.

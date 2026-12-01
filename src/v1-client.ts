@@ -31,6 +31,13 @@ export interface DocumentResult {
   created_at: string;
   updated_at: string;
   expires_at: string | null;
+  /** Number of the current content (G5); undefined until the API sends it. Pass it back as `expected_revision`. */
+  revision?: number;
+  /** Who wrote the current content: `{user_id, key_id, key_name}` (G7). */
+  updated_by?: JsonObject;
+  /** Comment activity on the single-document GET (G8). */
+  comment_count?: number;
+  last_comment_at?: string | null;
   /** Not part of the API response; built from the frontend URL and slug. */
   url: string;
 }
@@ -41,6 +48,14 @@ export function toDocumentResult(data: JsonObject): DocumentResult {
   const str = (v: unknown) => (v === undefined || v === null ? "" : String(v));
   const optStr = (v: unknown) => (typeof v === "string" ? v : null);
   const slug = str(data.slug);
+  const isObject = (v: unknown): v is JsonObject => typeof v === "object" && v !== null && !Array.isArray(v);
+  const activity: Partial<DocumentResult> = {};
+  if (typeof data.revision === "number") activity.revision = data.revision;
+  if (isObject(data.updated_by)) activity.updated_by = data.updated_by;
+  if (typeof data.comment_count === "number") activity.comment_count = data.comment_count;
+  if (typeof data.last_comment_at === "string" || data.last_comment_at === null) {
+    activity.last_comment_at = data.last_comment_at;
+  }
   return {
     id: str(data.id),
     slug,
@@ -53,6 +68,7 @@ export function toDocumentResult(data: JsonObject): DocumentResult {
     updated_at: str(data.updated_at),
     expires_at: optStr(data.expires_at),
     url: slug ? `${getFrontendUrl()}/s/${slug}` : "",
+    ...activity,
   };
 }
 
@@ -68,9 +84,27 @@ function authHeader(): Record<string, string> {
   return { Authorization: `Bearer ${key}` };
 }
 
+/** The `current_revision` of a G5 conflict body (`{"code": "revision_conflict", ...}`), or undefined. */
+function revisionConflict(detail: string): number | undefined {
+  try {
+    const body: unknown = JSON.parse(detail);
+    if (body && typeof body === "object" && (body as JsonObject).code === "revision_conflict") {
+      const current = (body as JsonObject).current_revision;
+      return typeof current === "number" ? current : undefined;
+    }
+  } catch {
+    // plain-text detail: not a conflict body
+  }
+  return undefined;
+}
+
 async function errorFor(resp: Response): Promise<V1ClientError> {
   const status = resp.status;
   const detail = await errorDetail(resp);
+  if (status === 401 && /password/i.test(detail)) {
+    // Comment routes answer 401 for the share password, which is not an API-key problem.
+    return new V1ClientError(status, `${detail}: pass the page password (the share password, not the API key).`);
+  }
   if (status === 401) {
     return new V1ClientError(
       status,
@@ -78,6 +112,12 @@ async function errorFor(resp: Response): Promise<V1ClientError> {
     );
   }
   if (status === 404) return new V1ClientError(status, `Not found: ${detail}`);
+  if (status === 409) {
+    const current = revisionConflict(detail);
+    if (current !== undefined) {
+      return new V1ClientError(status, `Page changed since you read it (now revision ${current}): re-read and merge.`);
+    }
+  }
   if (status === 410) return new V1ClientError(status, `Document has expired: ${detail}`);
   return new V1ClientError(status, `API error (${status}): ${detail}`);
 }
@@ -85,11 +125,17 @@ async function errorFor(resp: Response): Promise<V1ClientError> {
 async function call(
   method: string,
   path: string,
-  opts: { json?: JsonObject; query?: Record<string, number> } = {},
+  opts: {
+    json?: JsonObject;
+    query?: Record<string, string | number>;
+    headers?: Record<string, string>;
+    /** Path prefix after the API URL; the comment routes live outside /api/v1. */
+    base?: string;
+  } = {},
 ): Promise<unknown> {
-  const headers = authHeader();
-  let url = `${getApiUrl()}/api/v1${path}`;
-  if (opts.query) {
+  const headers = { ...authHeader(), ...opts.headers };
+  let url = `${getApiUrl()}${opts.base ?? "/api/v1"}${path}`;
+  if (opts.query && Object.keys(opts.query).length > 0) {
     url += `?${new URLSearchParams(Object.entries(opts.query).map(([k, v]) => [k, String(v)]))}`;
   }
   const init: RequestInit = { method, headers };
@@ -153,6 +199,8 @@ export interface UpdateOptions {
   filename?: string | null;
   title?: string | null;
   isPrivate?: boolean | null;
+  /** G5: fail with a 409 instead of overwriting when the page is no longer at this revision. */
+  expectedRevision?: number | null;
 }
 
 /** PATCH /api/v1/documents/{slug}; the server saves a revision when content changes. */
@@ -164,6 +212,9 @@ export async function updateDocument(slug: string, opts: UpdateOptions): Promise
   if (opts.title !== undefined && opts.title !== null) payload.title = opts.title;
   if (opts.isPrivate !== undefined && opts.isPrivate !== null) payload.is_private = opts.isPrivate;
   if (Object.keys(payload).length === 0) throw new V1ClientError(400, "No fields to update.");
+  if (opts.expectedRevision !== undefined && opts.expectedRevision !== null) {
+    payload.expected_revision = opts.expectedRevision;
+  }
   return toDocumentResult((await call("PATCH", docPath(slug), { json: payload })) as JsonObject);
 }
 
@@ -173,8 +224,10 @@ export async function deleteDocument(slug: string): Promise<void> {
 }
 
 /** GET .../revisions — returns `{ revisions: [...], total }`. */
-export async function listRevisions(slug: string, page = 1, limit = 20): Promise<JsonObject> {
-  return (await call("GET", `${docPath(slug)}/revisions`, { query: { page, limit } })) as JsonObject;
+export async function listRevisions(slug: string, page = 1, limit = 20, since?: string | null): Promise<JsonObject> {
+  const query: Record<string, string | number> = { page, limit };
+  if (since) query.since = since;
+  return (await call("GET", `${docPath(slug)}/revisions`, { query })) as JsonObject;
 }
 
 /** GET .../revisions/{revision}. */
@@ -185,4 +238,48 @@ export async function getRevision(slug: string, revision: number): Promise<JsonO
 /** POST .../revisions/{revision}/restore — the live content is saved as a new revision first. */
 export async function restoreRevision(slug: string, revision: number): Promise<JsonObject> {
   return (await call("POST", `${docPath(slug)}/revisions/${revision}/restore`)) as JsonObject;
+}
+
+const commentsPath = (slug: string) => `/shares/${encodeURIComponent(slug)}/comments`;
+
+/** Share password for a password-protected page, sent as `X-Share-Password`. */
+const passwordHeader = (password?: string | null): Record<string, string> =>
+  password ? { "X-Share-Password": password } : {};
+
+export interface ListCommentsOptions {
+  /** ISO 8601; only comments created after it, oldest first. */
+  since?: string | null;
+  page?: number;
+  perPage?: number;
+  password?: string | null;
+}
+
+/** GET /api/shares/{slug}/comments — returns `{ comments, total, page, per_page }`. */
+export async function listComments(slug: string, opts: ListCommentsOptions = {}): Promise<JsonObject> {
+  const query: Record<string, string | number> = {};
+  if (opts.since) query.since = opts.since;
+  if (opts.page !== undefined) query.page = opts.page;
+  if (opts.perPage !== undefined) query.per_page = opts.perPage;
+  return (await call("GET", commentsPath(slug), {
+    base: "/api",
+    query,
+    headers: passwordHeader(opts.password),
+  })) as JsonObject;
+}
+
+export interface AddCommentOptions {
+  parentId?: string | null;
+  password?: string | null;
+}
+
+/** POST /api/shares/{slug}/comments. The server signs the comment from the key; no author name is sent. */
+export async function addComment(slug: string, content: string, opts: AddCommentOptions = {}): Promise<JsonObject> {
+  if (!content) throw new V1ClientError(400, "Comment content is empty.");
+  const payload: JsonObject = { content };
+  if (opts.parentId) payload.parent_id = opts.parentId;
+  return (await call("POST", commentsPath(slug), {
+    base: "/api",
+    json: payload,
+    headers: passwordHeader(opts.password),
+  })) as JsonObject;
 }

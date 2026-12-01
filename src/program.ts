@@ -5,6 +5,7 @@ import { formatTable, formatUploadResult, maskKey, painter } from "./output.js";
 import { type Ask, askLine, askPasswordConfirmed } from "./prompt.js";
 import { qrTerminal, saveQrImage } from "./qr.js";
 import { BUNDLED_SKILL_DIR, installSkill, skillDestination } from "./skill-install.js";
+import { addComment, listComments } from "./v1-client.js";
 import { type UploadOptions, type UploadResult, uploadFile, uploadStdin, uploadText } from "./uploader.js";
 import { VERSION } from "./version.js";
 
@@ -227,6 +228,51 @@ export function buildProgram(io: CliIO): Command {
       }
     });
 
+  const comments = program.command("comments").description("Read and post comments on a DropItX page (needs an API key).");
+
+  const printComment = (c: Record<string, unknown>) => {
+    const reply = typeof c.parent_id === "string" && c.parent_id ? `  ${p.dim(`reply to ${c.parent_id}`)}` : "";
+    const who = `${String(c.author_name ?? "")} (${c.verified === true ? "verified" : "unverified"})`;
+    line(`${p.bold(String(c.id ?? ""))}  ${who}  ${p.dim(String(c.created_at ?? ""))}${reply}`);
+    for (const text of String(c.content ?? "").split("\n")) line(`    ${text}`);
+  };
+
+  comments
+    .command("list")
+    .description("List the comments on a page. With --since, only newer ones, oldest first.")
+    .argument("<slug>", "Page slug")
+    .option("--since <timestamp>", "Only comments after this ISO 8601 timestamp")
+    .option("--password <password>", "Share password of a password-protected page")
+    .action(async (slug: string, f: { since?: string; password?: string }) => {
+      let data: Record<string, unknown>;
+      try {
+        data = await listComments(slug, { since: f.since, password: f.password });
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      const items = Array.isArray(data.comments) ? (data.comments as Record<string, unknown>[]) : [];
+      if (items.length === 0) line(p.dim("No comments."));
+      for (const c of items) printComment(c);
+    });
+
+  comments
+    .command("add")
+    .description("Post a comment, signed by your API key.")
+    .argument("<slug>", "Page slug")
+    .argument("<text>", "Comment text")
+    .option("--reply-to <id>", "Id of the comment you are replying to")
+    .option("--password <password>", "Share password of a password-protected page")
+    .action(async (slug: string, text: string, f: { replyTo?: string; password?: string }) => {
+      let data: Record<string, unknown>;
+      try {
+        data = await addComment(slug, text, { parentId: f.replyTo, password: f.password });
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      line(p.green("Comment posted"));
+      printComment(data);
+    });
+
   program
     .command("mcp")
     .summary("Start the MCP stdio server for AI agents")
@@ -234,8 +280,8 @@ export function buildProgram(io: CliIO): Command {
       [
         "Start the MCP stdio server for AI agents.",
         "",
-        "Exposes 8 tools: publish_page, update_page, get_page, list_pages, delete_page,",
-        "list_revisions, get_revision, restore_revision.",
+        "Exposes 10 tools: publish_page, update_page, get_page, list_pages, delete_page,",
+        "list_revisions, get_revision, restore_revision, list_comments, add_comment.",
         "",
         "Configure in Claude Code:",
         "  claude mcp add dropitx --env DROPITX_API_KEY=shk_... -- npx -y dropitx mcp",

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  addComment,
   createDocument,
   deleteDocument,
   getDocument,
   getRevision,
+  listComments,
   listDocuments,
   listRevisions,
   MAX_CONTENT_LENGTH,
@@ -119,6 +121,130 @@ describe("error mapping", () => {
     const err = await v1Error(listDocuments());
     expect(err.status).toBe(0);
     expect(err.message).toMatch(/^Network error: .*ECONNREFUSED/);
+  });
+});
+
+describe("revision and activity fields (G5, G8)", () => {
+  it("toDocumentResult carries revision, updated_by, comment_count and last_comment_at when present", () => {
+    const updated_by = { user_id: null, key_id: "k1", key_name: "codex" };
+    const r = toDocumentResult({ ...SAMPLE_DOC, revision: 3, updated_by, comment_count: 2, last_comment_at: "2026-01-03T00:00:00Z" });
+    expect(r.revision).toBe(3);
+    expect(r.updated_by).toEqual(updated_by);
+    expect(r.comment_count).toBe(2);
+    expect(r.last_comment_at).toBe("2026-01-03T00:00:00Z");
+  });
+
+  it("leaves them undefined against an API that does not send them yet", () => {
+    const r = toDocumentResult(SAMPLE_DOC);
+    expect(r.revision).toBeUndefined();
+    expect(r.updated_by).toBeUndefined();
+    expect(r.comment_count).toBeUndefined();
+    expect(r.last_comment_at).toBeUndefined();
+  });
+
+  it("updateDocument sends expected_revision when given", async () => {
+    await updateDocument("abc123", { content: "new", expectedRevision: 3 });
+    expect(lastJson()).toEqual({ content: "new", expected_revision: 3 });
+  });
+
+  it("updateDocument does not send expected_revision when not given", async () => {
+    await updateDocument("abc123", { content: "new" });
+    expect(lastJson()).toEqual({ content: "new" });
+  });
+
+  it("expected_revision alone is not an update", async () => {
+    const err = await v1Error(updateDocument("abc123", { expectedRevision: 3 }));
+    expect(err.message).toBe("No fields to update.");
+    expect(stub!.requests).toHaveLength(0);
+  });
+
+  it("maps 409 revision_conflict to a re-read-and-merge message with the current revision", async () => {
+    reply = () => ({ status: 409, json: { detail: { code: "revision_conflict", current_revision: 7 } } });
+    const err = await v1Error(updateDocument("abc123", { content: "x", expectedRevision: 6 }));
+    expect(err.status).toBe(409);
+    expect(err.message).toBe("Page changed since you read it (now revision 7): re-read and merge.");
+  });
+
+  it("keeps other 409s as plain API errors", async () => {
+    reply = () => ({ status: 409, json: { detail: "Conflict" } });
+    expect((await v1Error(updateDocument("abc123", { content: "x" }))).message).toBe("API error (409): Conflict");
+  });
+
+  it("listRevisions passes since", async () => {
+    reply = () => ({ status: 200, json: { revisions: [], total: 0 } });
+    await listRevisions("abc123", 1, 5, "2026-01-01T00:00:00Z");
+    expect(Object.fromEntries(new URLSearchParams(last().search))).toEqual({ page: "1", limit: "5", since: "2026-01-01T00:00:00Z" });
+  });
+});
+
+describe("comments (G4)", () => {
+  it("lists with GET /api/shares/{slug}/comments, the Bearer key, and only the given params", async () => {
+    reply = () => ({ status: 200, json: { comments: [], total: 0, page: 1, per_page: 20 } });
+    expect(await listComments("abc123")).toEqual({ comments: [], total: 0, page: 1, per_page: 20 });
+    expect(last().method).toBe("GET");
+    expect(last().path).toBe("/api/shares/abc123/comments");
+    expect(last().headers.authorization).toBe("Bearer shk_test123");
+    expect(last().headers["x-share-password"]).toBeUndefined();
+    expect(last().search).toBe("");
+  });
+
+  it("passes since, page, per_page and X-Share-Password", async () => {
+    reply = () => ({ status: 200, json: { comments: [] } });
+    await listComments("abc123", { since: "2026-01-02T00:00:00Z", page: 2, perPage: 5, password: "pw" });
+    expect(Object.fromEntries(new URLSearchParams(last().search))).toEqual({
+      since: "2026-01-02T00:00:00Z",
+      page: "2",
+      per_page: "5",
+    });
+    expect(last().headers["x-share-password"]).toBe("pw");
+  });
+
+  it("adds with POST and a body of content (+ parent_id), no author_name", async () => {
+    reply = () => ({ status: 200, json: { id: "c1", verified: true } });
+    await addComment("abc123", "hello", { parentId: "c0", password: "pw" });
+    expect(last().method).toBe("POST");
+    expect(last().path).toBe("/api/shares/abc123/comments");
+    expect(last().headers["content-type"]).toBe("application/json");
+    expect(last().headers["x-share-password"]).toBe("pw");
+    expect(lastJson()).toEqual({ content: "hello", parent_id: "c0" });
+  });
+
+  it("omits parent_id when not replying", async () => {
+    reply = () => ({ status: 200, json: { id: "c1" } });
+    await addComment("abc123", "hello");
+    expect(lastJson()).toEqual({ content: "hello" });
+  });
+
+  it("encodes slugs into the comments path", async () => {
+    reply = () => ({ status: 200, json: { comments: [] } });
+    await listComments("a/b");
+    expect(last().path).toBe("/api/shares/a%2Fb/comments");
+  });
+
+  it("needs a configured key, like every other call", async () => {
+    delete process.env.DROPITX_API_KEY;
+    const err = await v1Error(listComments("abc123"));
+    expect(err.message).toContain("dropitx config set-key");
+    expect(stub!.requests).toHaveLength(0);
+  });
+
+  it("maps a 401 about the share password to a password message, not a key hint", async () => {
+    reply = () => ({ status: 401, json: { detail: "Incorrect password" } });
+    const err = await v1Error(listComments("abc123", { password: "bad" }));
+    expect(err.status).toBe(401);
+    expect(err.message).toContain("Incorrect password");
+    expect(err.message).not.toContain("set-key");
+  });
+
+  it("keeps the key hint for a 401 about the key", async () => {
+    reply = () => ({ status: 401, json: { detail: "Invalid API key" } });
+    expect((await v1Error(addComment("abc123", "hi"))).message).toContain("dropitx config set-key");
+  });
+
+  it("rejects an empty comment without calling the API", async () => {
+    const err = await v1Error(addComment("abc123", ""));
+    expect(err.status).toBe(400);
+    expect(stub!.requests).toHaveLength(0);
   });
 });
 
