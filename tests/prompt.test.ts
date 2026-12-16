@@ -1,6 +1,42 @@
+import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { askLine, askPasswordConfirmed } from "../src/prompt.js";
+import { askLine, askPasswordConfirmed, readHiddenOn } from "../src/prompt.js";
+
+/** A terminal for the hidden prompt: it records its mode changes, and what is typed reaches the prompt as typed text would. */
+class Terminal extends EventEmitter {
+  modes: boolean[] = [];
+  written = "";
+  setRawMode(mode: boolean): this {
+    this.modes.push(mode);
+    return this;
+  }
+  setEncoding(): this {
+    return this;
+  }
+  pause(): this {
+    return this;
+  }
+  resume(): this {
+    return this;
+  }
+  type(text: string): void {
+    this.emit("data", text);
+  }
+  write(text: string): boolean {
+    this.written += text;
+    return true;
+  }
+}
+
+/** A prompt over a stand-in terminal, with the signals it hears and the ones it raises recorded. */
+function prompt() {
+  const terminal = new Terminal();
+  const signals = new EventEmitter();
+  const raised: string[] = [];
+  const answer = readHiddenOn("Account passphrase: ", terminal, terminal, signals, (signal) => raised.push(signal));
+  return { terminal, signals, raised, answer };
+}
 
 function scripted(answers: string[]) {
   const asked: string[] = [];
@@ -41,5 +77,72 @@ describe("askLine", () => {
 
   it("resolves to an empty string at end of input", async () => {
     expect(await askLine("q? ", Readable.from([]), () => {})).toBe("");
+  });
+});
+
+describe("readHiddenOn", () => {
+  it("asks without echoing, reads until Enter, and puts the terminal back", async () => {
+    const { terminal, raised, answer } = prompt();
+    terminal.type("sec");
+    terminal.type("ret\r");
+    expect(await answer).toBe("secret");
+    expect(terminal.modes).toEqual([true, false]);
+    expect(terminal.written).toBe("Account passphrase: \n");
+    expect(raised).toEqual([]);
+  });
+
+  it("a hang-up while it waits puts the terminal back first, then ends as that signal ends any process", async () => {
+    const { terminal, signals, raised, answer } = prompt();
+    let settled = false;
+    void answer.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    terminal.type("sec");
+    signals.emit("SIGHUP");
+    expect(terminal.modes).toEqual([true, false]);
+    expect(raised).toEqual(["SIGHUP"]);
+    expect(signals.listenerCount("SIGHUP")).toBe(0);
+    // Nothing is read after the hang-up, and the prompt neither answers nor fails: the process is ending.
+    terminal.type("ret\r");
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(terminal.written).toBe("Account passphrase: ");
+  });
+
+  it("hears the hang-up ahead of a listener the process already had, so the terminal is back before that one runs", async () => {
+    const order: string[] = [];
+    const { terminal, signals, raised, answer } = prompt();
+    signals.prependOnceListener("SIGHUP", () => order.push("an earlier listener, heard after the prompt's"));
+    signals.emit("SIGHUP");
+    expect(terminal.modes).toEqual([true, false]);
+    expect(order).toEqual(["an earlier listener, heard after the prompt's"]);
+    expect(raised).toEqual(["SIGHUP"]);
+    void answer.catch(() => {});
+  });
+
+  it("once it has answered, a hang-up is no longer its business", async () => {
+    const { terminal, signals, raised, answer } = prompt();
+    terminal.type("done\n");
+    expect(await answer).toBe("done");
+    signals.emit("SIGHUP");
+    expect(terminal.modes).toEqual([true, false]);
+    expect(raised).toEqual([]);
+  });
+
+  it("hears a hang-up that arrives as the terminal goes raw: there is no moment where the terminal is raw and none is heard", async () => {
+    const terminal = new Terminal();
+    const signals = new EventEmitter();
+    const raised: string[] = [];
+    const setRawMode = terminal.setRawMode.bind(terminal);
+    terminal.setRawMode = (mode: boolean) => {
+      const back = setRawMode(mode);
+      if (mode) signals.emit("SIGHUP");
+      return back;
+    };
+    const answer = readHiddenOn("Account passphrase: ", terminal, terminal, signals, (signal) => raised.push(signal));
+    expect(terminal.modes).toEqual([true, false]);
+    expect(raised).toEqual(["SIGHUP"]);
+    void answer.catch(() => {});
   });
 });

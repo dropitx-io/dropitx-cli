@@ -7,7 +7,8 @@
  * Encrypted pages (DXE1) are sealed and opened on this machine. The account key
  * they need is unlocked by the first call that uses it, from DROPITX_PASSPHRASE
  * or a hidden prompt on the terminal (never stdout), stays in memory until the
- * process exits, and is wiped on SIGINT, on SIGTERM and when the client goes away.
+ * process exits, and is wiped on SIGINT, on SIGTERM, on SIGHUP and when the client
+ * goes away.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -183,19 +184,19 @@ const encryptedDict = (item: EncryptedItemResult, title: string | null, filename
 });
 
 /** The exit status of a process stopped by a signal: 128 plus the signal's number. */
-const SIGNAL_EXIT_CODE: { SIGINT: number; SIGTERM: number } = { SIGINT: 130, SIGTERM: 143 };
+const SIGNAL_EXIT_CODE = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
 /** What wipeOnExit needs to hear a signal and to see stdin end. */
 export interface ExitSignals {
-  once(event: "SIGINT" | "SIGTERM", listener: () => void): unknown;
-  off(event: "SIGINT" | "SIGTERM", listener: () => void): unknown;
+  once(event: "SIGINT" | "SIGTERM" | "SIGHUP", listener: () => void): unknown;
+  off(event: "SIGINT" | "SIGTERM" | "SIGHUP", listener: () => void): unknown;
 }
 
 /**
- * Wipes the account key when the server stops: on SIGINT, on SIGTERM, and when
- * the client closes its side of stdio (the SDK's transport reports no close for
- * that). A signal ends the process right after the wipe, through `exit`.
- * Returns what removes the handlers.
+ * Wipes the account key when the server stops: on SIGINT, on SIGTERM, on SIGHUP (the
+ * terminal hung up), and when the client closes its side of stdio (the SDK's transport
+ * reports no close for that). A signal ends the process right after the wipe, through
+ * `exit`. Returns what removes the handlers.
  */
 export function wipeOnExit(session: AccountKeySession, signals: ExitSignals, stdin: NodeJS.ReadableStream, exit: (code: number) => void): () => void {
   const lock = (): void => session.lock();
@@ -207,12 +208,18 @@ export function wipeOnExit(session: AccountKeySession, signals: ExitSignals, std
     lock();
     exit(SIGNAL_EXIT_CODE.SIGTERM);
   };
+  const onHup = (): void => {
+    lock();
+    exit(SIGNAL_EXIT_CODE.SIGHUP);
+  };
   signals.once("SIGINT", onInt);
   signals.once("SIGTERM", onTerm);
+  signals.once("SIGHUP", onHup);
   stdin.once("end", lock);
   return () => {
     signals.off("SIGINT", onInt);
     signals.off("SIGTERM", onTerm);
+    signals.off("SIGHUP", onHup);
     stdin.removeListener("end", lock);
   };
 }

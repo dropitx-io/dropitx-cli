@@ -60,6 +60,32 @@ export function tellTerminal(line: string): void {
   }
 }
 
+/** What the hidden prompt needs from the terminal it reads: a stream it can switch to raw mode. */
+export interface HiddenInput {
+  setRawMode(mode: boolean): unknown;
+  setEncoding(encoding: BufferEncoding): unknown;
+  on(event: "data", listener: (chunk: string) => void): unknown;
+  removeListener(event: "data", listener: (chunk: string) => void): unknown;
+  pause(): unknown;
+  resume(): unknown;
+}
+
+/** What the hidden prompt writes its question to. */
+export interface HiddenOutput {
+  write(text: string): unknown;
+}
+
+/** How the hidden prompt hears a hang-up: the process, or a stand-in for it. */
+export interface HangupSource {
+  prependOnceListener(event: "SIGHUP", listener: () => void): unknown;
+  removeListener(event: "SIGHUP", listener: () => void): unknown;
+}
+
+/** Raises the signal again, so the process ends by it as it would have: the prompt's own listener is gone by then. */
+const raiseAgain = (signal: "SIGHUP"): void => {
+  process.kill(process.pid, signal);
+};
+
 /**
  * Reads a line from the controlling terminal without echoing it. Uses /dev/tty
  * so it works while stdin is a pipe (`cat notes.txt | dropitx -p`).
@@ -81,19 +107,42 @@ export function readHidden(question: string): Promise<string> {
     output = process.stderr as WriteStream;
   }
 
-  output.write(question);
-  input.setRawMode(true);
-  input.setEncoding("utf8");
+  const reading = readHiddenOn(question, input, output);
+  if (input !== process.stdin) reading.then(() => input.destroy(), () => input.destroy());
+  return reading;
+}
+
+/**
+ * The hidden prompt over an open terminal. Node puts a terminal back on SIGINT and on
+ * SIGTERM, but not on a hang-up: so a hang-up while the prompt waits is heard here, the
+ * terminal is put back first, and the signal is raised again for the process to end as it
+ * would have.
+ */
+export function readHiddenOn(
+  question: string,
+  input: HiddenInput,
+  output: HiddenOutput,
+  signals: HangupSource = process,
+  raise: (signal: "SIGHUP") => void = raiseAgain,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     let value = "";
-    const finish = (err?: Error) => {
+    /** Puts the terminal back and stops reading. */
+    const putBack = (): void => {
+      signals.removeListener("SIGHUP", onHangup);
       input.setRawMode(false);
       input.removeListener("data", onData);
       input.pause();
+    };
+    const finish = (err?: Error) => {
+      putBack();
       output.write("\n");
-      if (input !== process.stdin) input.destroy();
       if (err) reject(err);
       else resolve(value);
+    };
+    const onHangup = (): void => {
+      putBack();
+      raise("SIGHUP");
     };
     const onData = (chunk: string) => {
       for (const ch of chunk) {
@@ -104,6 +153,12 @@ export function readHidden(question: string): Promise<string> {
         else value += ch;
       }
     };
+    // Heard first, and ahead of any listener the process already has: the terminal is never
+    // raw without the hang-up being heard, and it is back whatever that other one does.
+    signals.prependOnceListener("SIGHUP", onHangup);
+    output.write(question);
+    input.setRawMode(true);
+    input.setEncoding("utf8");
     input.on("data", onData);
     input.resume();
   });

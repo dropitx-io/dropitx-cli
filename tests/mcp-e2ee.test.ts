@@ -635,7 +635,7 @@ describe("wipeOnExit", () => {
     return { session, account: await session.get() };
   }
 
-  it("SIGINT and SIGTERM wipe the key first and then end the process with 128 plus the signal number", async () => {
+  it("SIGINT, SIGTERM and SIGHUP wipe the key first and then end the process with 128 plus the signal number", async () => {
     const { session, account } = await unlockedSession();
     const emitter = new EventEmitter();
     const exits: number[] = [];
@@ -651,6 +651,12 @@ describe("wipeOnExit", () => {
     // Once is enough: a second signal finds nothing to wipe and does not end the process twice.
     emitter.emit("SIGINT");
     expect(exits).toEqual([143, 130]);
+
+    // The terminal hung up: the same, by SIGHUP.
+    const third = await session.get();
+    emitter.emit("SIGHUP");
+    expect(exits).toEqual([143, 130, 129]);
+    expect(zeroed(third.masterKey) && zeroed(third.itemWrapKey)).toBe(true);
   });
 
   it("when the client closes its side (stdin ends) it wipes the key and leaves the process to end by itself", async () => {
@@ -675,10 +681,12 @@ describe("wipeOnExit", () => {
     const remove = wipeOnExit(session, emitter as unknown as ExitSignals, stdin, (code) => exits.push(code));
     expect(emitter.listenerCount("SIGINT")).toBe(1);
     expect(emitter.listenerCount("SIGTERM")).toBe(1);
+    expect(emitter.listenerCount("SIGHUP")).toBe(1);
     expect(stdin.listenerCount("end")).toBe(1);
     remove();
     expect(emitter.listenerCount("SIGINT")).toBe(0);
     expect(emitter.listenerCount("SIGTERM")).toBe(0);
+    expect(emitter.listenerCount("SIGHUP")).toBe(0);
     expect(stdin.listenerCount("end")).toBe(0);
     session.lock();
   });
