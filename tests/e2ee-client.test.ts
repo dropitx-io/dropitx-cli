@@ -1,3 +1,4 @@
+import { createServer, type Server } from "node:http";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { b64urlEncode, encryptItem, wrapItemKey } from "../src/crypto/index.js";
 import {
@@ -14,6 +15,7 @@ import {
   toEncryptedItemResult,
   updateEncryptedItem,
 } from "../src/e2ee-client.js";
+import { getDocument, type V1ClientError } from "../src/v1-client.js";
 import { closedPortUrl, parseForm, type RecordedRequest, startStub, type Stub, type StubReply, useIsolatedHome } from "./helpers.js";
 
 useIsolatedHome();
@@ -419,5 +421,169 @@ describe("toEncryptedItemResult", () => {
       expiresAt: null,
       passwordProtected: null,
     });
+  });
+});
+
+describe("the size and the shape of an answer", () => {
+  const TOO_LARGE = "and was not read.";
+  const NOT_JSON = "The server sent an answer that is not a JSON object.";
+
+  /** A stand-in server that listens on a loopback port. */
+  interface Serving {
+    url: string;
+    close: () => Promise<void>;
+  }
+
+  /** Serves on a loopback port. After a refused answer the client opens a fresh connection at once; one that arrives while closing is dropped. */
+  async function listen(server: Server): Promise<Serving> {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    let closing = false;
+    server.on("connection", (socket) => void (closing && socket.destroy()));
+    return {
+      url: `http://127.0.0.1:${port}`,
+      close: () =>
+        new Promise<void>((resolve) => {
+          closing = true;
+          server.close(() => resolve());
+          server.closeAllConnections();
+        }),
+    };
+  };
+
+  /** Answers `path` with `status` and that Content-Length, and then holds its body back. */
+  async function headersOnly(path: string, status: number, contentLength: number): Promise<Serving> {
+    return listen(
+      createServer((req, res) => {
+        if (req.url !== path) return res.writeHead(404).end();
+        res.writeHead(status, { "content-length": String(contentLength) });
+        res.flushHeaders();
+      }),
+    );
+  }
+
+  /** Answers `path` with `status` and exactly that body. */
+  async function fixedAnswer(path: string, status: number, body: Buffer): Promise<Serving> {
+    return listen(
+      createServer((req, res) => {
+        if (req.url !== path) return res.writeHead(404).end();
+        res.writeHead(status, { "content-length": String(body.length), "content-type": "application/json" }).end(body);
+      }),
+    );
+  }
+
+  /** Answers `path` in `chunks` pieces of `size` bytes, one every `delayMs`, with no Content-Length; counts the pieces it wrote. */
+  async function dripping(path: string, chunks: number, size = 64 * 1024, delayMs = 10): Promise<Serving & { written: () => number }> {
+    let written = 0;
+    const server = createServer((req, res) => {
+      if (req.url !== path) return res.writeHead(404).end();
+      res.writeHead(200, { "content-type": "application/json" });
+      const timer = setInterval(() => {
+        if (res.destroyed || written === chunks) {
+          clearInterval(timer);
+          res.end();
+          return;
+        }
+        res.write(Buffer.alloc(size, 0x20));
+        written += 1;
+      }, delayMs);
+    });
+    return { ...(await listen(server)), written: () => written };
+  }
+
+  /** The call is refused, on the answer's headers, by an answer that declares one byte over the route's limit. */
+  async function refusedOnHeaders(path: string, limitBytes: number, limit: string, call: () => Promise<unknown>): Promise<void> {
+    const server = await headersOnly(path, 200, limitBytes + 1);
+    process.env.DROPITX_API_URL = server.url;
+    try {
+      const error = (await rejection(call())) as E2eeClientError;
+      expect(error.status).toBe(200);
+      expect(error.message).toBe(`The server's answer is larger than ${limit} ${TOO_LARGE}`);
+    } finally {
+      await server.close();
+    }
+  }
+
+  it("each route refuses an answer that declares more than its limit, on the headers, before its body arrives", async () => {
+    const item = await sealedItem();
+    await refusedOnHeaders("/api/account/key", 64 * 1024, "64 KiB", () => getAccountKey());
+    await refusedOnHeaders("/api/shares/x", 1024 * 1024, "1 MiB", () => getShareMeta("x"));
+    await refusedOnHeaders("/api/encrypted", 1024 * 1024, "1 MiB", () => createEncryptedItem(item.container, item.dekWrapped));
+    await refusedOnHeaders("/api/encrypted/x", 1024 * 1024, "1 MiB", () => updateEncryptedItem("x", item.container, item.dekWrapped));
+    await refusedOnHeaders("/api/shares/x/content", 80 * 1024 * 1024, "80 MiB", () => getShareContent("x"));
+  });
+
+  it("an answer exactly at the limit is read: the record, then padding to the last byte", async () => {
+    const body = Buffer.from(JSON.stringify(RECORD).padEnd(64 * 1024, " "));
+    const atLimit = await fixedAnswer("/api/account/key", 200, body);
+    process.env.DROPITX_API_URL = atLimit.url;
+    try {
+      expect(await getAccountKey()).toEqual(RECORD);
+    } finally {
+      await atLimit.close();
+    }
+    const over = await fixedAnswer("/api/account/key", 200, Buffer.concat([body, Buffer.from(" ")]));
+    process.env.DROPITX_API_URL = over.url;
+    try {
+      const error = (await rejection(getAccountKey())) as E2eeClientError;
+      expect(error.message).toBe(`The server's answer is larger than 64 KiB ${TOO_LARGE}`);
+    } finally {
+      await over.close();
+    }
+  });
+
+  it("a chunked answer is cut off as it grows past the limit: the server is stopped after the piece that crosses it", async () => {
+    const key = await dripping("/api/account/key", 40); // 2.5 MiB in all, 64 KiB at a time
+    process.env.DROPITX_API_URL = key.url;
+    try {
+      const error = (await rejection(getAccountKey())) as E2eeClientError;
+      expect(error.message).toBe(`The server's answer is larger than 64 KiB ${TOO_LARGE}`);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(key.written(), "pieces written before the server saw the connection close").toBeLessThan(6);
+    } finally {
+      await key.close();
+    }
+
+    const meta = await dripping("/api/shares/x", 40);
+    process.env.DROPITX_API_URL = meta.url;
+    try {
+      const error = (await rejection(getShareMeta("x"))) as E2eeClientError;
+      expect(error.message).toBe(`The server's answer is larger than 1 MiB ${TOO_LARGE}`);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(meta.written()).toBeLessThan(22); // 17 pieces make 1 MiB
+    } finally {
+      await meta.close();
+    }
+  });
+
+  it.each(["v1 is not JSON", "", "[]", '"a string"', "null", "42"])("a 2xx answer that is not a JSON object (%j) is refused by a sentence that quotes none of it", async (text) => {
+    const item = await sealedItem();
+    reply = () => ({ status: 200, text });
+    // The key route keeps its own sentence, which it already had for a body that is not a record.
+    const calls: [() => Promise<unknown>, string][] = [
+      [() => getAccountKey(), "The server sent an account key record that cannot be read."],
+      [() => getShareMeta("abc123"), NOT_JSON],
+      [() => getShareContent("abc123"), NOT_JSON],
+      [() => createEncryptedItem(item.container, item.dekWrapped), NOT_JSON],
+      [() => updateEncryptedItem("abc123", item.container, item.dekWrapped), NOT_JSON],
+    ];
+    for (const [call, message] of calls) {
+      const error = (await rejection(call())) as E2eeClientError;
+      expect(error.message, text).toBe(message);
+    }
+  });
+
+  it("an error body over 64 KiB is not read either: the error says so and shows none of it", async () => {
+    reply = () => ({ status: 500, text: "x".repeat(200 * 1024) });
+    const error = (await rejection(getAccountKey())) as E2eeClientError;
+    expect(error.status).toBe(500);
+    expect(error.message).toBe(`API error (500): The server's answer is larger than 64 KiB ${TOO_LARGE}`);
+  });
+
+  it("the v1 client still reads an error body whole: the limits are the encrypted routes'", async () => {
+    const detail = "y".repeat(200 * 1024);
+    reply = () => ({ status: 500, json: { detail } });
+    const error = (await rejection(getDocument("abc123"))) as V1ClientError;
+    expect(error.message).toBe(`API error (500): ${detail}`);
   });
 });

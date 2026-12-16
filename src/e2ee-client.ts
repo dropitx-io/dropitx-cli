@@ -7,13 +7,21 @@
  */
 import { getApiKey, getApiUrl } from "./config.js";
 import { b64urlEncode } from "./crypto/index.js";
-import { errorDetail, NetworkError, request } from "./http.js";
+import { AnswerTooLargeError, errorDetail, NetworkError, readCapped, request } from "./http.js";
 import { terminalSafe } from "./terminal.js";
 import type { JsonObject } from "./v1-client.js";
 
 const KEY_TIMEOUT_MS = 60_000;
 /** A container is at most about 54 MB (50 MiB of plaintext plus framing). */
 const CONTAINER_TIMEOUT_MS = 300_000;
+
+/** The most this CLI reads of an answer, by route. A larger one cannot be a valid one, and is refused before it is parsed. */
+const KEY_ANSWER_MAX = 64 * 1024;
+const ITEM_ANSWER_MAX = 1024 * 1024;
+/** The container of the largest page, 50 MiB, is about 70 MB as base64. */
+const CONTENT_ANSWER_MAX = 80 * 1024 * 1024;
+/** An error's detail is a sentence or two; a longer body is not read. */
+const ERROR_ANSWER_MAX = 64 * 1024;
 
 /** The multipart file part's constant name: the title never travels outside the container. */
 export const CONTAINER_PART_NAME = "page.dxe";
@@ -50,6 +58,9 @@ export const ENCRYPTED_VERSIONS_MESSAGE =
   "This page is end-to-end encrypted and its versions are not available through the API.";
 const ACCOUNT_KEY_CONFLICT_MESSAGE =
   "The account key already exists, or changed since it was read: nothing was replaced.";
+/** A 2xx body that is not the JSON object its route answers with. */
+const NOT_JSON_OBJECT_MESSAGE = "The server sent an answer that is not a JSON object.";
+const UNREADABLE_RECORD_MESSAGE = "The server sent an account key record that cannot be read.";
 
 /** The wire shape of GET and PUT /api/account/key (base64url strings). */
 export interface AccountKeyRecord {
@@ -155,7 +166,7 @@ export function toAccountKeyRecord(data: unknown): AccountKeyRecord {
     !isString(record.mk_wrapped_pass) ||
     !isString(record.mk_wrapped_recovery)
   ) {
-    throw new E2eeClientError(0, "The server sent an account key record that cannot be read.");
+    throw new E2eeClientError(0, UNREADABLE_RECORD_MESSAGE);
   }
   return {
     v: 1,
@@ -234,7 +245,7 @@ function authHeader(): Record<string, string> {
 
 /** The API's error text and code. An object detail with a `message` reads as that message. */
 async function apiError(resp: Response): Promise<ApiError> {
-  const raw = await errorDetail(resp);
+  const raw = await errorDetail(resp, ERROR_ANSWER_MAX);
   try {
     const parsed: unknown = JSON.parse(raw);
     if (isObject(parsed)) {
@@ -298,9 +309,27 @@ async function check(resp: Response, opts: { auth: boolean; publicShare: boolean
   throw errorFor(await apiError(resp), opts);
 }
 
-async function readJson(resp: Response): Promise<unknown> {
-  const text = await resp.text();
-  return text ? JSON.parse(text) : null;
+/**
+ * The answer as a JSON object. One over `maxBytes` is refused as it arrives. One that is
+ * not a JSON object, a body that is not JSON included, is refused by `notAnObject`, so
+ * none of its body is quoted.
+ */
+async function readJson(resp: Response, maxBytes: number, notAnObject: string): Promise<JsonObject> {
+  let text: string;
+  try {
+    text = await readCapped(resp, maxBytes);
+  } catch (error) {
+    if (error instanceof AnswerTooLargeError) throw new E2eeClientError(resp.status, error.message);
+    throw error;
+  }
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    // Not JSON: the caller's sentence says so.
+  }
+  if (!isObject(parsed)) throw new E2eeClientError(resp.status, notAnObject);
+  return parsed;
 }
 
 const sharePath = (slug: string, suffix = "") => `/api/shares/${encodeURIComponent(slug)}${suffix}`;
@@ -314,7 +343,7 @@ export async function getAccountKey(): Promise<AccountKeyRecord | null> {
     throw errorFor(error, { auth: true, publicShare: false });
   }
   await check(resp, { auth: true, publicShare: false });
-  return toAccountKeyRecord(await readJson(resp));
+  return toAccountKeyRecord(await readJson(resp, KEY_ANSWER_MAX, UNREADABLE_RECORD_MESSAGE));
 }
 
 /**
@@ -379,7 +408,7 @@ export async function createEncryptedItem(
   );
   const resp = await call({ method: "POST", path: "/api/encrypted", body: form, timeoutMs: CONTAINER_TIMEOUT_MS });
   await check(resp, { auth: true, publicShare: false });
-  return toEncryptedItemResult((await readJson(resp)) as JsonObject);
+  return toEncryptedItemResult(await readJson(resp, ITEM_ANSWER_MAX, NOT_JSON_OBJECT_MESSAGE));
 }
 
 /** PUT /api/encrypted/{slug}: replace an encrypted page's container (its owner only). */
@@ -396,19 +425,19 @@ export async function updateEncryptedItem(
   );
   const resp = await call({ method: "PUT", path: `/api/encrypted/${encodeURIComponent(slug)}`, body: form, timeoutMs: CONTAINER_TIMEOUT_MS });
   await check(resp, { auth: true, publicShare: false });
-  return toEncryptedItemResult((await readJson(resp)) as JsonObject);
+  return toEncryptedItemResult(await readJson(resp, ITEM_ANSWER_MAX, NOT_JSON_OBJECT_MESSAGE));
 }
 
 /** GET /api/shares/{slug}: metadata and access state. No side effects, no key sent. */
 export async function getShareMeta(slug: string): Promise<ShareMeta> {
   const resp = await call({ method: "GET", path: sharePath(slug), auth: false, timeoutMs: KEY_TIMEOUT_MS });
   await check(resp, { auth: false, publicShare: true });
-  return toShareMeta((await readJson(resp)) as JsonObject);
+  return toShareMeta(await readJson(resp, ITEM_ANSWER_MAX, NOT_JSON_OBJECT_MESSAGE));
 }
 
 /** GET /api/shares/{slug}/content. Reading a burn-after-reading or one-time page uses it up. */
 export async function getShareContent(slug: string): Promise<ShareContent> {
   const resp = await call({ method: "GET", path: sharePath(slug, "/content"), auth: false, timeoutMs: CONTAINER_TIMEOUT_MS });
   await check(resp, { auth: false, publicShare: true });
-  return toShareContent((await readJson(resp)) as JsonObject);
+  return toShareContent(await readJson(resp, CONTENT_ANSWER_MAX, NOT_JSON_OBJECT_MESSAGE));
 }

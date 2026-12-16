@@ -882,6 +882,15 @@ describe("get", () => {
     expect(api.state.seen.slice(seen)).toEqual(["GET /api/shares/future-one"]);
   });
 
+  it("a 2xx answer that is not JSON is refused by a fixed sentence that quotes none of it", async () => {
+    const { url } = await uploadEncrypted(file("s.md", "x\n"), "notjson-one");
+    api.setOverride((req) => (req.path === "/api/shares/notjson-one" ? { status: 200, text: "v1 is not JSON, and none of this text may be shown" } : undefined));
+    const io = await fakeIO();
+    expect(await run(["get", url], io)).toBe(1);
+    expect(errorLines(io)).toEqual(["Error: The server sent an answer that is not a JSON object."]);
+    expect(io.stdout()).toBe("");
+  });
+
   it("a container the server sends that is not valid base64 is refused", async () => {
     const { url } = await uploadEncrypted(file("s.md", "x\n"), "bad-one");
     const item = api.state.items.get("bad-one")!;
