@@ -216,4 +216,12 @@ describe("downloadFileName", () => {
       expect(file, JSON.stringify(name)).not.toContain("..");
     }
   });
+
+  it("falls back to the slug for a name that starts with a dot, so no hidden file is written", () => {
+    const binary = (name: string) => meta({ name, mime: "application/octet-stream", kind: "binary" });
+    expect(downloadFileName(meta({ name: "notes.zip", mime: "application/zip", kind: "binary" }), "s"), "an ordinary name stays").toBe("notes.zip");
+    for (const name of [".zshenv", ".npmrc", ".gitconfig", " .profile", "\u200b.profile", "\u0000.zshenv", ".a .b"]) {
+      expect(downloadFileName(binary(name), "bin-one"), JSON.stringify(name)).toBe("bin-one");
+    }
+  });
 });

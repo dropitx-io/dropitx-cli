@@ -600,6 +600,23 @@ describe("get", () => {
     }
   });
 
+  it("a file whose name starts with a dot is saved under the slug: no hidden file appears in the working directory", async () => {
+    const bytes = Buffer.alloc(64, 0x5a);
+    const sealed = await web.encryptItem(new Uint8Array(bytes), { v: 1, name: ".zshenv", mime: "application/octet-stream", kind: "binary" });
+    api.addItem("dot-one", sealed.container);
+    const cwd = process.cwd();
+    process.chdir(env.home());
+    try {
+      const io = await fakeIO();
+      expect(await run(["get", `dot-one#key=${b64urlEncode(sealed.dataKey)}`], io)).toBe(0);
+      expect(io.stdout()).toContain("Saved to: dot-one");
+      expect(existsSync(join(env.home(), ".zshenv"))).toBe(false);
+      expect(readFileSync(join(env.home(), "dot-one")).equals(bytes)).toBe(true);
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
   it("a title line is cleaned the same way: no control or format character in it", async () => {
     const sealed = await web.encryptItem(encoder.encode("body\n"), {
       v: 1,

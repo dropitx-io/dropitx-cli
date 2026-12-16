@@ -136,8 +136,10 @@ const MAX_NAME_CODE_POINTS = 200;
 /**
  * A safe file name to write a decrypted item to, built from its name: separators and
  * NUL gone, every `..` gone, trailing dots and spaces gone, cut at 200 code points
- * (never inside a surrogate pair). An empty result falls back to the slug. A text item
- * whose name carries no extension gains one by its mime, so the file opens as what it is.
+ * (never inside a surrogate pair). A result that is empty, or that starts with a dot
+ * (a hidden file, which shells run or read by their name), falls back to the slug,
+ * which is never hidden. A text item whose name carries no extension gains one by its
+ * mime, so the file opens as what it is.
  */
 export function downloadFileName(meta: ItemMeta, slug: string): string {
   let name = displayName(meta).replace(/[/\\\u0000]/gu, "");
@@ -145,7 +147,7 @@ export function downloadFileName(meta: ItemMeta, slug: string): string {
   name = name.replace(/[. ]+$/u, "");
   const points = Array.from(name);
   if (points.length > MAX_NAME_CODE_POINTS) name = points.slice(0, MAX_NAME_CODE_POINTS).join("");
-  if (!name) return slug;
+  if (!name || name.startsWith(".")) return slug;
   if (meta.kind === "text") {
     // A text item's file always ends with its mime's extension, ignoring case.
     const extension = EXTENSION_BY_MIME[meta.mime] ?? "";
