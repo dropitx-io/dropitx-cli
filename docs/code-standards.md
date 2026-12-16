@@ -22,11 +22,14 @@ must run on Node 20 must not pull a dependency whose `engines` excludes it
 ## Structure
 
 - `program.ts` owns the command tree and receives a `CliIO`; it must not read
-  `process.stdin`/`process.stdout` directly. Only `cli.ts` touches `process`.
-  Two more places touch it, each for the account key alone: `account-key.ts`
-  reads `DROPITX_PASSPHRASE` once and deletes it from the environment, and
-  `mcp-server.ts` wipes the key when the process exits (on its signals and
-  at the end of stdin).
+  `process.stdin`/`process.stdout` directly. Five files touch `process`, each
+  for one thing: `cli.ts` builds the `CliIO` and sets the exit code;
+  `config.ts` reads the `DROPITX_*` environment variables; `prompt.ts` reads
+  the controlling terminal (stdin and stderr when there is none) and hears
+  the hang-up signal while a passphrase is typed; `account-key.ts` reads
+  `DROPITX_PASSPHRASE` once and deletes it from the environment; and
+  `mcp-server.ts` gives the prompt the terminal's streams and wipes the key
+  when the process exits (on its signals and at the end of stdin).
 - Actions signal failure by printing to stderr and throwing the internal
   `Exit` error; `run()` turns it into an exit code. Never call
   `process.exit()` from library code.
