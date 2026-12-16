@@ -1,8 +1,16 @@
-import { openSync } from "node:fs";
+import { closeSync, openSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { ReadStream, WriteStream } from "node:tty";
 
 export type Ask = (question: string) => Promise<string>;
+
+/** Thrown by readHidden when there is no terminal to read from (and stdin is not one). */
+export class NoTerminalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NoTerminalError";
+  }
+}
 
 /** Asks for a non-empty password twice until both entries match. */
 export async function askPasswordConfirmed(ask: Ask, warn: (message: string) => void): Promise<string> {
@@ -36,6 +44,23 @@ export function askLine(
 }
 
 /**
+ * Writes one line to the controlling terminal, where someone answering a hidden
+ * prompt is looking: an MCP client usually takes stderr for its log, so a notice
+ * meant for that person would not reach them there. stderr when there is no terminal.
+ */
+export function tellTerminal(line: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync("/dev/tty", "w");
+    writeSync(fd, `${line}\n`);
+  } catch {
+    process.stderr.write(`${line}\n`);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
  * Reads a line from the controlling terminal without echoing it. Uses /dev/tty
  * so it works while stdin is a pipe (`cat notes.txt | dropitx -p`).
  */
@@ -49,7 +74,7 @@ export function readHidden(question: string): Promise<string> {
   } catch {
     if (!process.stdin.isTTY) {
       return Promise.reject(
-        new Error("Cannot prompt for a password without a terminal; pass it as --password <value>"),
+        new NoTerminalError("Cannot prompt for a password without a terminal; pass it as --password <value>"),
       );
     }
     input = process.stdin as ReadStream;
