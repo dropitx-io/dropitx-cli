@@ -103,6 +103,21 @@ describe("readHiddenOn", () => {
     }
   });
 
+  it("ignores the C1 control characters (U+0080 to U+009F), and nothing above them", async () => {
+    const cases: [string, string, string][] = [
+      ["a\u009Bb\u0085c", "abc", "CSI and NEL between letters"],
+      ["x\u0080\u009Fy", "xy", "the first and the last of the range"],
+      ["a\u00A0b", "a\u00A0b", "the character after the range is typed text"],
+    ];
+    for (const [typed, expected, name] of cases) {
+      const { terminal, answer } = prompt();
+      terminal.type(typed);
+      terminal.type("\r");
+      expect(await answer, name).toBe(expected);
+      expect(terminal.written, name).toBe("Account passphrase: \n");
+    }
+  });
+
   it("Ctrl-C, and Ctrl-D on an empty line, abort with the terminal put back", async () => {
     for (const typed of ["\u0003", "\u0004", "never\u0015\u0004"]) {
       const { terminal, answer } = prompt();

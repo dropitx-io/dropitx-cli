@@ -42,8 +42,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     typed. It is for pipes.
   - A page counts as self-deleting unless the API says `false`, `0` or `null` for
     `burn_after_reading` or `one_time_download`, so `get` and `get_page` ask first.
-  - At the passphrase prompt only typed text is taken: Ctrl-U clears the line, and other
-    control keys are ignored.
+  - At the passphrase prompt only typed text is taken: Ctrl-U clears the line, and any
+    other control character is ignored.
 
 ### Security
 
