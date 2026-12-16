@@ -224,4 +224,19 @@ describe("downloadFileName", () => {
       expect(downloadFileName(binary(name), "bin-one"), JSON.stringify(name)).toBe("bin-one");
     }
   });
+
+  it("falls back to the slug for a name that starts with a dash, which a shell would take as an option", () => {
+    const octet = (name: string) => meta({ name, mime: "application/octet-stream", kind: "binary" });
+    for (const name of ["-rf", "-report.pdf", " -x"]) {
+      expect(downloadFileName(octet(name), "bin-one"), JSON.stringify(name)).toBe("bin-one");
+      expect(downloadFileName(meta({ name }), "bin-one"), `a text item named ${JSON.stringify(name)}`).toBe("bin-one");
+    }
+    // Only a leading dash: one inside a name stays.
+    expect(downloadFileName(meta({ name: "notes-v2.md", mime: "text/markdown" }), "s")).toBe("notes-v2.md");
+    expect(downloadFileName(meta({ name: "a-b.txt" }), "s")).toBe("a-b.txt");
+    // A custom slug may start with a dash as well: it must not hand the same name back.
+    expect(downloadFileName(octet("-rf"), "-rf"), "a slug that starts with a dash").toBe("rf");
+    // The fallback name is not a dash name: a text item still gains its extension.
+    expect(downloadFileName(meta({ name: "" }), "s")).toBe("Encrypted page.txt");
+  });
 });

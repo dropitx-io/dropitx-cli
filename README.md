@@ -241,8 +241,9 @@ Fetches a page: by slug, by `https://dropitx.site/s/<slug>`, or by that link
 with its `#key=`. An encrypted page is decrypted on your machine. A text page
 goes to stdout, or to `--out`; a file goes to `--out`, or to a file named
 after it (an existing file is never overwritten: pass `--out` to choose
-another name). A file whose name starts with a dot is saved under the page's
-slug instead: the sender's name never creates a hidden file on your machine.
+another name). A file whose name starts with a dot or a dash is saved under
+the page's slug instead: the sender's name never creates a hidden file on
+your machine, nor one that a shell takes as an option.
 A page that deletes itself once read (burn after reading, or one download) is
 read only after `[y/N]`, or right away with `--yes`.
 

@@ -35,8 +35,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `title` is omitted and its type when `filename` is omitted, and `get_page`'s hint for a
   binary item carries no key.
 - From the security review of this release, where behaviour changed:
-  - `get` saves a file under the page's slug when its name starts with a dot, so a shared
-    link cannot create a hidden file such as `.zshenv`.
+  - `get` saves a file under the page's slug when its name starts with a dot or a dash,
+    so a shared link cannot create a hidden file such as `.zshenv`, nor a name a shell
+    takes as an option such as `-rf`.
   - `--key-stdin` is refused in a terminal, where it would show the passphrase as it is
     typed. It is for pipes.
   - A page counts as self-deleting unless the API says `false`, `0` or `null` for
