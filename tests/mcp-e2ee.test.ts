@@ -319,12 +319,12 @@ describe("get_page on an encrypted page", () => {
     expect(result.content).toBeUndefined();
   });
 
-  it("the hint for a binary item names the address and no key: a data key appears in a tool result only in url_with_key", async () => {
+  it("the hint for a binary item holds neither a key nor an address: a data key appears in a tool result only in url_with_key", async () => {
     const link = await sealWithWeb("bin-two", new Uint8Array(300).fill(0xcd), { name: "archive.zip", mime: "application/zip", kind: "binary" });
     const r = await callTool("get_page", { slug: link });
     expect(r.isError).toBeFalsy();
     expect(parsed(r).url).toBe("https://dropitx.site/s/bin-two");
-    // The caller already holds the link with its key; the result repeats no key, not even a dead one.
+    // The caller already holds the link with its key; the result repeats no key.
     expect(parsed(r).hint).toBe("This page holds a binary item (a file, not text). Save it with `dropitx get` and the same link you passed.");
     expect(textOf(r)).not.toContain("#key=");
     expect(textOf(r)).not.toContain(keyOfUrl(link));
@@ -436,7 +436,6 @@ describe("get_page on an encrypted page", () => {
 });
 
 describe("update_page", () => {
-  /** Publishes an encrypted page and returns the tool's result. */
   const publishEncryptedPage = async (args: Record<string, unknown>): Promise<Record<string, string>> => {
     const r = await callTool("publish_page", { encrypt: true, ...args });
     expect(r.isError, textOf(r)).toBeFalsy();

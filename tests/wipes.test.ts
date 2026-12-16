@@ -1,8 +1,8 @@
 // A wipe leaves nothing to see in a command's output: the only witness is the key array
 // itself. These tests capture the arrays where they are born, by wrapping the module
 // functions that hand out key bytes, and check that each reads all zero once the command
-// is over. Module mocking is used for this and for nothing else in this file: every
-// wrapper calls the real function and returns its real result untouched.
+// is over. Module mocking does two things here: it captures those keys, and it counts the
+// calls to an account's wipe(). Every wrapper calls the real function.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -14,7 +14,6 @@ import { run } from "../src/program.js";
 import { keyOfUrl, PASSPHRASE, startFakeApi, type FakeApi } from "./fake-api.js";
 import { fakeIO, useIsolatedHome } from "./helpers.js";
 
-/** The keys handed out during a test, by the function that handed them out, and the accounts unlocked. */
 const seen = vi.hoisted(() => ({
   keys: [] as { from: "encryptItem" | "decryptItem" | "unwrapItemKey"; key: Uint8Array }[],
   accounts: [] as { account: UnlockedAccount; wipeWasCalled: () => boolean }[],

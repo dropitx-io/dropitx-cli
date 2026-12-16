@@ -55,7 +55,7 @@ describe("decodeStrictBase64", () => {
   });
 
   it("answers null for a length that is not a multiple of four, and for nothing at all", () => {
-    expect(decodeStrictBase64("RFhFMQ")).toBeNull(); // 6 characters: four would decode, two bits would be dropped silently
+    expect(decodeStrictBase64("RFhFMQ")).toBeNull(); // 6 characters: 4 bytes would decode, and 4 bits would be dropped silently
     expect(decodeStrictBase64("RFhFMQA")).toBeNull();
     expect(decodeStrictBase64("A")).toBeNull();
     expect(decodeStrictBase64("")).toBeNull();
@@ -120,7 +120,7 @@ describe("get, when the server's content is not strict standard base64", () => {
     );
   }
 
-  /** The real container's base64, changed in one way. */
+  /** The real container's base64; each test below changes it in one way. */
   function containerBase64(): string {
     return api.state.items.get("strict-one")!.container.toString("base64");
   }
@@ -187,7 +187,7 @@ describe("get, when the server's content is not strict standard base64", () => {
 
   it("the key of the link is still a base64url value and is not read as standard base64", async () => {
     const link = await publish();
-    // 32 bytes in base64url use '-' and '_'; the same bytes in standard base64 would not spell the link.
+    // The key of the link is base64url, which the decoder of a container (standard base64) must not read.
     expect(keyOfUrl(link)).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(b64urlDecode(keyOfUrl(link))).toHaveLength(32);
   });
