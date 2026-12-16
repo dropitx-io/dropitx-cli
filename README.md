@@ -373,6 +373,9 @@ Limits to know:
 - An encrypted file or page holds at most 50 MiB.
 - The CLI reads at most 64 KiB of the account key record, 1 MiB of an item's details and
   80 MiB of a page from the server. A larger answer is refused before it is parsed.
+- A decrypted text page goes to the terminal as it is, byte for byte, the way `curl` or
+  `cat` write a file: nothing in it is filtered. For a page you did not write, use
+  `--out <file>` or a pager.
 - Reading a page that deletes itself once read (burn after reading, or one
   download) uses it up: `get` asks first, and the MCP `get_page` needs
   `confirm_consume: true`.

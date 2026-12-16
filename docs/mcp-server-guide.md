@@ -175,7 +175,7 @@ dropitx key init        # type a passphrase twice; it prints a recovery code onc
 dropitx key status      # says whether a key exists
 ```
 
-The MCP server needs that key's passphrase. It takes it from the `DROPITX_PASSPHRASE` environment variable of the server process, or asks for it on the terminal where the server runs (hidden). It is never an argument, and the server never writes it anywhere. The key is unlocked by the first call that needs it and stays in memory until the server exits; it is wiped when the server is stopped with Ctrl-C, SIGTERM or SIGHUP (the terminal hung up), or when the client disconnects. There is no automatic lock.
+The MCP server needs that key's passphrase. It takes it from the `DROPITX_PASSPHRASE` environment variable of the server process, or asks for it on the terminal where the server runs (hidden). It is never an argument, and the server never writes it anywhere. The key is unlocked by the first call that needs it and stays in memory until the server exits; it is wiped when the server is stopped with Ctrl-C, SIGTERM or SIGHUP (the terminal hung up), or when the client disconnects. There is no automatic lock. For an encrypted page `get_page` reads at most 80 MiB from the API, and for any other answer 64 KiB or 1 MiB by route; a larger answer is refused before it is parsed.
 
 ```json
 {

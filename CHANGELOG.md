@@ -31,6 +31,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - With `--encrypt`, `--expires` takes `1h`, `6h`, `24h`, `7d`, `30d` or a number of seconds.
   Anything else prints a warning and is not sent: the server then keeps the page for 30 days.
+- From the QA review of this release: an encrypted `update_page` keeps the page's name when
+  `title` is omitted and its type when `filename` is omitted, and `get_page`'s hint for a
+  binary item carries no key.
+- From the security review of this release, where behaviour changed:
+  - `get` saves a file under the page's slug when its name starts with a dot, so a shared
+    link cannot create a hidden file such as `.zshenv`.
+  - `--key-stdin` is refused in a terminal, where it would show the passphrase as it is
+    typed. It is for pipes.
+  - A page counts as self-deleting unless the API says `false`, `0` or `null` for
+    `burn_after_reading` or `one_time_download`, so `get` and `get_page` ask first.
+  - At the passphrase prompt only typed text is taken: Ctrl-U clears the line, and other
+    control keys are ignored.
 
 ### Security
 
@@ -38,6 +50,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   includes key material, a passphrase or plaintext.
 - The account key lives in memory only. In the MCP server it is wiped on `SIGINT`, on
   `SIGTERM`, on `SIGHUP` and when the client disconnects.
+- From the security review of this release:
+  - Text the API answers, such as an error's detail, an upload's address or a key record's
+    dates, is shown without control characters, so it cannot steer the terminal. A page's
+    own content is written as it is.
+  - The MCP server's `get_page` builds the address in its hint from the caller's slug,
+    never from a slug the API answers.
+  - An answer from the API is refused as it arrives when it is over its limit (64 KiB for
+    the account key record, 1 MiB for an item's details, 80 MiB for a page), before it is
+    read whole. An answer that is not JSON is refused with a fixed sentence.
+  - A hang-up (`SIGHUP`) while a passphrase is typed puts the terminal back before the
+    process ends.
 
 ## [2.1.0] - 2026-12-01
 
