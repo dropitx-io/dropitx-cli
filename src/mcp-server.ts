@@ -331,13 +331,13 @@ export function createServer(options: ServerOptions = {}): McpServer {
   const readEncrypted = async (
     a: { slug: string; confirm_consume: boolean },
     page: PageTarget | null,
-    // What the v1 route already said about the page; null when that route could not see it.
-    known: { url: string; encVersion: number | null } | null,
+    // The encryption version the v1 route named for the page; null when that route could not see it.
+    known: { encVersion: number | null } | null,
   ): Promise<JsonObject> => {
-    // The page's slug (a link carries it after /s/), never the link the agent passed.
-    const slug = page?.slug ?? a.slug;
+    // The slug and the address come from what the caller passed (parsePageTarget checks a
+    // slug), never from the API's answer: the address lands in a command the tool suggests.
+    const { slug, url } = page ?? parsePageTarget(a.slug);
     const key = page?.key ?? null;
-    const url = known?.url ?? page?.url ?? "";
     const opened = await readEncryptedPage({
       slug,
       url,
@@ -544,7 +544,7 @@ ${UNTRUSTED_NOTICE}
             throw error;
           }
           if (!isEncrypted(doc)) return fullDict(doc);
-          return await readEncrypted(a, page, { url: doc.url, encVersion: doc.enc_version ?? null });
+          return await readEncrypted(a, page, { encVersion: doc.enc_version ?? null });
         } catch (error) {
           if (error instanceof ConfirmRequiredError) {
             throw new Error(`${error.message} Call get_page again with confirm_consume: true to read it.`);
