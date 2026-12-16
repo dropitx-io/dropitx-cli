@@ -1,3 +1,5 @@
+import { terminalSafe } from "./terminal.js";
+
 /** fetch with a timeout; transport failures become "Network error: ..." errors. */
 export async function request(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
   try {
@@ -25,17 +27,17 @@ function describeFetchFailure(err: unknown): string {
   return err.message;
 }
 
-/** The API's error text: FastAPI's `detail` when present, else the raw body. */
+/** The API's error text, without control characters: FastAPI's `detail` when present, else the raw body. */
 export async function errorDetail(resp: Response): Promise<string> {
   const text = await resp.text().catch(() => "");
   try {
     const body: unknown = JSON.parse(text);
     if (body && typeof body === "object" && !Array.isArray(body) && "detail" in body) {
       const detail = (body as { detail: unknown }).detail;
-      return typeof detail === "string" ? detail : JSON.stringify(detail);
+      return typeof detail === "string" ? terminalSafe(detail) : JSON.stringify(detail);
     }
   } catch {
     // not JSON — fall through to the raw text
   }
-  return text || "Unknown error";
+  return terminalSafe(text) || "Unknown error";
 }

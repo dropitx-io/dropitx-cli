@@ -36,6 +36,7 @@ import {
 } from "./passphrase-policy.js";
 import { NoTerminalError } from "./prompt.js";
 import type { CliIO } from "./program.js";
+import { terminalSafe } from "./terminal.js";
 
 /** The KDF of every record this CLI writes (DXE1 has one). */
 const KDF_ID = "PBKDF2-SHA256";
@@ -173,7 +174,7 @@ export async function fetchAccountKey(): Promise<AccountKeyRecord> {
 /** Unlocks the record with the passphrase. A wrong passphrase rejects with the module's WRONG_PASSPHRASE error. */
 export async function unlockAccountKey(record: AccountKeyRecord, passphrase: string): Promise<UnlockedAccount> {
   if (record.kdf.id !== KDF_ID) {
-    throw new KeyHandlingError(`The account key uses a key derivation (${record.kdf.id}) this CLI does not support.`);
+    throw new KeyHandlingError(`The account key uses a key derivation (${terminalSafe(record.kdf.id)}) this CLI does not support.`);
   }
   let salt: Uint8Array;
   let mkWrappedPass: Uint8Array;

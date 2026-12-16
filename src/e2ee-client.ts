@@ -8,6 +8,7 @@
 import { getApiKey, getApiUrl } from "./config.js";
 import { b64urlEncode } from "./crypto/index.js";
 import { errorDetail, NetworkError, request } from "./http.js";
+import { terminalSafe } from "./terminal.js";
 import type { JsonObject } from "./v1-client.js";
 
 const KEY_TIMEOUT_MS = 60_000;
@@ -131,8 +132,16 @@ const bool = (v: unknown) => (typeof v === "boolean" ? v : false);
 const optBool = (v: unknown) => (typeof v === "boolean" ? v : null);
 const optInt = (v: unknown) => (typeof v === "number" && Number.isInteger(v) ? v : null);
 const isObject = (v: unknown): v is JsonObject => typeof v === "object" && v !== null && !Array.isArray(v);
+/** A string of a result that is shown to the user: as `optStr` reads it, without control characters. */
+const optShown = (v: unknown): string | null => {
+  const text = optStr(v);
+  return text === null ? null : terminalSafe(text);
+};
 
-/** Reads an account key record; a server answer that is not one is an error, never key material. */
+/**
+ * Reads an account key record; a server answer that is not one is an error, never key
+ * material. `kdf.id` stays as it was sent (it is compared, not shown); the date is shown.
+ */
 export function toAccountKeyRecord(data: unknown): AccountKeyRecord {
   const record: JsonObject = isObject(data) ? data : {};
   const kdf: JsonObject | null = isObject(record.kdf) ? record.kdf : null;
@@ -154,20 +163,21 @@ export function toAccountKeyRecord(data: unknown): AccountKeyRecord {
     salt: record.salt,
     mk_wrapped_pass: record.mk_wrapped_pass,
     mk_wrapped_recovery: record.mk_wrapped_recovery,
-    updated_at: optStr(record.updated_at),
+    updated_at: optShown(record.updated_at),
   };
 }
 
+/** The strings of a result are shown (the result block, a tool result), so they carry no control characters. */
 export function toEncryptedItemResult(data: JsonObject): EncryptedItemResult {
   return {
-    slug: str(data.slug),
-    url: str(data.url),
-    filename: optStr(data.filename),
+    slug: optShown(data.slug) ?? "",
+    url: optShown(data.url) ?? "",
+    filename: optShown(data.filename),
     encrypted: data.encrypted === true,
     encVersion: optInt(data.enc_version),
     burnAfterReading: optBool(data.burn_after_reading),
     oneTimeDownload: optBool(data.one_time_download),
-    expiresAt: optStr(data.expires_at),
+    expiresAt: optShown(data.expires_at),
     passwordProtected: optBool(data.password_protected),
   };
 }
@@ -229,7 +239,7 @@ async function apiError(resp: Response): Promise<ApiError> {
     const parsed: unknown = JSON.parse(raw);
     if (isObject(parsed)) {
       const code = typeof parsed.code === "string" ? parsed.code : undefined;
-      return { status: resp.status, text: typeof parsed.message === "string" ? parsed.message : raw, code };
+      return { status: resp.status, text: typeof parsed.message === "string" ? terminalSafe(parsed.message) : raw, code };
     }
   } catch {
     // a plain-text detail

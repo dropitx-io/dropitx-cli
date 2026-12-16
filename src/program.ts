@@ -20,6 +20,7 @@ import { ConfirmRequiredError, type OpenedItem, type PageTarget, PageError, pars
 import { type Ask, askLine, askPasswordConfirmed } from "./prompt.js";
 import { qrTerminal, saveQrImage } from "./qr.js";
 import { BUNDLED_SKILL_DIR, installSkill, skillDestination } from "./skill-install.js";
+import { terminalSafe } from "./terminal.js";
 import { addComment, listComments } from "./v1-client.js";
 import { type UploadOptions, type UploadResult, uploadFile, uploadStdin, uploadText } from "./uploader.js";
 import { VERSION } from "./version.js";
@@ -466,7 +467,7 @@ export function buildProgram(io: CliIO): Command {
           [
             ["Status", "set up"],
             ["Updated", record.updated_at ?? "unknown"],
-            ["Key derivation", `${record.kdf.id} (${record.kdf.iterations.toLocaleString("en-US")} iterations)`],
+            ["Key derivation", `${terminalSafe(record.kdf.id)} (${record.kdf.iterations.toLocaleString("en-US")} iterations)`],
           ],
           p,
         ),

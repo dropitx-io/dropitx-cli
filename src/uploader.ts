@@ -2,6 +2,7 @@ import { existsSync, openAsBlob, statSync } from "node:fs";
 import { basename } from "node:path";
 import { getApiKey, getApiUrl } from "./config.js";
 import { errorDetail, request } from "./http.js";
+import { terminalSafe } from "./terminal.js";
 
 export interface UploadOptions {
   password?: string;
@@ -24,16 +25,16 @@ export interface UploadResult {
 const FILE_TIMEOUT_MS = 300_000; // large files
 const TEXT_TIMEOUT_MS = 60_000;
 
-/** The server returns `deleteToken` in camelCase; every other field is snake_case. */
+/** The server returns `deleteToken` in camelCase; every other field is snake_case. The strings are shown, so they carry no control characters. */
 export function toUploadResult(data: Record<string, unknown>): UploadResult {
-  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const shown = (v: unknown) => terminalSafe(typeof v === "string" ? v : "");
   return {
-    slug: str(data.slug),
-    url: str(data.url),
-    filename: str(data.filename),
-    deleteToken: str(data.deleteToken),
+    slug: shown(data.slug),
+    url: shown(data.url),
+    filename: shown(data.filename),
+    deleteToken: shown(data.deleteToken),
     size: typeof data.size === "number" ? data.size : 0,
-    expiresAt: str(data.expires_at),
+    expiresAt: shown(data.expires_at),
     burnAfterReading: data.burn_after_reading === true,
     passwordProtected: data.password_protected === true,
   };
@@ -69,7 +70,7 @@ async function post(path: string, body: FormData | URLSearchParams, timeoutMs: n
   if (!resp.ok) {
     throw new UploadError(
       resp.status,
-      `HTTP ${resp.status} ${resp.statusText} for ${url}: ${await errorDetail(resp)}`,
+      `HTTP ${resp.status} ${terminalSafe(resp.statusText)} for ${url}: ${await errorDetail(resp)}`,
     );
   }
   return toUploadResult((await resp.json()) as Record<string, unknown>);
