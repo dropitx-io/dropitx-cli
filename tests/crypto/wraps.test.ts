@@ -1,7 +1,7 @@
 // Spec section 9, item 6: wraps — wrong passphrase, wrong recovery code (one symbol
 // changed, U in the code), a changed byte in a wrapped MK or DEK, a wrapped DEK
 // presented with another container.
-// Ported from the web's lib/crypto/wraps.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/wraps.test.mjs.
 import { expect, test } from "vitest";
 import {
   WRAP_CONTEXT_ACCOUNT,
@@ -97,7 +97,7 @@ test("a wrapped data key from one item never opens a container it was not made f
   await rejectsCode(unwrapItemKey(b.container, wrappedA, itemWrapKey), "DECRYPT_FAILED");
 });
 
-// --- PR 4a-3 item 6: the ArrayBuffers Web Crypto is handed are wiped ---
+// The ArrayBuffers Web Crypto is handed are wiped.
 
 type CapturePoint = "importKey" | "digest" | "encrypt";
 interface CapturedBuffer {

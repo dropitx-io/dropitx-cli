@@ -1,4 +1,4 @@
-// Shared support for the DXE1 tests, ported from the web's lib/crypto/test-support.mjs:
+// Shared support for the DXE1 tests, ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/test-support.mjs:
 // the golden vectors and a replayable random source, plus the two assertions the
 // ports share (a rejection with a CryptoError code, and a throw with one).
 import { readFileSync } from "node:fs";

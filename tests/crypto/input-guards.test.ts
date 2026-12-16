@@ -1,6 +1,6 @@
 // Spec section 9, item 8: record and input guards. Each guard gives its CryptoError
 // code and never another exception (no raw DOMException may leave the module).
-// Ported from the web's lib/crypto/input-guards.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/input-guards.test.mjs.
 import { expect, test } from "vitest";
 import {
   DEFAULT_MAX_PLAIN,

@@ -1,5 +1,5 @@
 // Spec section 9, item 3: tampering — every case throws CryptoError and returns no plaintext.
-// Ported from the web's lib/crypto/tamper.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/tamper.test.mjs.
 import { expect, test } from "vitest";
 import { CryptoError, type CryptoErrorCode, decryptItem, encryptItem } from "../../src/crypto/index.js";
 

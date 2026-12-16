@@ -1,7 +1,7 @@
 // Spec section 8, additions: rewrapAccountPassphrase and newRecoveryWrap — the
 // refusals, the wipes (the recovery secret is observable through the rng), the
 // draw order, and the round trips back through unlockAccount/recoverAccount.
-// Ported from the web's lib/crypto/rewrap.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/rewrap.test.mjs.
 import { expect, test } from "vitest";
 import {
   CryptoError,

@@ -1,9 +1,9 @@
 // The passphrase policy (src/passphrase-policy.ts): the product minimum of 15
-// code points (decided in the round-3 review: no second factor, OWASP treats
-// under 15 as weak without MFA), the 128 ceiling, reader counting (surrogate
+// code points (there is no second factor, and OWASP treats passwords under 15
+// characters as weak without MFA), the 128 ceiling, reader counting (surrogate
 // pairs, combining sequences), NFC equivalence, the bundled common list (which
 // keeps only entries of 15 or more code points), lone surrogates.
-// Ported from the web's lib/passphrase-policy.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/passphrase-policy.test.mjs.
 import { expect, test } from "vitest";
 import {
   PASSPHRASE_HINT,
@@ -18,11 +18,11 @@ const BASE_13 = "qz7xk92vbw3m8"; // 13 code points
 const WORD_14 = "xkq2v9zu1wpm4r"; // 14 code points
 const FOUR_WORDS = "tangerine vault soda quilt";
 
-// U16 (PR 4a-2 item 15 b): a failed blocklist load is not cached. This file's
-// first test: the blocklist has not loaded yet in this process (each test file
-// runs with fresh modules), so the lazy import can be made to fail exactly once
-// by breaking the global atob the loader decodes with. Every decode goes
-// through a counting wrapper, so the reload after the failure is counted too.
+// A failed blocklist load is not cached. This file's first test: the blocklist
+// has not loaded yet in this process (each test file runs with fresh modules),
+// so the lazy import can be made to fail exactly once by breaking the global
+// atob the loader decodes with. Every decode goes through a counting wrapper,
+// so the reload after the failure is counted too.
 test("a failed blocklist load is not cached: the next check loads again, in-flight checks share the load", async () => {
   const realAtob = globalThis.atob;
   let atobCalls = 0;
@@ -170,8 +170,8 @@ test("a lone surrogate is refused", async () => {
   expect(long.reason).toBe("lone_surrogate");
 });
 
-// PR 4a-3 item 6: the policy's own buffers are wiped — the passphrase's UTF-8
-// bytes handed to digest, and the full digest — on success and on a throw.
+// The policy's own buffers are wiped — the passphrase's UTF-8 bytes handed to
+// digest, and the full digest — on success and on a throw.
 test("the policy's digest buffers are wiped: the passphrase bytes and the full digest", async () => {
   const captured: { buffer: ArrayBufferLike; atCapture: Uint8Array }[] = [];
   let failNext = false;

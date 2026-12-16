@@ -1,5 +1,5 @@
 // Spec section 9, item 1: assert every value of every vector in dxe1-vectors.json.
-// Ported from the web's lib/crypto/vectors.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/vectors.test.mjs.
 import { readFile } from "node:fs/promises";
 import { expect, test } from "vitest";
 import {

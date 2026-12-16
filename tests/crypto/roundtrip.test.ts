@@ -1,5 +1,5 @@
 // Spec section 9, items 2 and 7: round trips at boundary sizes, and determinism.
-// Ported from the web's lib/crypto/roundtrip.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/roundtrip.test.mjs.
 import { expect, test } from "vitest";
 import {
   CryptoError,
@@ -98,8 +98,8 @@ test(
   },
 );
 
-// U17 (PR 4a-2 item 16): decryptItem leaves one copy of the plaintext, the one
-// it returns. The chunk answers of subtle.decrypt and the concatenated buffer
+// decryptItem leaves one copy of the plaintext, the one it returns. The chunk
+// answers of subtle.decrypt and the concatenated buffer
 // are zeroed once the returned array is built — and on every throw. The
 // concatenated buffer is observed through the DataView the meta parsing builds
 // on it (the only DataView whose backing buffer is not the container).

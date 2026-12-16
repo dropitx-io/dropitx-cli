@@ -2,7 +2,7 @@
 // bad mime, over-long name, bad kind. Containers are sealed by hand here because
 // encryptItem always wraps the plaintext in its own valid meta frame; a hostile
 // meta frame has to reach the reader as the plaintext itself.
-// Ported from the web's lib/crypto/meta.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/meta.test.mjs.
 import { expect, test } from "vitest";
 import { concatBytes, decryptItem, utf8Encode, validateItemMeta } from "../../src/crypto/index.js";
 import { rejectsCode, throwsCode } from "./test-support.js";

@@ -1,6 +1,6 @@
 // Spec sections 2, 3 and 7 at the edges: encodings, passphrase policy, recovery mapping,
 // link fragments, error hygiene.
-// Ported from the web's lib/crypto/units.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/units.test.mjs.
 import { expect, test } from "vitest";
 import {
   CryptoError,

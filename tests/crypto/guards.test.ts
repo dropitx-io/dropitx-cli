@@ -1,5 +1,5 @@
 // Spec section 9, item 4: guards fire before any large allocation.
-// Ported from the web's lib/crypto/guards.test.mjs.
+// Ported from dropitx-io/dropitx at 7b9eaef, lib/crypto/guards.test.mjs.
 import { expect, test } from "vitest";
 import { concatBytes, decryptItem, encryptItem, equalBytes } from "../../src/crypto/index.js";
 import { rejectsCode } from "./test-support.js";
