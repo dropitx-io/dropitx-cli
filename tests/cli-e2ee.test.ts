@@ -508,6 +508,46 @@ describe("upload --encrypt", () => {
   });
 });
 
+describe("--key-stdin on a terminal", () => {
+  const REFUSED = "Error: --key-stdin was given but stdin is a terminal: the passphrase would show as it is typed.";
+
+  it("is refused in every command that reads the passphrase from stdin, before any request and any prompt", async () => {
+    const commands: string[][] = [
+      ["key", "init", "--key-stdin"],
+      ["upload", file("a.txt"), "--encrypt", "--key-stdin"],
+      ["text", "words", "--encrypt", "--key-stdin"],
+      ["get", "own-one", "--unlock", "--key-stdin"],
+    ];
+    for (const args of commands) {
+      const io = await fakeIO({ stdin: `${PASSPHRASE}\n`, hidden: ["never asked"] });
+      io.stdinIsTTY = true;
+      expect(await run(args, io), args.join(" ")).toBe(1);
+      expect(errorLines(io), args.join(" ")).toEqual([REFUSED]);
+      expect(io.stderr(), args.join(" ")).toContain("Leave --key-stdin out to be asked for the passphrase");
+      expect(io.hiddenQuestions, args.join(" ")).toHaveLength(0);
+      expect(io.stdout() + io.stderr(), args.join(" ")).not.toContain(PASSPHRASE);
+    }
+    expect(api.state.seen).toEqual([]);
+    expect(api.state.puts).toBe(0);
+    expect(api.state.items.size).toBe(0);
+  });
+
+  it("the bare command with a terminal behind it prints its help and reads nothing", async () => {
+    const io = await fakeIO({ hidden: ["never asked"] });
+    expect(await run(["--encrypt", "--key-stdin"], io)).toBe(0);
+    expect(io.stdout()).toContain("Usage:");
+    expect(api.state.seen).toEqual([]);
+  });
+
+  it("with a pipe behind it, the passphrase is still read from stdin and nothing is asked", async () => {
+    const io = await fakeIO({ stdin: `${PASSPHRASE}\n`, hidden: ["never asked"] });
+    expect(await run(["text", "words", "--encrypt", "--key-stdin", "--slug", "text-stdin"], io)).toBe(0);
+    expect(io.hiddenQuestions).toHaveLength(0);
+    expect(api.state.seen).toEqual(["GET /api/account/key", "POST /api/encrypted"]);
+    expectNoSecrets(io, b64urlDecode(keyOfUrl(urlLine(io))));
+  });
+});
+
 describe("get", () => {
   it("opens the page from the full link and writes it to stdout; the name goes to stderr", async () => {
     const content = "# Top secret\n\nbody\n";

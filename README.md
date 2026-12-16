@@ -180,7 +180,9 @@ Options:
 
 With no files, `upload` reads piped stdin. Bare `dropitx` does the same and
 accepts the same options before any command name. With `--key-stdin`, stdin
-carries the passphrase, so give `upload` file arguments.
+carries the passphrase, so give `upload` file arguments. `--key-stdin` is for
+pipes: in a terminal it is refused, because the passphrase would show as it
+is typed. Leave it out there and the passphrase is asked for, hidden.
 
 ### `dropitx text`
 

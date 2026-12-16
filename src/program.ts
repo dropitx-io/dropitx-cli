@@ -176,9 +176,16 @@ export function buildProgram(io: CliIO): Command {
   }
 
   const REFUSE_KEY_STDIN_PIPE = "Error: With --key-stdin, stdin carries the passphrase: give upload file arguments instead.";
+  const REFUSE_KEY_STDIN_TERMINAL = "Error: --key-stdin was given but stdin is a terminal: the passphrase would show as it is typed.";
+
+  /** On a terminal --key-stdin would echo the passphrase as it is typed: refuse it before anything is asked or fetched. */
+  const refuseKeyStdinOnTerminal = (f: KeyFlags): void => {
+    if (f.keyStdin && io.stdinIsTTY) fail(REFUSE_KEY_STDIN_TERMINAL, "Leave --key-stdin out to be asked for the passphrase, or pipe it in.");
+  };
 
   /** `upload <file>... --encrypt`: one passphrase for all files, each sealed on its own. */
   async function uploadFilesEncrypted(files: string[], f: UploadFlags) {
+    refuseKeyStdinOnTerminal(f);
     const opts = await uploadOptions({ ...f, expires: encryptedExpires(f.expires), slug: files.length === 1 ? f.slug : undefined });
     const account = await unlockAccount({ keyStdin: f.keyStdin });
     try {
@@ -346,6 +353,7 @@ export function buildProgram(io: CliIO): Command {
     { qrFile: false },
   ).action(async (content: string, f: UploadFlags & { filename?: string }) => {
     if (f.encrypt) {
+      refuseKeyStdinOnTerminal(f);
       const meta = buildItemMeta(f.filename ?? UNTITLED_NAME, pageMime(f.filename));
       const opts = await uploadOptions({ ...f, expires: encryptedExpires(f.expires) });
       const account = await unlockAccount({ keyStdin: f.keyStdin });
@@ -406,6 +414,7 @@ export function buildProgram(io: CliIO): Command {
     .description("Create the account key and print its recovery code once. Asks for a passphrase, typed twice and hidden.")
     .option("--key-stdin", "Read the passphrase from stdin (one line)")
     .action(async (f: KeyFlags) => {
+      refuseKeyStdinOnTerminal(f);
       let existing: Awaited<ReturnType<typeof getAccountKey>>;
       try {
         existing = await getAccountKey();
@@ -477,6 +486,7 @@ export function buildProgram(io: CliIO): Command {
     .option("--key-stdin", "Read the account passphrase from stdin (one line)")
     .option("-y, --yes", "Read the page even when reading uses it up (burn after reading, one download)")
     .action(async (target: string, f: GetFlags) => {
+      if (f.unlock === true) refuseKeyStdinOnTerminal(f);
       let page: PageTarget;
       try {
         page = parsePageTarget(target);
