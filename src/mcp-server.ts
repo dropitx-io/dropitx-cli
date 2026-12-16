@@ -282,7 +282,6 @@ export function createServer(options: ServerOptions = {}): McpServer {
   const session = new AccountKeySession(() => unlockFromEnvironmentOrTerminal(options.hiddenPrompt, options.notice));
   const accountKey: AccountKeySource = options.accountKey ?? (() => session.get());
 
-  /** Seals page content under the given meta. */
   const sealPage = async (a: { content: string }, meta: ItemMeta, account: UnlockedAccount) => sealItem(utf8Encode(a.content), meta, account);
 
   /** The owner's opener: the account key stays unlocked in the server until it exits. */
@@ -295,7 +294,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
    * What an encrypted update keeps when title or filename is omitted: the page's
    * current name or mime, as a plain page keeps them. Read from the page through the
    * shared read rules, so a page that deletes itself once read is refused before
-   * anything is fetched. Nothing is read when both are given.
+   * its content is fetched. Nothing is read when both are given.
    */
   const keptForUpdate = async (
     a: { title: string | null; filename: string | null },
@@ -313,7 +312,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
     }
   };
 
-  /** publish_page with encrypt: the page is sealed here, then stored through the encrypted route. The name shown is the title, else the filename. */
+  /** publish_page with encrypt: the page is sealed here, then stored through the encrypted route. */
   const publishEncrypted = async (a: {
     content: string;
     title: string | null;
@@ -345,11 +344,13 @@ export function createServer(options: ServerOptions = {}): McpServer {
     // slug), never from the API's answer: the address lands in a command the tool suggests.
     const { slug, url } = page ?? parsePageTarget(a.slug);
     const key = page?.key ?? null;
+    // The read wipes the key it is given, so whether the link carried one is known before it.
+    const fromLink = key !== null;
     const opened = await readEncryptedPage({
       slug,
       url,
       key,
-      useOwner: key === null,
+      useOwner: !fromLink,
       confirm: a.confirm_consume,
       unlockOwner: ownerOpener,
     });
@@ -362,9 +363,8 @@ export function createServer(options: ServerOptions = {}): McpServer {
       name,
       mime: opened.meta.mime,
     };
-    // The caller already holds the link with its key (the copy given to the read is wiped),
-    // so the result repeats no key. Without a key in the link, the account key opened the page.
-    const saveWith = key ? "`dropitx get` and the same link you passed" : `\`dropitx get ${url} --unlock\``;
+    // The caller already holds the link with its key, so the result repeats none of it.
+    const saveWith = fromLink ? "`dropitx get` and the same link you passed" : `\`dropitx get ${url} --unlock\``;
     if (opened.meta.kind === "binary") {
       return { ...facts, size: opened.plaintext.length, hint: `This page holds a binary item (a file, not text). Save it with ${saveWith}.` };
     }
