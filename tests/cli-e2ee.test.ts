@@ -863,6 +863,21 @@ describe("get", () => {
       expect(await run(["get", `once-one#key=${b64urlEncode(sealed.dataKey)}`], io)).toBe(1);
       expect(io.stderr()).toContain("This page allows one download: reading it now uses it up. Continue? [y/N] ");
     });
+
+    it("metadata that says burn after reading in any other way than false, 0 or null asks too, and nothing is read on n", async () => {
+      const { url } = await uploadEncrypted(file("s.md", "once\n"), "truthy-one");
+      for (const said of [1, "true", "false"]) {
+        api.setOverride((req) =>
+          req.path === "/api/shares/truthy-one"
+            ? { status: 200, json: { slug: "truthy-one", encrypted: true, enc_version: 1, has_password: false, burn_after_reading: said } }
+            : undefined,
+        );
+        const no = await terminal("n");
+        expect(await run(["get", url], no), String(said)).toBe(1);
+        expect(no.stderr(), String(said)).toContain("This page burns after reading: reading it now uses it up. Continue? [y/N] ");
+      }
+      expect(api.state.seen.filter((request) => request.endsWith("/content"))).toHaveLength(0);
+    });
   });
 
   it("needs no API key: the share routes are public and get no Authorization header", async () => {

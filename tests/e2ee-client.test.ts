@@ -13,6 +13,8 @@ import {
   getShareMeta,
   putAccountKey,
   toEncryptedItemResult,
+  toShareContent,
+  toShareMeta,
   updateEncryptedItem,
 } from "../src/e2ee-client.js";
 import { getDocument, type V1ClientError } from "../src/v1-client.js";
@@ -405,6 +407,24 @@ describe(route("getShareMeta / getShareContent", "the public share routes"), () 
     const error = (await rejection(getShareMeta("abc123"))) as E2eeClientError;
     expect(error.status).toBe(0);
     expect(error.message).toMatch(/^Network error: /);
+  });
+});
+
+describe("the share flags", () => {
+  const flags = ["burn_after_reading", "one_time_download"] as const;
+
+  it("burn_after_reading and one_time_download read as set unless the server says no with false, 0 or null, or says nothing", () => {
+    for (const flag of flags) {
+      for (const no of [false, 0, null, undefined]) {
+        expect(toShareMeta({ [flag]: no })[flag], `${flag}: ${String(no)}`).toBe(false);
+      }
+      for (const yes of [true, 1, "true", "false", "", "0", {}, -1]) {
+        expect(toShareMeta({ [flag]: yes })[flag], `${flag}: ${JSON.stringify(yes)}`).toBe(true);
+      }
+    }
+    // The content answer carries one of the two.
+    for (const no of [false, 0, null, undefined]) expect(toShareContent({ burn_after_reading: no }).burn_after_reading, String(no)).toBe(false);
+    for (const yes of [1, "true", "false"]) expect(toShareContent({ burn_after_reading: yes }).burn_after_reading, JSON.stringify(yes)).toBe(true);
   });
 });
 

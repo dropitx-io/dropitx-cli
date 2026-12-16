@@ -291,6 +291,21 @@ describe("get_page on an encrypted page", () => {
     expect(textOf(again)).toBe("Error executing tool get_page: This page is no longer available: it was read once, burned or has expired.");
   });
 
+  it("metadata that says burn after reading in any other way than false, 0 or null is refused too, and nothing is read", async () => {
+    const link = await sealWithWeb("truthy-one", encoder.encode("once\n"), { name: "once", mime: "text/plain", kind: "text" });
+    for (const said of [1, "true"]) {
+      api.setOverride((req) =>
+        req.path === "/api/shares/truthy-one"
+          ? { status: 200, json: { slug: "truthy-one", encrypted: true, enc_version: 1, has_password: false, burn_after_reading: said } }
+          : undefined,
+      );
+      const r = await callTool("get_page", { slug: link });
+      expect(r.isError, String(said)).toBe(true);
+      expect(textOf(r), String(said)).toContain("This page deletes itself once read (burn after reading or one download), so reading it now uses it up.");
+    }
+    expect(api.state.seen.filter((request) => request.endsWith("/content"))).toHaveLength(0);
+  });
+
   it("a binary item returns name, mime and size with a hint to use dropitx get", async () => {
     const bytes = new Uint8Array(900);
     for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 29) % 256 | 1;

@@ -140,6 +140,11 @@ export interface EncryptedUpdateOptions {
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const optStr = (v: unknown) => (typeof v === "string" ? v : null);
 const bool = (v: unknown) => (typeof v === "boolean" ? v : false);
+/**
+ * A flag that makes a read use the page up, read from its safe side: set unless the server
+ * said no with false, 0 or null, or said nothing. Any other spelling counts as set.
+ */
+const consumingFlag = (v: unknown) => !(v === false || v === 0 || v === null || v === undefined);
 const optBool = (v: unknown) => (typeof v === "boolean" ? v : null);
 const optInt = (v: unknown) => (typeof v === "number" && Number.isInteger(v) ? v : null);
 const isObject = (v: unknown): v is JsonObject => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -204,9 +209,9 @@ export function toShareMeta(data: JsonObject): ShareMeta {
     expires_at: optStr(data.expires_at),
     is_private: bool(data.is_private),
     has_password: bool(data.has_password),
-    burn_after_reading: bool(data.burn_after_reading),
+    burn_after_reading: consumingFlag(data.burn_after_reading),
     burned: bool(data.burned),
-    one_time_download: bool(data.one_time_download),
+    one_time_download: consumingFlag(data.one_time_download),
     encrypted: bool(data.encrypted),
     enc_version: optInt(data.enc_version),
     dek_wrapped_owner: optStr(data.dek_wrapped_owner),
@@ -224,7 +229,7 @@ export function toShareContent(data: JsonObject): ShareContent {
     encrypted: bool(data.encrypted),
     enc_version: optInt(data.enc_version),
     dek_wrapped_owner: optStr(data.dek_wrapped_owner),
-    burn_after_reading: bool(data.burn_after_reading),
+    burn_after_reading: consumingFlag(data.burn_after_reading),
     burned: bool(data.burned),
     is_private: bool(data.is_private),
     password_protected: bool(data.password_protected),
