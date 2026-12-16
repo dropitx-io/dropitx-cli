@@ -150,7 +150,10 @@ export function readHiddenOn(
         if (ch === "\u0003") return finish(new Error("Aborted"));
         if (ch === "\u0004" && value === "") return finish(new Error("Aborted"));
         if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
-        else value += ch;
+        else if (ch === "\u0015") value = "";
+        // The keys above are the ones the prompt answers to. Any other control character
+        // (Ctrl-Z, a tab, NUL, ESC) is not text someone means to put in a passphrase.
+        else if (ch > "\u001f") value += ch;
       }
     };
     // Heard first, and ahead of any listener the process already has: the terminal is never

@@ -81,6 +81,38 @@ describe("askLine", () => {
 });
 
 describe("readHiddenOn", () => {
+  it("takes typed text only: a control key it does not handle is ignored, and Ctrl-U clears the line", async () => {
+    const cases: [string, string, string][] = [
+      ["\u001aphrase\u001a", "phrase", "Ctrl-Z, before and after"],
+      ["a\tb", "ab", "the tab"],
+      ["a\u0000b\u0007c\u001bdc", "abcdc", "NUL, BEL and ESC"],
+      ["ab\u0004c", "abc", "Ctrl-D on a line that is not empty"],
+      ["\u001b[A\u001b[Bphrase", "[A[Bphrase", "an escape sequence: its ESC is dropped, the rest is typed text"],
+      ["wrong\u0015right", "right", "Ctrl-U clears what was typed"],
+      ["ab\u0015\u0015c", "c", "Ctrl-U on an empty line changes nothing"],
+      ["ab\u007fc", "ac", "DEL erases"],
+      ["ab\bc", "ac", "Ctrl-H erases"],
+      ["phrase é 中文", "phrase é 中文", "letters outside ASCII are typed text"],
+    ];
+    for (const [typed, expected, name] of cases) {
+      const { terminal, answer } = prompt();
+      terminal.type(typed);
+      terminal.type("\r");
+      expect(await answer, name).toBe(expected);
+      expect(terminal.written, name).toBe("Account passphrase: \n");
+    }
+  });
+
+  it("Ctrl-C, and Ctrl-D on an empty line, abort with the terminal put back", async () => {
+    for (const typed of ["\u0003", "\u0004", "never\u0015\u0004"]) {
+      const { terminal, answer } = prompt();
+      terminal.type(typed);
+      await expect(answer, JSON.stringify(typed)).rejects.toThrow("Aborted");
+      expect(terminal.modes).toEqual([true, false]);
+      expect(terminal.written).toBe("Account passphrase: \n");
+    }
+  });
+
   it("asks without echoing, reads until Enter, and puts the terminal back", async () => {
     const { terminal, raised, answer } = prompt();
     terminal.type("sec");

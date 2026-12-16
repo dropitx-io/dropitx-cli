@@ -218,7 +218,9 @@ Usage: dropitx key init [--key-stdin]
 `key init` creates the account key that encrypted pages are sealed with. It
 asks for a passphrase, typed twice and not shown (at least 15 characters, not
 a common password), and prints a recovery code once: keep it, it is the only
-way back in if the passphrase is lost. The CLI never stores the passphrase,
+way back in if the passphrase is lost. At the prompt Backspace erases and
+Ctrl-U starts the line over; other control keys are ignored, and Ctrl-C
+aborts. The CLI never stores the passphrase,
 and it is never an argument. `key status` says whether a key exists and when
 it was last updated. Both need an API key.
 
