@@ -93,18 +93,21 @@ export function isValidUtf8(bytes: Uint8Array): boolean {
 }
 
 /**
- * The container meta for a file. `.md` is text/markdown and `.html`/`.htm` are text/html;
- * any other file whose bytes are valid UTF-8 is text/plain with kind `text`; anything
- * else is kind `binary` with a lower-case `type/subtype` from a small extension table,
- * or application/octet-stream. Never a `;charset` parameter.
+ * The container meta for a file, decided by its bytes first. A file whose bytes are not
+ * valid UTF-8 is kind `binary` whatever its extension, because the web viewer decodes a
+ * text item strictly and cannot show such a page; its mime is a lower-case `type/subtype`
+ * from a small extension table, or application/octet-stream. A file whose bytes are valid
+ * UTF-8 is a text item: `.md` is text/markdown, `.html`/`.htm` are text/html, anything
+ * else is text/plain. Never a `;charset` parameter.
  */
 export function fileItemMeta(name: string, bytes: Uint8Array): ItemMeta {
   const cleanName = buildItemMeta(baseName(name)).name;
   const extension = extensionOf(name);
-  if (extension === "md") return { v: 1, name: cleanName, mime: "text/markdown", kind: "text" };
-  if (extension === "html" || extension === "htm") return { v: 1, name: cleanName, mime: "text/html", kind: "text" };
-  if (isValidUtf8(bytes)) return { v: 1, name: cleanName, mime: "text/plain", kind: "text" };
-  return { v: 1, name: cleanName, mime: BINARY_MIMES[extension] ?? "application/octet-stream", kind: "binary" };
+  if (!isValidUtf8(bytes)) {
+    return { v: 1, name: cleanName, mime: BINARY_MIMES[extension] ?? "application/octet-stream", kind: "binary" };
+  }
+  const mime = extension === "md" ? "text/markdown" : extension === "html" || extension === "htm" ? "text/html" : "text/plain";
+  return { v: 1, name: cleanName, mime, kind: "text" };
 }
 
 // Control characters (C0 and C1), every format character — the bidi controls, the

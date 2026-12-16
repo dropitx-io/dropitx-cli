@@ -360,6 +360,15 @@ describe("upload --encrypt", () => {
     expect(opened.meta).toEqual({ v: 1, name: "photo.png", mime: "image/png", kind: "binary" });
   });
 
+  it("a .md or .html file that is not valid UTF-8 is sealed as a binary file, not as a page", async () => {
+    const bytes = Buffer.concat([Buffer.from("# Not a page\n"), Buffer.from([0xff, 0xfe, 0x00, 0x81])]);
+    const { io, url } = await uploadEncrypted(file("broken.md", bytes), "broken-md");
+    const opened = await web.decryptItem(new Uint8Array(api.state.items.get("broken-md")!.container), b64urlDecode(keyOfUrl(url)));
+    expect(opened.plaintext).toEqual(new Uint8Array(bytes));
+    expect(opened.meta).toEqual({ v: 1, name: "broken.md", mime: "application/octet-stream", kind: "binary" });
+    expectNoSecrets(io, b64urlDecode(keyOfUrl(url)));
+  });
+
   it("a file over 50 MiB is refused before anything is encrypted or sent", async () => {
     const path = file("huge.bin", Buffer.alloc(DEFAULT_MAX_PLAIN + 1, 0xff));
     const io = await fakeIO({ hidden: [PASSPHRASE] });

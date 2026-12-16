@@ -202,6 +202,10 @@ With `--encrypt`, `text` is sealed as a page: `.html` and `.htm` stay HTML,
 anything else is Markdown. Without `--filename` the page is named
 "Untitled document".
 
+A file is typed by its bytes: one that is not valid UTF-8 is stored as a
+binary file whatever its name, so a `.md` or `.html` name does not make it
+a page.
+
 ### `dropitx key`
 
 ```

@@ -89,10 +89,19 @@ describe("isValidUtf8", () => {
 });
 
 describe("fileItemMeta", () => {
-  it("is markdown for .md and HTML for .html and .htm, by extension alone", () => {
+  it("is markdown for .md and HTML for .html and .htm when the bytes are valid UTF-8", () => {
     expect(fileItemMeta("notes.md", encoder.encode("# hi"))).toEqual({ v: 1, name: "notes.md", mime: "text/markdown", kind: "text" });
     expect(fileItemMeta("page.htm", encoder.encode("<p>hi</p>"))).toEqual({ v: 1, name: "page.htm", mime: "text/html", kind: "text" });
     expect(fileItemMeta("/tmp/page.HTML", encoder.encode("x"))).toEqual({ v: 1, name: "page.HTML", mime: "text/html", kind: "text" });
+  });
+
+  it("is a binary item whatever its extension when the bytes are not valid UTF-8: the web viewer cannot show such a page", () => {
+    const bytes = new Uint8Array([0x23, 0x20, 0x48, 0xff, 0xfe, 0x0a]); // "# H", then two bytes no UTF-8 text holds
+    expect(fileItemMeta("notes.md", bytes)).toEqual({ v: 1, name: "notes.md", mime: "application/octet-stream", kind: "binary" });
+    expect(fileItemMeta("page.html", bytes)).toEqual({ v: 1, name: "page.html", mime: "application/octet-stream", kind: "binary" });
+    expect(fileItemMeta("page.htm", bytes)).toEqual({ v: 1, name: "page.htm", mime: "application/octet-stream", kind: "binary" });
+    // A binary type still comes from the extension table.
+    expect(fileItemMeta("photo.png", bytes)).toEqual({ v: 1, name: "photo.png", mime: "image/png", kind: "binary" });
   });
 
   it("is text/plain for any other file whose bytes are valid UTF-8, with kind text", () => {
