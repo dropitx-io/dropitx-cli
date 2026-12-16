@@ -22,7 +22,7 @@ import {
   openOwnerItem,
   sealItem,
 } from "./account-key.js";
-import { b64urlEncode, utf8Decode, utf8Encode, withKeyFragment, wipe } from "./crypto/index.js";
+import { type ItemMeta, utf8Decode, utf8Encode, withKeyFragment, wipe } from "./crypto/index.js";
 import {
   ENCRYPTED_VERSIONS_MESSAGE,
   type EncryptedItemResult,
@@ -30,7 +30,7 @@ import {
   updateEncryptedItem,
 } from "./e2ee-client.js";
 import { UNTITLED_NAME, buildItemMeta, displayName, pageMime } from "./items.js";
-import { ConfirmRequiredError, type PageTarget, parsePageTarget, readEncryptedPage } from "./page-reader.js";
+import { ConfirmRequiredError, type OwnerOpener, type PageTarget, parsePageTarget, readEncryptedPage } from "./page-reader.js";
 import { readHidden, tellTerminal } from "./prompt.js";
 import type { CliIO } from "./program.js";
 import {
@@ -116,6 +116,10 @@ const PLAIN_TO_ENCRYPTED_MESSAGE = "Turning a plain page into an encrypted one i
 const ENCRYPTED_WITHOUT_FLAG_MESSAGE =
   "This page is end-to-end encrypted: call update_page with encrypt true to change it (the new content is sealed on this machine first).";
 const REVISION_WARNING = "This page is end-to-end encrypted, so expected_revision cannot be checked: the last write wins.";
+const SELF_DELETING_NEEDS_BOTH_MESSAGE =
+  "This page deletes itself once read, so its current name cannot be read without using it up: pass both title and filename to update it.";
+const PRIVATE_NEEDS_BOTH_MESSAGE =
+  "This page is private, so its current name cannot be read through the API: pass both title and filename to update it.";
 
 /** Where a tool gets an unlocked account key. */
 export type AccountKeySource = () => Promise<UnlockedAccount>;
@@ -271,13 +275,38 @@ export function createServer(options: ServerOptions = {}): McpServer {
   const session = new AccountKeySession(() => unlockFromEnvironmentOrTerminal(options.hiddenPrompt, options.notice));
   const accountKey: AccountKeySource = options.accountKey ?? (() => session.get());
 
-  /** Seals page content for an encrypted page. The name shown is the title, else the filename. */
-  const sealPage = async (a: { content: string; title: string | null; filename: string | null }, account: UnlockedAccount) => {
-    const meta = buildItemMeta(a.title ?? a.filename ?? UNTITLED_NAME, pageMime(a.filename));
-    return { meta, sealed: await sealItem(utf8Encode(a.content), meta, account) };
+  /** Seals page content under the given meta. */
+  const sealPage = async (a: { content: string }, meta: ItemMeta, account: UnlockedAccount) => sealItem(utf8Encode(a.content), meta, account);
+
+  /** The owner's opener: the account key stays unlocked in the server until it exits. */
+  const ownerOpener = async (): Promise<OwnerOpener> => {
+    const account = await accountKey();
+    return { open: (container, dekWrapped) => openOwnerItem(container, dekWrapped, account), close: () => {} };
   };
 
-  /** publish_page with encrypt: the page is sealed here, then stored through the encrypted route. */
+  /**
+   * What an encrypted update keeps when title or filename is omitted: the page's
+   * current name or mime, as a plain page keeps them. Read from the page through the
+   * shared read rules, so a page that deletes itself once read is refused before
+   * anything is fetched. Nothing is read when both are given.
+   */
+  const keptForUpdate = async (
+    a: { title: string | null; filename: string | null },
+    page: { slug: string; url: string; isPrivate: boolean },
+  ): Promise<{ name?: string; mime?: string }> => {
+    if (a.title !== null && a.filename !== null) return {};
+    // No route reads a private encrypted page for an API key.
+    if (page.isPrivate) throw new Error(PRIVATE_NEEDS_BOTH_MESSAGE);
+    try {
+      const current = await readEncryptedPage({ slug: page.slug, url: page.url, key: null, useOwner: true, confirm: false, unlockOwner: ownerOpener });
+      return { name: current.meta.name, mime: current.meta.mime };
+    } catch (error) {
+      if (error instanceof ConfirmRequiredError) throw new Error(SELF_DELETING_NEEDS_BOTH_MESSAGE);
+      throw error;
+    }
+  };
+
+  /** publish_page with encrypt: the page is sealed here, then stored through the encrypted route. The name shown is the title, else the filename. */
   const publishEncrypted = async (a: {
     content: string;
     title: string | null;
@@ -285,7 +314,8 @@ export function createServer(options: ServerOptions = {}): McpServer {
     is_private: boolean;
     expires_in_seconds: number | null;
   }): Promise<JsonObject> => {
-    const { sealed } = await sealPage(a, await accountKey());
+    const meta = buildItemMeta(a.title ?? a.filename ?? UNTITLED_NAME, pageMime(a.filename));
+    const sealed = await sealPage(a, meta, await accountKey());
     try {
       const item = await createEncryptedItem(sealed.container, sealed.dekWrapped, {
         isPrivate: a.is_private ? true : undefined,
@@ -314,11 +344,7 @@ export function createServer(options: ServerOptions = {}): McpServer {
       key,
       useOwner: key === null,
       confirm: a.confirm_consume,
-      unlockOwner: async () => {
-        const account = await accountKey();
-        // The key stays unlocked in the server until it exits.
-        return { open: (container, dekWrapped) => openOwnerItem(container, dekWrapped, account), close: () => {} };
-      },
+      unlockOwner: ownerOpener,
     });
     const name = displayName(opened.meta);
     const facts: JsonObject = {
@@ -329,7 +355,9 @@ export function createServer(options: ServerOptions = {}): McpServer {
       name,
       mime: opened.meta.mime,
     };
-    const saveWith = key ? `\`dropitx get ${url}#key=${b64urlEncode(key)}\`` : `\`dropitx get ${url} --unlock\``;
+    // The caller already holds the link with its key (the copy given to the read is wiped),
+    // so the result repeats no key. Without a key in the link, the account key opened the page.
+    const saveWith = key ? "`dropitx get` and the same link you passed" : `\`dropitx get ${url} --unlock\``;
     if (opened.meta.kind === "binary") {
       return { ...facts, size: opened.plaintext.length, hint: `This page holds a binary item (a file, not text). Save it with ${saveWith}.` };
     }
@@ -412,9 +440,12 @@ Args:
     expected_revision: Optional revision you based this edit on (from get_page).
     encrypt: Set true for a page that was published with encrypt true: the new
         content is encrypted on this machine with your account key, and title
-        (else filename) becomes the name shown on the page. From here an
-        encrypted page cannot be made plain, and a plain page cannot be made
-        encrypted.
+        (else filename) becomes the name shown on the page. An omitted title
+        keeps the page's current name and an omitted filename its current
+        type, as for a plain page, except on a page that deletes itself once
+        read or is private, where both are needed because the current ones
+        cannot be read back. From here an encrypted page cannot be made
+        plain, and a plain page cannot be made encrypted.
 
 Returns:
     Dict with url, slug, title, filename, expires_at, and revision once the API reports it.
@@ -455,7 +486,12 @@ Returns:
         // Read first: an encrypted page stays encrypted, a plain one cannot be turned.
         const current = await getDocument(a.slug);
         if (!isEncrypted(current)) throw new Error(PLAIN_TO_ENCRYPTED_MESSAGE);
-        const { sealed } = await sealPage(a, await accountKey());
+        const kept = await keptForUpdate(a, { slug: a.slug, url: current.url, isPrivate: current.is_private });
+        const meta = buildItemMeta(
+          a.title ?? kept.name ?? UNTITLED_NAME,
+          a.filename !== null ? pageMime(a.filename) : (kept.mime ?? "text/markdown"),
+        );
+        const sealed = await sealPage(a, meta, await accountKey());
         try {
           const item = await updateEncryptedItem(a.slug, sealed.container, sealed.dekWrapped);
           return {

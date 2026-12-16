@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountKeySession, type UnlockedAccount, unlockAccountKey } from "../src/account-key.js";
-import { b64urlDecode, b64urlEncode, unwrapItemKey, wipe } from "../src/crypto/index.js";
+import { b64urlDecode, b64urlEncode, unwrapItemKey, wipe, wrapItemKey } from "../src/crypto/index.js";
 import { ENCRYPTED_VERSIONS_MESSAGE, NOT_FOUND_MESSAGE, PASSWORD_PROTECTED_MESSAGE } from "../src/e2ee-client.js";
 import { type ExitSignals, NO_PASSPHRASE_SOURCE_MESSAGE, createServer, wipeOnExit } from "../src/mcp-server.js";
 import { NoTerminalError } from "../src/prompt.js";
@@ -304,6 +304,29 @@ describe("get_page on an encrypted page", () => {
     expect(result.content).toBeUndefined();
   });
 
+  it("the hint for a binary item names the address and no key: a data key appears in a tool result only in url_with_key", async () => {
+    const link = await sealWithWeb("bin-two", new Uint8Array(300).fill(0xcd), { name: "archive.zip", mime: "application/zip", kind: "binary" });
+    const r = await callTool("get_page", { slug: link });
+    expect(r.isError).toBeFalsy();
+    expect(parsed(r).url).toBe("https://dropitx.site/s/bin-two");
+    // The caller already holds the link with its key; the result repeats no key, not even a dead one.
+    expect(parsed(r).hint).toBe("This page holds a binary item (a file, not text). Save it with `dropitx get` and the same link you passed.");
+    expect(textOf(r)).not.toContain("#key=");
+    expect(textOf(r)).not.toContain(keyOfUrl(link));
+    expect(textOf(r)).not.toMatch(/[A-Za-z0-9_-]{43}/);
+  });
+
+  it("the hint for a binary item opened with the account key names the address and --unlock", async () => {
+    // A file this account encrypted: its owner wrap is made with the account's item wrap key.
+    const file = await web.encryptItem(new Uint8Array(40).fill(0xcd), { v: 1, name: "blob.bin", mime: "application/octet-stream", kind: "binary" });
+    const ownerWrap = await wrapItemKey(file.container, file.dataKey, api.state.account!.itemWrapKey);
+    api.addItem("own-file", file.container, { dekWrapped: b64urlEncode(ownerWrap) });
+    const r = await callTool("get_page", { slug: "own-file" });
+    expect(r.isError, textOf(r)).toBeFalsy();
+    expect(parsed(r).hint).toBe("This page holds a binary item (a file, not text). Save it with `dropitx get https://dropitx.site/s/own-file --unlock`.");
+    expect(textOf(r)).not.toContain("#key=");
+  });
+
   it("the 404 and the password case say what the dropitx get command says", async () => {
     const link = await sealWithWeb("hidden-one", encoder.encode("x"), { name: "x", mime: "text/plain", kind: "text" });
     api.setOverride((req) => (req.path.startsWith("/api/shares/hidden-one") ? { status: 404, json: { detail: "Share not found" } } : undefined));
@@ -365,12 +388,96 @@ describe("get_page on an encrypted page", () => {
 });
 
 describe("update_page", () => {
+  /** Publishes an encrypted page and returns the tool's result. */
+  const publishEncryptedPage = async (args: Record<string, unknown>): Promise<Record<string, string>> => {
+    const r = await callTool("publish_page", { encrypt: true, ...args });
+    expect(r.isError, textOf(r)).toBeFalsy();
+    return parsed(r);
+  };
+  const contentReads = () => api.state.seen.filter((seen) => seen.endsWith("/content")).length;
+  /** What the web app's own code reads in the container the stub now holds for the page. */
+  const pageMetaNow = async (slug: string, urlWithKey: string) =>
+    (await web.decryptItem(new Uint8Array(api.state.items.get(slug)!.container), b64urlDecode(keyOfUrl(urlWithKey)))).meta;
+
+  it("an omitted title keeps the page's name", async () => {
+    const pub = await publishEncryptedPage({ content: "one", title: "Field notes", filename: "notes.md" });
+    const r = await callTool("update_page", { slug: pub.slug, content: "two", encrypt: true, filename: "notes.md" });
+    expect(r.isError, textOf(r)).toBeFalsy();
+    expect(await pageMetaNow(pub.slug, parsed(r).url_with_key)).toEqual({ v: 1, name: "Field notes", mime: "text/markdown", kind: "text" });
+  });
+
+  it("an omitted filename keeps the page's type", async () => {
+    const pub = await publishEncryptedPage({ content: "one", title: "Sheet", filename: "sheet.html" });
+    const r = await callTool("update_page", { slug: pub.slug, content: "two", encrypt: true, title: "Sheet" });
+    expect(r.isError, textOf(r)).toBeFalsy();
+    expect(await pageMetaNow(pub.slug, parsed(r).url_with_key)).toEqual({ v: 1, name: "Sheet", mime: "text/html", kind: "text" });
+  });
+
+  it("both omitted keeps both, with exactly one content read", async () => {
+    const pub = await publishEncryptedPage({ content: "one", title: "Field notes", filename: "notes.html" });
+    const before = contentReads();
+    const r = await callTool("update_page", { slug: pub.slug, content: "two", encrypt: true });
+    expect(r.isError, textOf(r)).toBeFalsy();
+    expect(await pageMetaNow(pub.slug, parsed(r).url_with_key)).toEqual({ v: 1, name: "Field notes", mime: "text/html", kind: "text" });
+    expect(contentReads() - before).toBe(1);
+  });
+
+  it("both given sends no content read", async () => {
+    const pub = await publishEncryptedPage({ content: "one", title: "A", filename: "a.md" });
+    const before = contentReads();
+    const r = await callTool("update_page", { slug: pub.slug, content: "two", encrypt: true, title: "B", filename: "b.html" });
+    expect(contentReads()).toBe(before);
+    expect(await pageMetaNow(pub.slug, parsed(r).url_with_key)).toEqual({ v: 1, name: "B", mime: "text/html", kind: "text" });
+  });
+
+  it("a page that deletes itself once read is not read for an omitted field: refused, both needed, content never fetched", async () => {
+    const pub = await publishEncryptedPage({ content: "once", title: "Burn", filename: "b.md" });
+    api.state.items.get(pub.slug)!.burn = true;
+    const before = contentReads();
+    const r = await callTool("update_page", { slug: pub.slug, content: "two", encrypt: true, title: "Burn" });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toBe(
+      "Error executing tool update_page: This page deletes itself once read, so its current name cannot be read without using it up: " +
+        "pass both title and filename to update it.",
+    );
+    expect(contentReads()).toBe(before);
+    expect(api.state.items.get(pub.slug)!.burned).toBe(false);
+    // With both given the update goes through, and still reads nothing.
+    const ok = await callTool("update_page", { slug: pub.slug, content: "two", encrypt: true, title: "Burn", filename: "b.md" });
+    expect(ok.isError, textOf(ok)).toBeFalsy();
+    expect(contentReads()).toBe(before);
+  });
+
+  it("a private page cannot be read back through the API either: both are needed, content never fetched", async () => {
+    const pub = await publishEncryptedPage({ content: "one", title: "Private", filename: "p.md" });
+    api.state.items.get(pub.slug)!.isPrivate = true;
+    const before = contentReads();
+    const r = await callTool("update_page", { slug: pub.slug, content: "two", encrypt: true, title: "Private" });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toBe(
+      "Error executing tool update_page: This page is private, so its current name cannot be read through the API: pass both title and filename to update it.",
+    );
+    expect(contentReads()).toBe(before);
+  });
+
+  it("the description states the rule in one sentence", async () => {
+    const { tools } = await client.listTools();
+    const description = (tools.find((t) => t.name === "update_page")?.description ?? "").replace(/\s+/g, " ");
+    expect(description).toMatch(/An omitted title keeps the page's current name and an omitted filename its current type[^.]*\./);
+  });
+
   it("on an encrypted page it seals the new content here and PUTs it to /api/encrypted/{slug}", async () => {
     const pub = parsed(await callTool("publish_page", { content: "first version", title: "Notes", encrypt: true }));
     const seen = api.state.seen.length;
     const r = await callTool("update_page", { slug: pub.slug, content: "second version", title: "Notes v2", encrypt: true });
     expect(r.isError).toBeFalsy();
-    expect(api.state.seen.slice(seen)).toEqual([`GET /api/v1/documents/${pub.slug}`, `PUT /api/encrypted/${pub.slug}`]);
+    // The filename is omitted here, so the current item is read back once to keep its type.
+    expect(api.state.seen.slice(seen)).toEqual([
+      `GET /api/v1/documents/${pub.slug}`,
+      `GET /api/shares/${pub.slug}`,
+      `GET /api/shares/${pub.slug}/content`,
+      `PUT /api/encrypted/${pub.slug}`,
+    ]);
     expect(api.state.seen.some((s) => s.startsWith("PATCH"))).toBe(false);
     expect(api.state.lastUpdate!.name).toBe("page.dxe");
     expect(Object.keys(api.state.lastUpdate!.fields)).toEqual(["dek_wrapped_owner"]);

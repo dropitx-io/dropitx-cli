@@ -91,7 +91,7 @@ If you installed with `npm install -g dropitx`:
   - `title` (optional): New title
   - `filename` (optional): New filename (changes rendering mode)
   - `expected_revision` (optional, int): The `revision` you read with `get_page`. If the page changed since, the call fails instead of overwriting (see below)
-  - `encrypt` (optional, default false): Set true for a page published with `encrypt` true. The new content is encrypted on this machine with your account key, and `title` (else `filename`) becomes the name shown on the page
+  - `encrypt` (optional, default false): Set true for a page published with `encrypt` true. The new content is encrypted on this machine with your account key, and `title` (else `filename`) becomes the name shown on the page. An omitted `title` keeps the page's current name and an omitted `filename` its current type, except on a page that deletes itself once read or is private, where both are needed
 - **Returns:** `{url, slug, title, filename, expires_at}` plus `revision` once the API reports it. For an encrypted page: `{url, slug, title, filename, expires_at, encrypted, enc_version, url_with_key}`, plus a `warning` when `expected_revision` was passed (see [Encrypted pages](#encrypted-pages))
 - **Use case:** Iterate on a page while keeping the same share URL; previous versions saved as revisions
 - **Note:** Previous content automatically saved as a revision before update
