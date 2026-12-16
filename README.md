@@ -353,6 +353,8 @@ How the keys travel:
   `URL: <url>#key=<key>`. Anyone with that full link can read the page; the
   address without the key (`Page without key: <url>`) cannot open it. The
   server never sees the key: a browser does not send the part after `#`.
+  A QR code made with `--qr` or `--qr-file` for an encrypted upload is that
+  full link, key included.
 - **Your account key** lets you open your own pages without the link. It is
   created by `dropitx key init` and protected by a passphrase; the server
   stores only two wrapped copies of it, never the passphrase itself.
