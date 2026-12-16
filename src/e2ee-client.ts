@@ -112,6 +112,7 @@ export interface EncryptedItemResult {
 }
 
 export interface EncryptedItemOptions {
+  isPrivate?: boolean;
   expiresIn?: string;
   burnAfterReading?: boolean;
   password?: string;
@@ -349,7 +350,7 @@ function setFields(fields: Record<string, string | number | boolean | undefined>
     .map(([name, value]) => [name, String(value)]);
 }
 
-/** POST /api/encrypted: store a new encrypted share. */
+/** POST /api/encrypted: store a new encrypted share. `is_private` is sent when it is set, as the MCP server needs it. */
 export async function createEncryptedItem(
   container: Uint8Array,
   dekWrappedOwner: Uint8Array,
@@ -359,6 +360,7 @@ export async function createEncryptedItem(
     container,
     dekWrappedOwner,
     setFields({
+      is_private: opts.isPrivate === undefined ? undefined : opts.isPrivate ? "true" : "false",
       expires_in: opts.expiresIn,
       burn_after_reading: opts.burnAfterReading === true ? "true" : undefined,
       password: opts.password,

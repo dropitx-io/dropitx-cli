@@ -21,6 +21,9 @@ import {
 import { getFrontendUrl } from "./config.js";
 import { GONE_MESSAGE, getShareContent, getShareMeta, PASSWORD_PROTECTED_MESSAGE } from "./e2ee-client.js";
 
+/** What readEncryptedPage returns: the opened item and the encryption version the server named for it. */
+export type ReadItem = OpenedItem & { encVersion: number | null };
+
 /** A failure of a page read; its message is the whole sentence to show. */
 export class PageError extends Error {
   constructor(message: string) {
@@ -52,7 +55,7 @@ export interface OpenedItem {
   plaintext: Uint8Array;
 }
 
-/** Opens the owner's copy of a page's key; `close()` wipes the account key when the read is over. */
+/** Opens the owner's copy of a page's key. `close()` undoes what `unlockOwner` did once the read is over. */
 export interface OwnerOpener {
   open: (container: Uint8Array, dekWrapped: Uint8Array) => Promise<OpenedItem>;
   close: () => void;
@@ -142,7 +145,7 @@ function ownerWrap(value: string | null): Uint8Array | null {
 function openErrorMessage(error: unknown): string {
   if (error instanceof CryptoError) {
     if (error.code === "TOO_LARGE") return "This page is larger than 50 MiB and cannot be opened here.";
-    // DECRYPT_FAILED and the rest keep the spec's fixed message for their code.
+    // DECRYPT_FAILED and the rest keep the module's fixed message for their code.
     return error.message;
   }
   return error instanceof Error ? error.message : String(error);
@@ -156,7 +159,7 @@ export interface ReadOptions {
   key: Uint8Array | null;
   /** Open the owner's copy of the key with the account key instead of `key`. */
   useOwner: boolean;
-  /** Opens (and later wipes) the account key; required with `useOwner`. */
+  /** Unlocks the account key for an owner-copy read; required with `useOwner`. */
   unlockOwner?: () => Promise<OwnerOpener>;
   /** True reads a self-deleting page; false refuses it; undefined asks through `ask`. */
   confirm?: boolean;
@@ -165,10 +168,11 @@ export interface ReadOptions {
 }
 
 /**
- * Reads an encrypted page and opens it. Nothing is fetched before every reason to
- * refuse has been checked, so a refusal never uses a page up.
+ * Reads an encrypted page and opens it. No content is fetched, and no page is
+ * used up, before every reason to refuse has been checked: the metadata read
+ * has no side effects.
  */
-export async function readEncryptedPage(opts: ReadOptions): Promise<OpenedItem> {
+export async function readEncryptedPage(opts: ReadOptions): Promise<ReadItem> {
   if (opts.useOwner && !opts.unlockOwner) throw new Error("Reading the owner's copy needs a way to unlock the account key.");
   const meta = await getShareMeta(opts.slug);
   const notEncrypted = (): PageError => new PageError(`This page is not encrypted. Open ${opts.url}`);
@@ -208,7 +212,7 @@ export async function readEncryptedPage(opts: ReadOptions): Promise<OpenedItem> 
         throw new PageError("The server sent no owner copy of this page's key: use the full link (with #key=) instead.");
       }
       try {
-        return await opener.open(container, dekWrapped);
+        return { ...(await opener.open(container, dekWrapped)), encVersion: content.enc_version };
       } catch (error) {
         if (error instanceof CryptoError && error.code === "DECRYPT_FAILED") {
           throw new PageError(
@@ -221,7 +225,7 @@ export async function readEncryptedPage(opts: ReadOptions): Promise<OpenedItem> 
 
     const key = opts.key as Uint8Array;
     try {
-      return await decryptItem(container, key, { maxPlainSize: DEFAULT_MAX_PLAIN });
+      return { ...(await decryptItem(container, key, { maxPlainSize: DEFAULT_MAX_PLAIN })), encVersion: content.enc_version };
     } catch (error) {
       throw new PageError(openErrorMessage(error));
     } finally {
