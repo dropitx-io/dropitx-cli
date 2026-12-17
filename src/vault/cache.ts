@@ -216,13 +216,20 @@ export class VaultCache {
     return join(this.dir, folder, `${id}.json`);
   }
 
-  /** The state, before the first pull: cursor 0, no pull time, an empty outbox. A file that cannot be read is an error. */
+  /**
+   * The state, before the first pull: cursor 0, no pull time, an empty outbox. Only a file
+   * that is not there reads as that. One that is there and cannot be read is an error: it
+   * may hold the writes this machine staged, so it is never read as empty, and nothing is
+   * ever written over it.
+   */
   state(): VaultState {
+    const file = join(this.dir, STATE_FILE);
     let text: string;
     try {
-      text = readFileSync(join(this.dir, STATE_FILE), "utf8");
-    } catch {
-      return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+      text = readFileSync(file, "utf8");
+    } catch (error) {
+      if (isMissing(error)) return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+      throw new CacheError(`The local state of this vault cannot be read: ${file} (${errorCode(error)}). Nothing was changed. The writes this machine staged wait in that file, so do not delete it: make it readable, then run the command again.`);
     }
     try {
       const raw: unknown = JSON.parse(text);
@@ -230,7 +237,7 @@ export class VaultCache {
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
       return { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), repaired: toRepaired(raw.repaired) };
     } catch {
-      throw new CacheError(`The local state of this vault cannot be read: ${join(this.dir, STATE_FILE)}.`);
+      throw new CacheError(`The local state of this vault cannot be read: ${file}.`);
     }
   }
 
@@ -347,13 +354,15 @@ export class VaultCache {
     }
   }
 
-  /** The item ids the files of one folder are named after; a file with another name is left out. */
+  /** The item ids the files of one folder are named after; a file with another name is left out. A folder that is not there yet holds none; one that cannot be read is an error, never an empty list. */
   private ids(folder: string): string[] {
+    const dir = join(this.dir, folder);
     let names: string[];
     try {
-      names = readdirSync(join(this.dir, folder));
-    } catch {
-      return [];
+      names = readdirSync(dir);
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw new CacheError(`A folder of this vault's cache cannot be read: ${dir} (${errorCode(error)}). Nothing was changed: make it readable, then run the command again.`);
     }
     return names.filter((name) => name.endsWith(".json") && isItemId(name.slice(0, -5))).map((name) => name.slice(0, -5)).sort();
   }
@@ -366,14 +375,20 @@ function toVersion(raw: unknown): VaultItem {
   return change;
 }
 
+/** A read error that says only that the file is not there (or the folder it is in). */
+const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
+
+/** The system's own code of a read error (EACCES, EISDIR, ...): it says what is wrong, and it is never a path, a title or text of a note. */
+const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException | undefined)?.code ?? "unknown error";
+
 /** Reads a JSON file of the cache: null when there is none, a value through `read`, or a CacheError that says which file. */
 function readJson<T>(file: string, read: (raw: unknown) => T, problem: string): T | null {
   let text: string;
   try {
     text = readFileSync(file, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
+    if (isMissing(error)) return null;
+    throw new CacheError(`${problem}: ${file} (${errorCode(error)}).`);
   }
   try {
     return read(JSON.parse(text));

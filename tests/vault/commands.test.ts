@@ -2,7 +2,7 @@
  * `dropitx vault …` (src/vault/commands.ts) against the fake API: each command, the
  * three passphrase sources, and that `pull` and `status` never ask for the passphrase.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { unlockAccountKey } from "../../src/account-key.js";
@@ -14,6 +14,8 @@ import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from
 import { type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
 
 const env = useIsolatedHome();
+/** Root reads a file whatever its permissions: the test that makes a file unreadable means nothing there. */
+const asRoot = process.getuid?.() === 0;
 let api: FakeApi;
 
 beforeEach(async () => {
@@ -124,6 +126,23 @@ describe("vault create", () => {
 });
 
 describe("vault pull", () => {
+  it.skipIf(asRoot)("a vault whose local state cannot be read: pull and push stop with exit 1, name the file, make no request, and the staged note is still sent once the file can be read", async () => {
+    await stageOffline(itemId(5), 0, note("a.md"));
+    const file = join(env.home(), ".dropitx", "vaults", VAULT_1, "state.json");
+    const before = readFileSync(file);
+    chmodSync(file, 0o000);
+    const pulled = await withKey(["pull", VAULT_1]);
+    const pushed = await withKey(["push", VAULT_1]);
+    chmodSync(file, 0o600);
+    expect([pulled.code, pushed.code]).toEqual([1, 1]);
+    expect(pulled.err).toContain("Error: The local state of this vault cannot be read");
+    expect(pushed.err).toContain("Error: The local state of this vault cannot be read");
+    expect(api.state.log).toEqual([]);
+    expect(readFileSync(file)).toEqual(before);
+    const sent = await withKey(["push", VAULT_1]);
+    expect([sent.code, sent.out]).toEqual([0, `Pushed item ${itemId(5)} (revision 1).\nStill waiting: 0.\n`]);
+  });
+
   it("prints new, changed and deleted, the cursor, and the conflicts, and never asks for the passphrase", async () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     await api.seal(VAULT_1, note("b.md"), { id: itemId(2) });

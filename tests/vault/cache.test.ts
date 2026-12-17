@@ -6,7 +6,7 @@
  * file and a rename; new files are 0600 and new folders 0700.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { CacheError, containerSha256, type PendingChange, VaultCache, vaultDir, vaultsRoot } from "../../src/vault/cache.js";
@@ -15,6 +15,16 @@ import { itemId, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
 const env = useIsolatedHome();
+/** Root reads a file whatever its permissions: the tests that make a file unreadable mean nothing there. */
+const asRoot = process.getuid?.() === 0;
+/** What `fn` threw, or its answer when it did not. */
+const caught = (fn: () => unknown): unknown => {
+  try {
+    return fn();
+  } catch (error) {
+    return error;
+  }
+};
 
 const pending = (n: number, state: PendingChange["state"] = "pending"): PendingChange => ({
   id: itemId(n),
@@ -134,6 +144,26 @@ describe("state", () => {
     writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ v: 1, vault_id: VAULT_1, cursor: 1, pulled_at: null, outbox: [{ id: "../../x" }] }));
     expect(() => cache.state()).toThrow(CacheError);
   });
+
+  it.skipIf(asRoot)("a state file that is there but cannot be read is an error that names it: never an empty state, and nothing is written over the staged writes", () => {
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 4, pulled_at: null, outbox: [pending(1)], counts: {}, repaired: {} });
+    const file = join(vaultDir(VAULT_1), "state.json");
+    const before = readFileSync(file);
+    chmodSync(file, 0o000);
+    const error = caught(() => cache.state());
+    chmodSync(file, 0o600);
+    expect(error).toBeInstanceOf(CacheError);
+    expect((error as Error).message).toContain(file);
+    // The staged write is still there, and the file is as it was.
+    expect(readFileSync(file)).toEqual(before);
+    expect(cache.state().outbox).toEqual([pending(1)]);
+  });
+
+  it("a folder in the place of the state file is an error of the same kind", () => {
+    mkdirSync(join(vaultDir(VAULT_1), "state.json"), { recursive: true });
+    expect(() => cache.state()).toThrow(CacheError);
+    expect(() => cache.state()).toThrow(/state\.json/);
+  });
 });
 
 describe("items: what the server answered last", () => {
@@ -172,6 +202,29 @@ describe("items: what the server answered last", () => {
     expect(() => cache.item(itemId(7))).toThrow(/cannot be read/);
     expect(() => cache.item(itemId(7))).toThrow(itemId(7));
     expect(cache.itemIds()).toEqual([itemId(7)]);
+  });
+
+  it.skipIf(asRoot)("a version file that is there but cannot be read is an error of the cache that names the file", () => {
+    cache.saveAccepted(stored(itemId(7)));
+    const file = join(vaultDir(VAULT_1), "accepted", `${itemId(7)}.json`);
+    chmodSync(file, 0o000);
+    const error = caught(() => cache.accepted(itemId(7)));
+    chmodSync(file, 0o600);
+    expect(error).toBeInstanceOf(CacheError);
+    expect((error as Error).message).toContain(file);
+    expect(cache.accepted(itemId(7))).toEqual(stored(itemId(7)));
+  });
+
+  it.skipIf(asRoot)("a folder of the cache that is there but cannot be read is an error that names it: never an empty list", () => {
+    mkdirSync(join(vaultDir(VAULT_1), "accepted"), { recursive: true });
+    writeFileSync(join(vaultDir(VAULT_1), "accepted", `${itemId(7)}.json`), "x");
+    const folder = join(vaultDir(VAULT_1), "accepted");
+    chmodSync(folder, 0o000);
+    const error = caught(() => cache.acceptedIds());
+    chmodSync(folder, 0o700);
+    expect(error).toBeInstanceOf(CacheError);
+    expect((error as Error).message).toContain(folder);
+    expect(cache.acceptedIds()).toEqual([itemId(7)]);
   });
 });
 

@@ -3,16 +3,18 @@
  * the pull time saved after each page, tombstones, and the outbox entries a pull finds
  * in conflict. A pull needs no account key.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type VaultState, VaultCache, vaultDir } from "../../src/vault/cache.js";
+import { CacheError, type VaultState, VaultCache, vaultDir } from "../../src/vault/cache.js";
 import { LockHeldError } from "../../src/vault/lock.js";
 import { pullUnlocked, pullVault, type PullResult } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
 const env = useIsolatedHome();
+/** Root reads a file whatever its permissions: the test that makes a file unreadable means nothing there. */
+const asRoot = process.getuid?.() === 0;
 let api: FakeApi;
 beforeEach(async () => {
   api = await startFakeApi();
@@ -119,6 +121,20 @@ describe("pullUnlocked", () => {
     await pullUnlocked(new VaultCache(VAULT_1), { now: () => new Date("2026-12-17T15:00:00Z") });
     await pullUnlocked(new VaultCache(VAULT_1), { now: () => new Date("2026-12-17T16:00:00Z") });
     expect(state().pulled_at).toBe("2026-12-17T16:00:00.000Z");
+  });
+
+  it.skipIf(asRoot)("a state file that cannot be read stops the pull before any request: nothing is written, and the staged write is still in the outbox", async () => {
+    const cache = new VaultCache(VAULT_1);
+    const waiting = { id: itemId(50), base_revision: 0, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", save_count: 1, state: "pending" as const };
+    cache.saveState({ ...cache.state(), outbox: [waiting] });
+    const file = join(vaultDir(VAULT_1), "state.json");
+    chmodSync(file, 0o000);
+    const error = await pullUnlocked(cache).catch((e: unknown) => e);
+    chmodSync(file, 0o600);
+    expect(error).toBeInstanceOf(CacheError);
+    expect((error as Error).message).toContain(file);
+    expect(api.state.log).toEqual([]);
+    expect(cache.state().outbox).toEqual([waiting]);
   });
 });
 
