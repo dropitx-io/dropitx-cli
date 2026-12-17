@@ -314,6 +314,46 @@ describe("comments", () => {
     expect(io.stdout()).toContain("c1");
   });
 
+  // Every character a line may not carry: C0 without the tab, DEL, C1. Only the line feeds are the CLI's own.
+  const CONTROL = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F]/;
+
+  it("prints no control byte from a comment that holds terminal sequences, in its id, author, time, parent and text", async () => {
+    await api.close();
+    api = await startStub(() => ({
+      status: 200,
+      json: {
+        comments: [
+          {
+            id: "c1\u001b[31m",
+            author_name: "bob\u001b]0;x\u0007",
+            content: "hello \u001b[31mRED\u001b[0m\u001b]0;x\u0007",
+            created_at: "2026-01-03T00:00:00Z\u001b[31m",
+            parent_id: "c0\u001b]0;x\u0007",
+            verified: false,
+          },
+        ],
+        total: 1,
+        page: 1,
+        per_page: 20,
+      },
+    }));
+    process.env.DROPITX_API_URL = api.url;
+    const io = await fakeIO();
+    expect(await run(["comments", "list", "abc123"], io)).toBe(0);
+    expect(io.stdout()).toBe("c1[31m  bob]0;x (unverified)  2026-01-03T00:00:00Z[31m  reply to c0]0;x\n    hello [31mRED[0m]0;x\n");
+    expect(CONTROL.test(io.stdout().replaceAll("\n", ""))).toBe(false);
+  });
+
+  it("a two-line comment prints as it always did", async () => {
+    const twoLines = { id: "c2", author_name: "amy", content: "first line\nsecond line", created_at: "2026-01-03T00:00:00Z", parent_id: null, verified: true };
+    await api.close();
+    api = await startStub(() => ({ status: 200, json: twoLines }));
+    process.env.DROPITX_API_URL = api.url;
+    const io = await fakeIO();
+    expect(await run(["comments", "add", "abc123", "first line\nsecond line"], io)).toBe(0);
+    expect(io.stdout()).toBe("Comment posted\nc2  amy (verified)  2026-01-03T00:00:00Z\n    first line\n    second line\n");
+  });
+
   it("exits 1 with the API message when the call fails", async () => {
     await api.close();
     api = await startStub(() => ({ status: 404, json: { detail: "Share not found" } }));

@@ -52,9 +52,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The account key lives in memory only. In the MCP server it is wiped on `SIGINT`, on
   `SIGTERM`, on `SIGHUP` and when the client disconnects.
 - From the security review of this release:
-  - Text the API answers, such as an error's detail, an upload's address or a key record's
-    dates, is shown without control characters, so it cannot steer the terminal. A page's
-    own content is written as it is.
+  - Text the API answers, such as an error's detail, an upload's address, a key record's
+    dates or a comment's author and text, is shown without control characters, so it
+    cannot steer the terminal. A page's own content is written as it is.
   - The MCP server's `get_page` builds the address in its hint from the caller's slug,
     never from a slug the API answers.
   - An answer from the API is refused as it arrives when it is over its limit (64 KiB for

@@ -572,11 +572,14 @@ export function buildProgram(io: CliIO): Command {
 
   const comments = program.command("comments").description("Read and post comments on a DropItX page (needs an API key).");
 
+  // Anyone can post a comment, so each of its strings is cleaned where it is shown. The
+  // text is cleaned line by line: it keeps its line breaks, which terminalSafe removes.
   const printComment = (c: Record<string, unknown>) => {
-    const reply = typeof c.parent_id === "string" && c.parent_id ? `  ${p.dim(`reply to ${c.parent_id}`)}` : "";
-    const who = `${String(c.author_name ?? "")} (${c.verified === true ? "verified" : "unverified"})`;
-    line(`${p.bold(String(c.id ?? ""))}  ${who}  ${p.dim(String(c.created_at ?? ""))}${reply}`);
-    for (const text of String(c.content ?? "").split("\n")) line(`    ${text}`);
+    const parent = terminalSafe(String(c.parent_id ?? ""));
+    const reply = typeof c.parent_id === "string" && c.parent_id ? `  ${p.dim(`reply to ${parent}`)}` : "";
+    const who = `${terminalSafe(String(c.author_name ?? ""))} (${c.verified === true ? "verified" : "unverified"})`;
+    line(`${p.bold(terminalSafe(String(c.id ?? "")))}  ${who}  ${p.dim(terminalSafe(String(c.created_at ?? "")))}${reply}`);
+    for (const text of String(c.content ?? "").split("\n")) line(`    ${terminalSafe(text)}`);
   };
 
   comments
