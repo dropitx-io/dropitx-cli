@@ -11,12 +11,17 @@ export const MAX_CONTENT_LENGTH = 5_000_000;
 const TIMEOUT_MS = 60_000;
 
 export class V1ClientError extends Error {
+  /** The API's stable `detail.code`, when it sent one (for example `encrypted_conflict`). */
+  readonly code?: string;
+
   constructor(
     readonly status: number,
     message: string,
+    code?: string,
   ) {
     super(message);
     this.name = "V1ClientError";
+    this.code = code;
   }
 }
 
@@ -38,6 +43,9 @@ export interface DocumentResult {
   /** Comment activity on the single-document GET (G8). */
   comment_count?: number;
   last_comment_at?: string | null;
+  /** Set when the API says the page is encrypted (a DXE1 row carries enc_version 1 and no content). */
+  encrypted?: boolean;
+  enc_version?: number | null;
   /** Not part of the API response; built from the frontend URL and slug. */
   url: string;
 }
@@ -56,6 +64,8 @@ export function toDocumentResult(data: JsonObject): DocumentResult {
   if (typeof data.last_comment_at === "string" || data.last_comment_at === null) {
     activity.last_comment_at = data.last_comment_at;
   }
+  if (typeof data.encrypted === "boolean") activity.encrypted = data.encrypted;
+  if (typeof data.enc_version === "number" || data.enc_version === null) activity.enc_version = data.enc_version;
   return {
     id: str(data.id),
     slug,
@@ -98,9 +108,23 @@ function revisionConflict(detail: string): number | undefined {
   return undefined;
 }
 
+/** The `code` of an error detail that is an object with one (`{"code": "...", ...}`). */
+function detailCode(detail: string): string | undefined {
+  try {
+    const body: unknown = JSON.parse(detail);
+    if (isObject(body) && typeof body.code === "string") return body.code;
+  } catch {
+    // a plain-text detail has no code
+  }
+  return undefined;
+}
+
+const isObject = (v: unknown): v is JsonObject => typeof v === "object" && v !== null && !Array.isArray(v);
+
 async function errorFor(resp: Response): Promise<V1ClientError> {
   const status = resp.status;
   const detail = await errorDetail(resp);
+  const code = detailCode(detail);
   if (status === 401 && /password/i.test(detail)) {
     // Comment routes answer 401 for the share password, which is not an API-key problem.
     return new V1ClientError(status, `${detail}: pass the page password (the share password, not the API key).`);
@@ -111,15 +135,15 @@ async function errorFor(resp: Response): Promise<V1ClientError> {
       `Invalid or missing API key (${detail}). Run \`dropitx config set-key <key>\` or set DROPITX_API_KEY.`,
     );
   }
-  if (status === 404) return new V1ClientError(status, `Not found: ${detail}`);
+  if (status === 404) return new V1ClientError(status, `Not found: ${detail}`, code);
   if (status === 409) {
     const current = revisionConflict(detail);
     if (current !== undefined) {
       return new V1ClientError(status, `Page changed since you read it (now revision ${current}): re-read and merge.`);
     }
   }
-  if (status === 410) return new V1ClientError(status, `Document has expired: ${detail}`);
-  return new V1ClientError(status, `API error (${status}): ${detail}`);
+  if (status === 410) return new V1ClientError(status, `Document has expired: ${detail}`, code);
+  return new V1ClientError(status, `API error (${status}): ${detail}`, code);
 }
 
 async function call(

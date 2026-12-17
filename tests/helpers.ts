@@ -1,9 +1,37 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach } from "vitest";
+import type { CliIO } from "../src/program.js";
 
-const ENV_KEYS = ["HOME", "DROPITX_API_KEY", "DROPITX_API_URL", "DROPITX_FRONTEND_URL"] as const;
+/** A terminal for the hidden prompt: it records its mode changes, and what is typed reaches the prompt as typed text would. */
+export class Terminal extends EventEmitter {
+  modes: boolean[] = [];
+  written = "";
+  setRawMode(mode: boolean): this {
+    this.modes.push(mode);
+    return this;
+  }
+  setEncoding(): this {
+    return this;
+  }
+  pause(): this {
+    return this;
+  }
+  resume(): this {
+    return this;
+  }
+  type(text: string): void {
+    this.emit("data", text);
+  }
+  write(text: string): boolean {
+    this.written += text;
+    return true;
+  }
+}
+
+const ENV_KEYS = ["HOME", "DROPITX_API_KEY", "DROPITX_API_URL", "DROPITX_FRONTEND_URL", "DROPITX_PASSPHRASE"] as const;
 
 /** Points HOME at a fresh temp dir and clears DROPITX_* env vars for every test. */
 export function useIsolatedHome(): { home: () => string } {
@@ -16,6 +44,7 @@ export function useIsolatedHome(): { home: () => string } {
     delete process.env.DROPITX_API_KEY;
     delete process.env.DROPITX_API_URL;
     delete process.env.DROPITX_FRONTEND_URL;
+    delete process.env.DROPITX_PASSPHRASE;
   });
   afterEach(() => {
     for (const k of ENV_KEYS) {
@@ -47,14 +76,17 @@ export interface Stub {
   close: () => Promise<void>;
 }
 
+/** A reply, or a promise of one (a handler that must read the body first). */
+export type StubReplyFn = (req: RecordedRequest) => StubReply | Promise<StubReply>;
+
 /** A real local HTTP server standing in for the DropItX API. */
-export async function startStub(reply: (req: RecordedRequest) => StubReply): Promise<Stub> {
+export async function startStub(reply: StubReplyFn): Promise<Stub> {
   const { createServer } = await import("node:http");
   const requests: RecordedRequest[] = [];
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
+    req.on("end", async () => {
       const u = new URL(req.url ?? "/", "http://stub");
       const rec: RecordedRequest = {
         method: req.method ?? "",
@@ -64,7 +96,7 @@ export async function startStub(reply: (req: RecordedRequest) => StubReply): Pro
         body: Buffer.concat(chunks),
       };
       requests.push(rec);
-      const r = reply(rec);
+      const r = await reply(rec);
       if (r.json !== undefined) {
         res.writeHead(r.status, { "content-type": "application/json" });
         res.end(JSON.stringify(r.json));
@@ -105,14 +137,10 @@ export const SAMPLE_DOC = {
   expires_at: null,
 };
 
-export interface FakeIO {
-  stdin: NodeJS.ReadableStream;
-  stdinIsTTY: boolean;
-  out: (s: string) => void;
-  err: (s: string) => void;
-  color: boolean;
-  askHidden: (q: string) => Promise<string>;
+export interface FakeIO extends CliIO {
   stdout: () => string;
+  /** stdout as the bytes written, string writes and raw writes alike. */
+  stdoutBytes: () => Buffer;
   stderr: () => string;
   hiddenQuestions: string[];
 }
@@ -120,14 +148,14 @@ export interface FakeIO {
 /** In-memory terminal: `stdin` undefined means an interactive TTY with nothing piped. */
 export async function fakeIO(opts: { stdin?: string; hidden?: string[] } = {}): Promise<FakeIO> {
   const { Readable } = await import("node:stream");
-  let out = "";
+  const out: Buffer[] = [];
   let err = "";
   const hidden = [...(opts.hidden ?? [])];
   const hiddenQuestions: string[] = [];
   return {
     stdin: Readable.from(opts.stdin === undefined ? [] : [opts.stdin]),
     stdinIsTTY: opts.stdin === undefined,
-    out: (s) => (out += s),
+    out: (s) => void out.push(Buffer.from(s, "utf8")),
     err: (s) => (err += s),
     color: false,
     askHidden: async (q) => {
@@ -136,7 +164,9 @@ export async function fakeIO(opts: { stdin?: string; hidden?: string[] } = {}): 
       if (a === undefined) throw new Error("unexpected prompt: " + q);
       return a;
     },
-    stdout: () => out,
+    writeBytes: (b) => void out.push(Buffer.from(b)),
+    stdout: () => Buffer.concat(out).toString("utf8"),
+    stdoutBytes: () => Buffer.concat(out),
     stderr: () => err,
     hiddenQuestions,
   };

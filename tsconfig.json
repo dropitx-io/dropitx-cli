@@ -19,5 +19,7 @@
     "src",
     "tests",
     "vitest.config.ts"
-  ]
+  ],
+  // tests/interop/web-crypto/ is the web module vendored unchanged, with its `.ts` import specifiers: vitest resolves them, tsc under NodeNext cannot.
+  "exclude": ["tests/interop/web-crypto"]
 }

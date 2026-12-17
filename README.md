@@ -3,7 +3,8 @@
 ![CI](https://github.com/dropitx-io/dropitx-cli/actions/workflows/ci.yml/badge.svg)
 
 Developer-friendly file sharing from the command line, plus an MCP server that
-lets AI agents publish pages to [dropitx.site](https://dropitx.site).
+lets AI agents publish pages to [dropitx.site](https://dropitx.site). Files and
+pages can be encrypted on your machine before anything is uploaded.
 
 ## Installation
 
@@ -127,6 +128,38 @@ Any MCP client that launches stdio servers works:
 
 See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the ten tools, including `list_comments` and `add_comment`.
 
+### Encrypt before uploading
+
+With `--encrypt` the content is sealed on your machine first, with the same
+format the [dropitx.site](https://dropitx.site) web app uses, and the server
+stores ciphertext only. It needs an API key and an account key.
+
+```bash
+# Once: create the account key (type a passphrase twice; it is not shown)
+dropitx key init
+
+dropitx upload secret.txt --encrypt
+URL: https://dropitx.site/s/abc123#key=...
+```
+
+The `URL:` line carries the key after `#key=`: that whole line is the link,
+and only someone who has it can read the page. To read a page back:
+
+```bash
+dropitx get 'https://dropitx.site/s/abc123#key=...'      # the full link
+dropitx get abc123 --unlock                               # your own page, with your account key
+```
+
+Scripts pass the passphrase on stdin or in `DROPITX_PASSPHRASE`, never as an
+argument:
+
+```bash
+printf '%s\n' "$PASSPHRASE" | dropitx upload secret.txt --encrypt --key-stdin
+DROPITX_PASSPHRASE="$PASSPHRASE" dropitx get abc123 --unlock
+```
+
+More in [End-to-end encryption](#end-to-end-encryption).
+
 ## Commands
 
 ### `dropitx upload`
@@ -141,10 +174,19 @@ Options:
   -s, --slug <slug>          Custom slug (3-32 chars)
   -q, --qr                   Show QR code
   --qr-file <path>           Save QR code to file
+  --encrypt                  Encrypt on this machine before uploading (needs `dropitx key init`)
+  --key-stdin                Read the account passphrase from stdin (one line)
 ```
 
 With no files, `upload` reads piped stdin. Bare `dropitx` does the same and
-accepts the same options before any command name.
+accepts the same options before any command name. With `--key-stdin`, stdin
+carries the passphrase, so give `upload` file arguments. `--key-stdin` is for
+pipes: in a terminal it is refused, because the passphrase would show as it
+is typed. Leave it out there and the passphrase is asked for, hidden.
+
+A file is typed by its bytes: one that is not valid UTF-8 is stored as a
+binary file whatever its name, so a `.md` or `.html` name does not make it
+a page.
 
 ### `dropitx text`
 
@@ -158,7 +200,52 @@ Options:
   -b, --burn                 Burn after reading
   -s, --slug <slug>          Custom slug
   -q, --qr                   Show QR code
+  --encrypt                  Encrypt on this machine before uploading
+  --key-stdin                Read the account passphrase from stdin (one line)
 ```
+
+With `--encrypt`, `text` is sealed as a page: `.html` and `.htm` stay HTML,
+anything else is Markdown. Without `--filename` the page is named
+"Untitled document".
+
+### `dropitx key`
+
+```
+Usage: dropitx key init [--key-stdin]
+       dropitx key status
+```
+
+`key init` creates the account key that encrypted pages are sealed with. It
+asks for a passphrase, typed twice and not shown (at least 15 characters, not
+a common password), and prints a recovery code once: keep it, it is the only
+way back in if the passphrase is lost. At the prompt Backspace erases and
+Ctrl-U starts the line over; other control keys are ignored, and Ctrl-C
+aborts. The CLI never stores the passphrase,
+and it is never an argument. `key status` says whether a key exists and when
+it was last updated. Both need an API key.
+
+### `dropitx get`
+
+```
+Usage: dropitx get [options] <url|slug>
+
+Options:
+  -o, --out <file>     Write the content to this file instead of stdout
+  --key <base64url>    The data key of the encrypted page, when the link has no #key=
+  --unlock             Open your own copy of the page with the account passphrase
+  --key-stdin          Read the account passphrase from stdin (one line)
+  -y, --yes            Read the page even when reading uses it up
+```
+
+Fetches a page: by slug, by `https://dropitx.site/s/<slug>`, or by that link
+with its `#key=`. An encrypted page is decrypted on your machine. A text page
+goes to stdout, or to `--out`; a file goes to `--out`, or to a file named
+after it (an existing file is never overwritten: pass `--out` to choose
+another name). A file whose name starts with a dot or a dash is saved under
+the page's slug instead: the sender's name never creates a hidden file on
+your machine, nor one that a shell takes as an option.
+A page that deletes itself once read (burn after reading, or one download) is
+read only after `[y/N]`, or right away with `--yes`.
 
 ### `dropitx config`
 
@@ -210,11 +297,16 @@ Options:
 - `7d` or `1w` — 1 week
 - `30d` or `1m` — 30 days
 
+With `--encrypt` the server understands `1h`, `6h`, `24h`, `7d`, `30d` or a
+number of seconds. Anything else prints a warning and is not sent: the page
+then lives for the server's default of 30 days.
+
 ## Environment Variables
 
 - `DROPITX_API_KEY` — API key (overrides config file)
 - `DROPITX_API_URL` — API base URL (overrides config file; default `https://api.dropitx.site`)
 - `DROPITX_FRONTEND_URL` — base URL used to build share links (default `https://dropitx.site`)
+- `DROPITX_PASSPHRASE` — the account passphrase for scripts (read once, then removed from the environment; the CLI never stores it)
 - `NO_COLOR` — disable colored output
 
 For a local backend, run `dropitx config set-url http://localhost:8000` or set `DROPITX_API_URL`.
@@ -245,7 +337,56 @@ dropitx text --filename script.py "$(cat script.py)"
 
 # Share with burn after reading
 dropitx upload --burn secret.txt
+
+# Share a secret so that only the holder of the full link can read it
+dropitx upload --expires 24h --encrypt secret.txt
+
+# Save an encrypted file someone shared with you
+dropitx get 'https://dropitx.site/s/abc123#key=...' --out secret.txt
 ```
+
+## End-to-end encryption
+
+`--encrypt` (and `encrypt` on the MCP tools) seals the content on your machine
+before anything leaves it, in the DropItX format the web app uses (DXE1), so
+that only someone holding the right key can read it. The server stores
+ciphertext and cannot read it. The
+format, the test vectors and the tests are shared with the web app, and this
+package is tested against the web app's own code.
+
+How the keys travel:
+
+- **The data key travels in the link.** `--encrypt` prints
+  `URL: <url>#key=<key>`. Anyone with that full link can read the page; the
+  address without the key (`Page without key: <url>`) cannot open it. The
+  server never sees the key: a browser does not send the part after `#`.
+  A QR code made with `--qr` or `--qr-file` for an encrypted upload is that
+  full link, key included.
+- **Your account key** lets you open your own pages without the link. It is
+  created by `dropitx key init` and protected by a passphrase; the server
+  stores only two wrapped copies of it, never the passphrase itself.
+- **The passphrase** comes from a hidden prompt, from `--key-stdin`, or from
+  `DROPITX_PASSPHRASE` for scripts. It is never a command-line argument (those
+  land in shell history and process lists), and the CLI never stores it.
+
+Limits to know:
+
+- An encrypted file or page holds at most 50 MiB.
+- The CLI reads at most 64 KiB of the account key record, 1 MiB of an item's details and
+  80 MiB of a page from the server. A larger answer is refused before it is parsed.
+- A decrypted text page goes to the terminal as it is, byte for byte, the way `curl` or
+  `cat` write a file: nothing in it is filtered. For a page you did not write, use
+  `--out <file>` or a pager.
+- Reading a page that deletes itself once read (burn after reading, or one
+  download) uses it up: `get` asks first, and the MCP `get_page` needs
+  `confirm_consume: true`.
+- A private encrypted page cannot be read through the API yet, and neither can
+  older versions of an encrypted page: open those in the web app.
+- A page encrypted here cannot be turned back into a plain one from the CLI,
+  and a plain page cannot be encrypted here.
+
+JavaScript zeroing of a key in memory is best effort: a runtime may have
+copied a buffer before it was cleared. Nothing is written to disk.
 
 ## API Key
 
@@ -264,6 +405,8 @@ npm test
 npm run build        # compiles src/ to dist/
 node dist/cli.js --help
 ```
+
+Changes between releases are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

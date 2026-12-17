@@ -52,6 +52,8 @@ const PY_SCHEMAS: Record<string, { required: string[]; props: Record<string, unk
       filename: { types: ["null", "string"], default: null },
       is_private: { types: ["boolean"], default: false },
       expires_in_seconds: { types: ["integer", "null"], default: null },
+      // Added for encrypted pages (DXE1); optional, so old callers are unaffected.
+      encrypt: { types: ["boolean"], default: false },
     },
   },
   update_page: {
@@ -63,9 +65,13 @@ const PY_SCHEMAS: Record<string, { required: string[]; props: Record<string, unk
       filename: { types: ["null", "string"], default: null },
       // Added for G5 (optimistic concurrency); optional, so old callers are unaffected.
       expected_revision: { types: ["integer", "null"], default: null },
+      // Added for encrypted pages (DXE1); optional, so old callers are unaffected.
+      encrypt: { types: ["boolean"], default: false },
     },
   },
-  get_page: { required: ["slug"], props: { slug: { types: ["string"] } } },
+  // `confirm_consume` added for encrypted pages (DXE1): true to read a page that
+  // deletes itself once read. Optional, so old callers are unaffected.
+  get_page: { required: ["slug"], props: { slug: { types: ["string"] }, confirm_consume: { types: ["boolean"], default: false } } },
   list_pages: { required: [], props: { limit: { types: ["integer"], default: 20 } } },
   delete_page: { required: ["slug"], props: { slug: { types: ["string"] } } },
   list_revisions: {

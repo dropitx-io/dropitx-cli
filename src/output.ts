@@ -1,3 +1,4 @@
+import type { EncryptedItemResult } from "./e2ee-client.js";
 import type { UploadResult } from "./uploader.js";
 
 export interface Paint {
@@ -44,6 +45,29 @@ export function formatTable(title: string, header: string[], rows: string[][], p
       .join("  ")
       .trimEnd();
   return [p.bold(title), p.cyan(line(header)), ...rows.map(line), ""].join("\n");
+}
+
+/**
+ * The block of one encrypted upload. As for a plain upload the `URL:` line stands
+ * alone so scripts can grep it, and it is not painted. For an encrypted page that
+ * line carries the key (`#key=...`), because the address alone cannot open it; the
+ * next line gives the address without it, for showing.
+ */
+export function formatEncryptedUpload(r: EncryptedItemResult, urlWithKey: string, name: string, p: Paint): string {
+  const rows: [string, string][] = [
+    ["Slug", r.slug],
+    ["Name", name],
+  ];
+  if (r.expiresAt) rows.push(["Expires", r.expiresAt]);
+  if (r.burnAfterReading) rows.push(["Burn", "Yes"]);
+  if (r.passwordProtected) rows.push(["Password", "Protected"]);
+  return [
+    p.bold(p.green("Encrypted Upload Successful")),
+    `URL: ${urlWithKey}`,
+    `Page without key: ${r.url}`,
+    ...rows.map(([k, v]) => `${p.cyan(`${k}:`)} ${v}`),
+    "",
+  ].join("\n");
 }
 
 export function maskKey(key: string): string {

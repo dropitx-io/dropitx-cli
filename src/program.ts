@@ -1,10 +1,26 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
 import { Argument, Command, CommanderError } from "commander";
+import {
+  type KeyFlags,
+  type SealedItem,
+  type UnlockedAccount,
+  createAccountKey,
+  loadUnlockedAccount,
+  openOwnerItem,
+  readNewPassphrase,
+  sealItem,
+} from "./account-key.js";
 import { getApiKey, getApiUrl, setApiKey, setApiUrl } from "./config.js";
-import { formatTable, formatUploadResult, maskKey, painter } from "./output.js";
+import { CryptoError, b64urlDecode, type ItemMeta, utf8Encode, withKeyFragment, wipe } from "./crypto/index.js";
+import { type EncryptedItemResult, createEncryptedItem, getAccountKey } from "./e2ee-client.js";
+import { UNTITLED_NAME, buildItemMeta, displayName, downloadFileName, fileItemMeta, pageMime } from "./items.js";
+import { formatEncryptedUpload, formatTable, formatUploadResult, maskKey, painter } from "./output.js";
+import { ConfirmRequiredError, type OpenedItem, type PageTarget, PageError, parsePageTarget, readEncryptedPage } from "./page-reader.js";
 import { type Ask, askLine, askPasswordConfirmed } from "./prompt.js";
 import { qrTerminal, saveQrImage } from "./qr.js";
 import { BUNDLED_SKILL_DIR, installSkill, skillDestination } from "./skill-install.js";
+import { terminalSafe } from "./terminal.js";
 import { addComment, listComments } from "./v1-client.js";
 import { type UploadOptions, type UploadResult, uploadFile, uploadStdin, uploadText } from "./uploader.js";
 import { VERSION } from "./version.js";
@@ -19,6 +35,8 @@ export interface CliIO {
   color: boolean;
   /** Reads one line without echo (passwords). */
   askHidden: Ask;
+  /** Writes raw bytes (a decrypted page) to the output. Without it they are written as UTF-8 text. */
+  writeBytes?: (bytes: Uint8Array) => void;
 }
 
 /** Thrown by actions to stop with an exit code after printing their own message. */
@@ -35,6 +53,18 @@ interface UploadFlags {
   slug?: string;
   qr?: boolean;
   qrFile?: string;
+  /** Seal on this machine before anything is uploaded. */
+  encrypt?: boolean;
+  /** The account passphrase is on stdin (one line). */
+  keyStdin?: boolean;
+}
+
+interface GetFlags {
+  out?: string;
+  key?: string;
+  unlock?: boolean;
+  keyStdin?: boolean;
+  yes?: boolean;
 }
 
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -59,6 +89,138 @@ export function buildProgram(io: CliIO): Command {
     burn: f.burn,
     slug: f.slug,
   });
+
+  const outBytes = (bytes: Uint8Array): void => {
+    if (io.writeBytes) io.writeBytes(bytes);
+    else io.out(Buffer.from(bytes).toString("utf8"));
+  };
+
+  /** Reads a stream to the end. */
+  async function readAll(stream: NodeJS.ReadableStream): Promise<Uint8Array> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    return new Uint8Array(Buffer.concat(chunks));
+  }
+
+  const ENCRYPTED_EXPIRES = ["1h", "6h", "24h", "7d", "30d"];
+
+  /** `--expires` for an encrypted page: the server reads 1h, 6h, 24h, 7d, 30d or a number of seconds; anything else means 30 days there. */
+  const encryptedExpires = (expires: string | undefined): string | undefined => {
+    if (expires === undefined || ENCRYPTED_EXPIRES.includes(expires) || /^\d+$/.test(expires)) return expires;
+    io.err(
+      `${p.yellow(`Warning: --expires ${expires} is not one of 1h, 6h, 24h, 7d, 30d or a number of seconds: the server keeps the page for 30 days.`)}\n`,
+    );
+    return undefined;
+  };
+
+  /** The unlocked account key, or the error and exit 1. The caller wipes it in a finally block. */
+  const unlockAccount = async (f: KeyFlags): Promise<UnlockedAccount> => {
+    try {
+      return await loadUnlockedAccount(io, f, (m) => io.err(`${p.yellow(m)}\n`));
+    } catch (e) {
+      return fail(`Error: ${errorMessage(e)}`);
+    }
+  };
+
+  const sealError = (e: unknown, name: string): string =>
+    e instanceof CryptoError && e.code === "TOO_LARGE"
+      ? `${name} is over the 50 MiB limit for encrypted items.`
+      : errorMessage(e);
+
+  interface ToSeal {
+    /** What to call the item in the result block. */
+    label: string;
+    /** How an error names it: the path as it was given, or the label. */
+    source?: string;
+    plaintext: Uint8Array;
+    meta: ItemMeta;
+  }
+
+  /** Seals one item, stores it, prints its result and returns the link with its key. */
+  async function publishEncrypted(item: ToSeal, opts: UploadOptions, account: UnlockedAccount): Promise<string> {
+    let sealed: SealedItem;
+    try {
+      sealed = await sealItem(item.plaintext, item.meta, account);
+    } catch (e) {
+      return fail(`Error: ${sealError(e, item.source ?? item.label)}`);
+    }
+    try {
+      let result: EncryptedItemResult;
+      try {
+        result = await createEncryptedItem(sealed.container, sealed.dekWrapped, {
+          expiresIn: opts.expires,
+          burnAfterReading: opts.burn === true,
+          password: opts.password,
+          customSlug: opts.slug,
+        });
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      if (!result.url) return fail("Error: The server did not send the page address.");
+      const urlWithKey = withKeyFragment(result.url, sealed.dataKey);
+      io.out(formatEncryptedUpload(result, urlWithKey, item.label, p));
+      return urlWithKey;
+    } finally {
+      wipe(sealed.dataKey);
+    }
+  }
+
+  /** What follows every encrypted upload: the warning about the key in the link, then the QR options. */
+  async function afterEncrypted(links: string[], f: UploadFlags): Promise<void> {
+    io.err(`${p.yellow("The key is in the link after #key=. Anyone with the full link can read it.")}\n`);
+    if (f.qr) await showQr(links[0], links.length === 1 ? "QR Code:" : "QR Code (first file):");
+    if (f.qrFile) {
+      await saveQrImage(links[0], f.qrFile);
+      line();
+      line(p.green(`QR code saved to: ${f.qrFile}`));
+    }
+  }
+
+  const REFUSE_KEY_STDIN_PIPE = "Error: With --key-stdin, stdin carries the passphrase: give upload file arguments instead.";
+  const REFUSE_KEY_STDIN_TERMINAL = "Error: --key-stdin was given but stdin is a terminal: the passphrase would show as it is typed.";
+
+  /** On a terminal --key-stdin would echo the passphrase as it is typed: refuse it before anything is asked or fetched. */
+  const refuseKeyStdinOnTerminal = (f: KeyFlags): void => {
+    if (f.keyStdin && io.stdinIsTTY) fail(REFUSE_KEY_STDIN_TERMINAL, "Leave --key-stdin out to be asked for the passphrase, or pipe it in.");
+  };
+
+  /** `upload <file>... --encrypt`: one passphrase for all files, each sealed on its own. */
+  async function uploadFilesEncrypted(files: string[], f: UploadFlags) {
+    refuseKeyStdinOnTerminal(f);
+    const opts = await uploadOptions({ ...f, expires: encryptedExpires(f.expires), slug: files.length === 1 ? f.slug : undefined });
+    const account = await unlockAccount({ keyStdin: f.keyStdin });
+    try {
+      const links: string[] = [];
+      for (const file of files) {
+        io.err(`${p.dim(`Encrypting ${file}...`)}\n`);
+        let bytes: Uint8Array;
+        try {
+          bytes = readFileSync(file);
+        } catch (e) {
+          return fail(`Error reading ${file}: ${errorMessage(e)}`);
+        }
+        links.push(
+          await publishEncrypted({ label: basename(file), source: file, plaintext: bytes, meta: fileItemMeta(file, bytes) }, opts, account),
+        );
+      }
+      await afterEncrypted(links, f);
+    } finally {
+      account.wipe();
+    }
+  }
+
+  /** A pipe into `--encrypt`: the piped bytes are sealed as stdin.txt; the passphrase comes from the environment or the prompt. */
+  async function uploadPipedEncrypted(f: UploadFlags) {
+    const bytes = await readAll(io.stdin);
+    if (bytes.length === 0) fail("Error: No content from stdin");
+    const opts = await uploadOptions({ ...f, expires: encryptedExpires(f.expires) });
+    const account = await unlockAccount({});
+    try {
+      await afterEncrypted([await publishEncrypted({ label: "stdin.txt", plaintext: bytes, meta: fileItemMeta("stdin.txt", bytes) }, opts, account)], f);
+    } finally {
+      account.wipe();
+    }
+  }
 
   async function showQr(url: string, heading: string) {
     line();
@@ -93,7 +255,9 @@ export function buildProgram(io: CliIO): Command {
       .option("-e, --expires <time>", "Expiration time (e.g., 1h, 7d, 1w)")
       .option("-b, --burn", "Burn after reading")
       .option("-s, --slug <slug>", "Custom slug (3-32 chars)")
-      .option("-q, --qr", "Show QR code");
+      .option("-q, --qr", "Show QR code")
+      .option("--encrypt", "Encrypt on this machine before uploading (needs `dropitx key init`)")
+      .option("--key-stdin", "Read the account passphrase from stdin (one line)");
     if (qrFile) cmd.option("--qr-file <path>", "Save QR code to file");
     return cmd;
   };
@@ -110,6 +274,8 @@ export function buildProgram(io: CliIO): Command {
         "  dropitx upload file.txt",
         "  echo hello | dropitx",
         "  dropitx upload file.txt --expires 1h --password",
+        "  dropitx upload secret.txt --encrypt",
+        "  dropitx get https://dropitx.site/s/abc#key=...",
         "  dropitx config set-key shk_xxx",
       ].join("\n"),
     )
@@ -120,6 +286,11 @@ export function buildProgram(io: CliIO): Command {
   withUploadOptions(program).action(async (f: UploadFlags) => {
     if (io.stdinIsTTY) {
       program.outputHelp();
+      return;
+    }
+    if (f.encrypt && f.keyStdin) fail(REFUSE_KEY_STDIN_PIPE, "Usage: dropitx upload <file> --encrypt --key-stdin");
+    if (f.encrypt) {
+      await uploadPipedEncrypted(f);
       return;
     }
     await uploadPiped(f);
@@ -141,7 +312,16 @@ export function buildProgram(io: CliIO): Command {
       if (io.stdinIsTTY) {
         fail("Error: No files specified and no input from stdin", "Usage: dropitx upload <file> or echo hello | dropitx");
       }
+      if (f.encrypt && f.keyStdin) fail(REFUSE_KEY_STDIN_PIPE, "Usage: dropitx upload <file> --encrypt --key-stdin");
+      if (f.encrypt) {
+        await uploadPipedEncrypted(f);
+        return;
+      }
       await uploadPiped(f);
+      return;
+    }
+    if (f.encrypt) {
+      await uploadFilesEncrypted(files, f);
       return;
     }
 
@@ -173,6 +353,18 @@ export function buildProgram(io: CliIO): Command {
       .option("-f, --filename <name>", "Filename for the content"),
     { qrFile: false },
   ).action(async (content: string, f: UploadFlags & { filename?: string }) => {
+    if (f.encrypt) {
+      refuseKeyStdinOnTerminal(f);
+      const meta = buildItemMeta(f.filename ?? UNTITLED_NAME, pageMime(f.filename));
+      const opts = await uploadOptions({ ...f, expires: encryptedExpires(f.expires) });
+      const account = await unlockAccount({ keyStdin: f.keyStdin });
+      try {
+        await afterEncrypted([await publishEncrypted({ label: meta.name, plaintext: utf8Encode(content), meta }, opts, account)], f);
+      } finally {
+        account.wipe();
+      }
+      return;
+    }
     const opts = await uploadOptions(f);
     let result: UploadResult;
     try {
@@ -214,6 +406,156 @@ export function buildProgram(io: CliIO): Command {
       }
     });
 
+  const keyCommand = program
+    .command("key")
+    .description("Manage the account key that encrypted pages are sealed with (needs an API key).");
+
+  keyCommand
+    .command("init")
+    .description("Create the account key and print its recovery code once. Asks for a passphrase, typed twice and hidden.")
+    .option("--key-stdin", "Read the passphrase from stdin (one line)")
+    .action(async (f: KeyFlags) => {
+      refuseKeyStdinOnTerminal(f);
+      let existing: Awaited<ReturnType<typeof getAccountKey>>;
+      try {
+        existing = await getAccountKey();
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      if (existing !== null) {
+        return fail(`Error: An account key is already set up${existing.updated_at ? ` (updated ${existing.updated_at})` : ""}. Nothing was changed.`);
+      }
+      let passphrase: string;
+      try {
+        passphrase = await readNewPassphrase(io, f, (m) => io.err(`${p.yellow(m)}\n`));
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      let created: Awaited<ReturnType<typeof createAccountKey>>;
+      try {
+        created = await createAccountKey(passphrase);
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      line(p.green("Account key created."));
+      line(`Recovery code: ${p.bold(created.recoveryCode)}`);
+      line();
+      line("Keep this code somewhere safe: it is shown only this once. It recovers the account");
+      line("key if the passphrase is lost. Without the passphrase and the code, the pages");
+      line("encrypted with this key cannot be opened again.");
+    });
+
+  keyCommand
+    .command("status")
+    .description("Say whether the account key exists, and when it was last updated. Never shows key material.")
+    .action(async () => {
+      let record: Awaited<ReturnType<typeof getAccountKey>>;
+      try {
+        record = await getAccountKey();
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      if (record === null) {
+        line("Account key: not set up");
+        line(p.dim("Run `dropitx key init` to create one."));
+        return;
+      }
+      io.out(
+        formatTable(
+          "Account Key",
+          ["Setting", "Value"],
+          [
+            ["Status", "set up"],
+            ["Updated", record.updated_at ?? "unknown"],
+            ["Key derivation", `${terminalSafe(record.kdf.id)} (${record.kdf.iterations.toLocaleString("en-US")} iterations)`],
+          ],
+          p,
+        ),
+      );
+    });
+
+  program
+    .command("get")
+    .description(
+      "Fetch a page. An encrypted page is decrypted on this machine: give the full link with its #key=..., " +
+        "pass --key, or use --unlock for a page encrypted with your own account key.",
+    )
+    .argument("<url|slug>", "A page link (https://dropitx.site/s/<slug>) or a slug")
+    .option("-o, --out <file>", "Write the content to this file instead of stdout")
+    .option("--key <base64url>", "The data key of the encrypted page, when the link has no #key=")
+    .option("--unlock", "Open your own copy of the page with the account passphrase")
+    .option("--key-stdin", "Read the account passphrase from stdin (one line)")
+    .option("-y, --yes", "Read the page even when reading uses it up (burn after reading, one download)")
+    .action(async (target: string, f: GetFlags) => {
+      if (f.unlock === true) refuseKeyStdinOnTerminal(f);
+      let page: PageTarget;
+      try {
+        page = parsePageTarget(target);
+      } catch (e) {
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      let key = page.key;
+      if (f.unlock === true) {
+        if (key) wipe(key);
+        key = null;
+      } else if (key === null && f.key !== undefined) {
+        try {
+          key = b64urlDecode(f.key);
+        } catch {
+          key = null;
+        }
+        if (key === null || key.length !== 32) {
+          return fail("Error: --key must be the data key of the link: the 43 characters after #key=.");
+        }
+      }
+      let opened: OpenedItem;
+      try {
+        opened = await readEncryptedPage({
+          slug: page.slug,
+          url: page.url,
+          key,
+          useOwner: f.unlock === true,
+          confirm: f.yes,
+          ask: async (question) => {
+            if (!io.stdinIsTTY) {
+              throw new PageError("Reading this page uses it up and there is no terminal to ask: pass --yes to continue.");
+            }
+            return /^y(es)?$/i.test(await askLine(question, io.stdin, io.err));
+          },
+          unlockOwner: async () => {
+            const account = await unlockAccount({ keyStdin: f.keyStdin });
+            return { open: (container, dekWrapped) => openOwnerItem(container, dekWrapped, account), close: () => account.wipe() };
+          },
+        });
+      } catch (e) {
+        if (e instanceof Exit) throw e;
+        if (e instanceof ConfirmRequiredError) return fail(`Error: ${e.message} Pass --yes to read it anyway.`);
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+      const name = displayName(opened.meta);
+      try {
+        if (f.out) {
+          writeFileSync(f.out, opened.plaintext);
+          line(p.green(`Saved to: ${f.out}`));
+          if (name !== basename(f.out)) line(`Name: ${name}`);
+          return;
+        }
+        if (opened.meta.kind === "binary") {
+          const file = downloadFileName(opened.meta, page.slug);
+          if (existsSync(file)) return fail(`Error: ${file} already exists: pass --out <file> to choose another name.`);
+          writeFileSync(file, opened.plaintext, { flag: "wx" });
+          line(p.green(`Saved to: ${file}`));
+          return;
+        }
+        // The name goes to stderr, so stdout holds the page and nothing else.
+        io.err(`${p.dim(`Name: ${name}`)}\n`);
+        outBytes(opened.plaintext);
+      } catch (e) {
+        if (e instanceof Exit) throw e;
+        return fail(`Error: ${errorMessage(e)}`);
+      }
+    });
+
   program
     .command("qr")
     .description("Generate a QR code for a DropItX URL.")
@@ -230,11 +572,14 @@ export function buildProgram(io: CliIO): Command {
 
   const comments = program.command("comments").description("Read and post comments on a DropItX page (needs an API key).");
 
+  // Anyone can post a comment, so each of its strings is cleaned where it is shown. The
+  // text is cleaned line by line: it keeps its line breaks, which terminalSafe removes.
   const printComment = (c: Record<string, unknown>) => {
-    const reply = typeof c.parent_id === "string" && c.parent_id ? `  ${p.dim(`reply to ${c.parent_id}`)}` : "";
-    const who = `${String(c.author_name ?? "")} (${c.verified === true ? "verified" : "unverified"})`;
-    line(`${p.bold(String(c.id ?? ""))}  ${who}  ${p.dim(String(c.created_at ?? ""))}${reply}`);
-    for (const text of String(c.content ?? "").split("\n")) line(`    ${text}`);
+    const parent = terminalSafe(String(c.parent_id ?? ""));
+    const reply = typeof c.parent_id === "string" && c.parent_id ? `  ${p.dim(`reply to ${parent}`)}` : "";
+    const who = `${terminalSafe(String(c.author_name ?? ""))} (${c.verified === true ? "verified" : "unverified"})`;
+    line(`${p.bold(terminalSafe(String(c.id ?? "")))}  ${who}  ${p.dim(terminalSafe(String(c.created_at ?? "")))}${reply}`);
+    for (const text of String(c.content ?? "").split("\n")) line(`    ${terminalSafe(text)}`);
   };
 
   comments

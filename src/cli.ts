@@ -9,5 +9,6 @@ const code = await run(process.argv.slice(2), {
   err: (s) => process.stderr.write(s),
   color: process.stdout.isTTY === true && !process.env.NO_COLOR,
   askHidden: readHidden,
+  writeBytes: (b) => process.stdout.write(b),
 });
 process.exitCode = code;
