@@ -1,8 +1,35 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach } from "vitest";
 import type { CliIO } from "../src/program.js";
+
+/** A terminal for the hidden prompt: it records its mode changes, and what is typed reaches the prompt as typed text would. */
+export class Terminal extends EventEmitter {
+  modes: boolean[] = [];
+  written = "";
+  setRawMode(mode: boolean): this {
+    this.modes.push(mode);
+    return this;
+  }
+  setEncoding(): this {
+    return this;
+  }
+  pause(): this {
+    return this;
+  }
+  resume(): this {
+    return this;
+  }
+  type(text: string): void {
+    this.emit("data", text);
+  }
+  write(text: string): boolean {
+    this.written += text;
+    return true;
+  }
+}
 
 const ENV_KEYS = ["HOME", "DROPITX_API_KEY", "DROPITX_API_URL", "DROPITX_FRONTEND_URL", "DROPITX_PASSPHRASE"] as const;
 

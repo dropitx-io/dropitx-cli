@@ -1,15 +1,15 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountKeySession, type UnlockedAccount, unlockAccountKey } from "../src/account-key.js";
 import { b64urlDecode, b64urlEncode, unwrapItemKey, wipe, wrapItemKey } from "../src/crypto/index.js";
 import { ENCRYPTED_VERSIONS_MESSAGE, NOT_FOUND_MESSAGE, PASSWORD_PROTECTED_MESSAGE } from "../src/e2ee-client.js";
 import { type ExitSignals, NO_PASSPHRASE_SOURCE_MESSAGE, createServer, wipeOnExit } from "../src/mcp-server.js";
-import { NoTerminalError } from "../src/prompt.js";
+import { CLIENT_GONE_MESSAGE, type ClientSource, NoTerminalError, readHiddenOn } from "../src/prompt.js";
 import { encryptedDocument, keyOfUrl, PASSPHRASE, spellings, startFakeApi, type FakeApi } from "./fake-api.js";
-import { useIsolatedHome } from "./helpers.js";
+import { Terminal, useIsolatedHome } from "./helpers.js";
 import { web } from "./interop/web.js";
 
 useIsolatedHome();
@@ -64,6 +64,30 @@ function expectNoAccountSecrets(...results: ToolResult[]): void {
     for (const secret of accountSecrets()) expect(textOf(r), `a tool result holds a secret (${secret.slice(0, 4)}…)`).not.toContain(secret);
   }
 }
+
+/** Waits, with a limit, until `condition` holds. */
+async function until(condition: () => boolean, ms = 3000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("not in time");
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** A stream that has ended for good, as the client's stdin has once it closed its side. */
+async function endedStream(): Promise<PassThrough> {
+  const stream = new PassThrough();
+  stream.resume();
+  stream.push(null);
+  await once(stream, "end");
+  return stream;
+}
+
+/** The real hidden prompt over a stand-in terminal, as the server's `hiddenPrompt`: it ends when the client it is given ends. */
+const promptOver =
+  (terminal: Terminal) =>
+  (question: string, client?: ClientSource): Promise<string> =>
+    readHiddenOn(question, terminal, terminal, new EventEmitter(), () => {}, client);
 
 /** Seals `text` with the web app's own code and stores it as an encrypted page; returns its keyed link. */
 async function sealWithWeb(slug: string, bytes: Uint8Array, meta: { name: string; mime: string; kind: "text" | "binary" }, item: Record<string, unknown> = {}): Promise<string> {
@@ -214,6 +238,34 @@ describe("publish_page with encrypt", () => {
     });
     const r = await callTool("publish_page", { content: "x", encrypt: true });
     expect(textOf(r)).toBe("Error executing tool publish_page: Aborted");
+    expect(api.state.items.size).toBe(0);
+  });
+
+  it("a call waiting at the passphrase prompt answers an error when the client closes its stdin: the prompt is over and the terminal is back", async () => {
+    await client.close();
+    delete process.env.DROPITX_PASSPHRASE;
+    const terminal = new Terminal();
+    const stdin = new PassThrough();
+    await connect({ stdin, hiddenPrompt: promptOver(terminal) });
+    const waiting = callTool("publish_page", { content: "x", encrypt: true });
+    await until(() => terminal.modes.length === 1);
+    stdin.emit("end");
+    const r = await waiting;
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toBe(`Error executing tool publish_page: ${CLIENT_GONE_MESSAGE}`);
+    expect(terminal.modes).toEqual([true, false]);
+    expect(api.state.items.size).toBe(0);
+  });
+
+  it("a client that closed its stdin before the prompt appeared gets the same answer, and the terminal is never touched", async () => {
+    await client.close();
+    delete process.env.DROPITX_PASSPHRASE;
+    const terminal = new Terminal();
+    await connect({ stdin: await endedStream(), hiddenPrompt: promptOver(terminal) });
+    const r = await callTool("publish_page", { content: "x", encrypt: true });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toBe(`Error executing tool publish_page: ${CLIENT_GONE_MESSAGE}`);
+    expect(terminal.modes).toEqual([]);
     expect(api.state.items.size).toBe(0);
   });
 
@@ -685,6 +737,22 @@ describe("wipeOnExit", () => {
     const again = await session.get();
     expect(zeroed(again.masterKey)).toBe(false);
     session.lock();
+  });
+
+  it("when the client's stdin ends while a passphrase prompt waits, the prompt ends with the terminal put back, and the exit path runs as for any client that goes away", async () => {
+    const { session, account } = await unlockedSession();
+    const terminal = new Terminal();
+    const stdin = new PassThrough();
+    const exits: number[] = [];
+    wipeOnExit(session, new EventEmitter() as unknown as ExitSignals, stdin, (code) => exits.push(code));
+    const answer = readHiddenOn("Account passphrase: ", terminal, terminal, new EventEmitter(), () => {}, stdin);
+    expect(terminal.modes).toEqual([true]);
+    stdin.emit("end");
+    await expect(answer).rejects.toThrow(CLIENT_GONE_MESSAGE);
+    expect(terminal.modes).toEqual([true, false]);
+    // The exit path ran as it does for any client that goes away: the key is wiped, and the process is left to end by itself.
+    expect(zeroed(account.masterKey) && zeroed(account.itemWrapKey)).toBe(true);
+    expect(exits).toEqual([]);
   });
 
   it("the returned function removes every handler", async () => {

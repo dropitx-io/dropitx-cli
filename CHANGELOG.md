@@ -50,7 +50,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A wrong passphrase, a wrong key or changed bytes fails with a fixed message that never
   includes key material, a passphrase or plaintext.
 - The account key lives in memory only. In the MCP server it is wiped on `SIGINT`, on
-  `SIGTERM`, on `SIGHUP` and when the client disconnects.
+  `SIGTERM`, on `SIGHUP` and when the client disconnects; a passphrase prompt that is
+  waiting ends then as well, and the terminal is put back.
 - From the security review of this release:
   - Text the API answers, such as an error's detail, an upload's address, a key record's
     dates or a comment's author and text, is shown without control characters, so it

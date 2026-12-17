@@ -1,40 +1,15 @@
-import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
+import { EventEmitter, once } from "node:events";
+import { PassThrough, Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { askLine, askPasswordConfirmed, readHiddenOn } from "../src/prompt.js";
-
-/** A terminal for the hidden prompt: it records its mode changes, and what is typed reaches the prompt as typed text would. */
-class Terminal extends EventEmitter {
-  modes: boolean[] = [];
-  written = "";
-  setRawMode(mode: boolean): this {
-    this.modes.push(mode);
-    return this;
-  }
-  setEncoding(): this {
-    return this;
-  }
-  pause(): this {
-    return this;
-  }
-  resume(): this {
-    return this;
-  }
-  type(text: string): void {
-    this.emit("data", text);
-  }
-  write(text: string): boolean {
-    this.written += text;
-    return true;
-  }
-}
+import { CLIENT_GONE_MESSAGE, type ClientSource, askLine, askPasswordConfirmed, readHiddenOn } from "../src/prompt.js";
+import { Terminal } from "./helpers.js";
 
 /** A prompt over a stand-in terminal, with the signals it hears and the ones it raises recorded. */
-function prompt() {
+function prompt(client?: ClientSource) {
   const terminal = new Terminal();
   const signals = new EventEmitter();
   const raised: string[] = [];
-  const answer = readHiddenOn("Account passphrase: ", terminal, terminal, signals, (signal) => raised.push(signal));
+  const answer = readHiddenOn("Account passphrase: ", terminal, terminal, signals, (signal) => raised.push(signal), client);
   return { terminal, signals, raised, answer };
 }
 
@@ -191,5 +166,38 @@ describe("readHiddenOn", () => {
     expect(terminal.modes).toEqual([true, false]);
     expect(raised).toEqual(["SIGHUP"]);
     void answer.catch(() => {});
+  });
+
+  it("ends when the client's stdin ends, since nobody will answer it: the prompt rejects and the terminal is put back", async () => {
+    const stdin = new PassThrough();
+    const { terminal, raised, answer } = prompt(stdin);
+    expect(terminal.modes).toEqual([true]);
+    stdin.emit("end");
+    await expect(answer).rejects.toThrow(CLIENT_GONE_MESSAGE);
+    expect(terminal.modes).toEqual([true, false]);
+    expect(terminal.written).toBe("Account passphrase: \n");
+    expect(raised).toEqual([]);
+  });
+
+  it("a client that is gone already ends the prompt before the terminal is touched", async () => {
+    const gone = new PassThrough();
+    gone.resume();
+    gone.push(null);
+    await once(gone, "end");
+    expect(gone.readableEnded).toBe(true);
+    const { terminal, answer } = prompt(gone);
+    await expect(answer).rejects.toThrow(CLIENT_GONE_MESSAGE);
+    expect(terminal.modes).toEqual([]);
+    expect(terminal.written).toBe("");
+  });
+
+  it("once it has answered, the client's end is no longer its business", async () => {
+    const stdin = new PassThrough();
+    const { terminal, answer } = prompt(stdin);
+    terminal.type("done\r");
+    expect(await answer).toBe("done");
+    stdin.emit("end");
+    expect(terminal.modes).toEqual([true, false]);
+    expect(terminal.written).toBe("Account passphrase: \n");
   });
 });

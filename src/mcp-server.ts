@@ -32,7 +32,7 @@ import {
 } from "./e2ee-client.js";
 import { UNTITLED_NAME, buildItemMeta, displayName, pageMime } from "./items.js";
 import { ConfirmRequiredError, type OwnerOpener, type PageTarget, parsePageTarget, readEncryptedPage } from "./page-reader.js";
-import { readHidden, tellTerminal } from "./prompt.js";
+import { type ClientSource, readHidden, tellTerminal } from "./prompt.js";
 import type { CliIO } from "./program.js";
 import {
   addComment,
@@ -129,10 +129,12 @@ export type AccountKeySource = () => Promise<UnlockedAccount>;
  * The account key as the server finds it: DROPITX_PASSPHRASE, else a hidden prompt
  * on the terminal, through the same code the CLI uses. The prompt
  * and its retries show on that terminal, and nothing is ever written to stdout.
+ * The prompt is given `stdin`, so that it ends when the client goes away.
  */
 async function unlockFromEnvironmentOrTerminal(
-  hiddenPrompt: (question: string) => Promise<string> = readHidden,
+  hiddenPrompt: (question: string, client?: ClientSource) => Promise<string> = readHidden,
   notice: (message: string) => void = tellTerminal,
+  stdin: ClientSource = process.stdin,
 ): Promise<UnlockedAccount> {
   const terminal: CliIO = {
     stdin: process.stdin,
@@ -140,7 +142,7 @@ async function unlockFromEnvironmentOrTerminal(
     out: () => {},
     err: (s) => void process.stderr.write(s),
     color: false,
-    askHidden: hiddenPrompt,
+    askHidden: (question) => hiddenPrompt(question, stdin),
   };
   try {
     return await loadUnlockedAccount(terminal, {}, notice);
@@ -195,7 +197,8 @@ export interface ExitSignals {
 /**
  * Wipes the account key when the server stops: on SIGINT, on SIGTERM, on SIGHUP (the
  * terminal hung up), and when the client closes its side of stdio (the SDK's transport
- * reports no close for that). A signal ends the process right after the wipe, through
+ * reports no close for that). A passphrase prompt that waits ends on that last event
+ * too: it is given the same stdin. A signal ends the process right after the wipe, through
  * `exit`. Returns what removes the handlers.
  */
 export function wipeOnExit(session: AccountKeySession, signals: ExitSignals, stdin: NodeJS.ReadableStream, exit: (code: number) => void): () => void {
@@ -271,15 +274,18 @@ const password = z.string().nullable().default(null);
 export interface ServerOptions {
   /** Where the account key comes from. Default: the environment, else the terminal; kept until the process exits. */
   accountKey?: AccountKeySource;
-  /** The hidden prompt of the terminal, when the environment holds no passphrase. Default: readHidden. */
-  hiddenPrompt?: (question: string) => Promise<string>;
+  /** The hidden prompt of the terminal, when the environment holds no passphrase. Default: readHidden.
+   *  It is given the server's `stdin`, so that it ends when the client goes away. */
+  hiddenPrompt?: (question: string, stdin?: ClientSource) => Promise<string>;
   /** Where a wrong passphrase is reported between two prompts. Default: the terminal (tellTerminal). */
   notice?: (message: string) => void;
+  /** The stream whose end means the client is gone. Default: process.stdin. */
+  stdin?: ClientSource;
 }
 
 export function createServer(options: ServerOptions = {}): McpServer {
   const server = new McpServer({ name: "dropitx", version: VERSION });
-  const session = new AccountKeySession(() => unlockFromEnvironmentOrTerminal(options.hiddenPrompt, options.notice));
+  const session = new AccountKeySession(() => unlockFromEnvironmentOrTerminal(options.hiddenPrompt, options.notice, options.stdin));
   const accountKey: AccountKeySource = options.accountKey ?? (() => session.get());
 
   const sealPage = async (a: { content: string }, meta: ItemMeta, account: UnlockedAccount) => sealItem(utf8Encode(a.content), meta, account);

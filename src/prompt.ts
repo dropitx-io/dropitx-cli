@@ -81,6 +81,14 @@ export interface HangupSource {
   removeListener(event: "SIGHUP", listener: () => void): unknown;
 }
 
+/** How the hidden prompt hears that its client is gone: the MCP server's stdin, or a stand-in for it. */
+export interface ClientSource {
+  once(event: "end", listener: () => void): unknown;
+  removeListener(event: "end", listener: () => void): unknown;
+  /** True once the stream has ended; absent on a stream that does not say. */
+  readonly readableEnded?: boolean;
+}
+
 /** Raises the signal again, so the process ends by it as it would have: the prompt's own listener is gone by then. */
 const raiseAgain = (signal: "SIGHUP"): void => {
   process.kill(process.pid, signal);
@@ -88,9 +96,10 @@ const raiseAgain = (signal: "SIGHUP"): void => {
 
 /**
  * Reads a line from the controlling terminal without echoing it. Uses /dev/tty
- * so it works while stdin is a pipe (`cat notes.txt | dropitx -p`).
+ * so it works while stdin is a pipe (`cat notes.txt | dropitx -p`). With the MCP
+ * server's stdin as `client`, the prompt ends when that ends.
  */
-export function readHidden(question: string): Promise<string> {
+export function readHidden(question: string, client?: ClientSource): Promise<string> {
   let input: ReadStream;
   let output: WriteStream;
   try {
@@ -107,16 +116,20 @@ export function readHidden(question: string): Promise<string> {
     output = process.stderr as WriteStream;
   }
 
-  const reading = readHiddenOn(question, input, output);
+  const reading = readHiddenOn(question, input, output, process, raiseAgain, client);
   if (input !== process.stdin) reading.then(() => input.destroy(), () => input.destroy());
   return reading;
 }
+
+/** Why a prompt ends that nobody will answer: the client of the MCP server closed its side of stdio. */
+export const CLIENT_GONE_MESSAGE = "Aborted: the client closed its connection while the passphrase was being typed.";
 
 /**
  * The hidden prompt over an open terminal. Node puts a terminal back on SIGINT and on
  * SIGTERM, but not on a hang-up: so a hang-up while the prompt waits is heard here, the
  * terminal is put back first, and the signal is raised again for the process to end as it
- * would have.
+ * would have. With the MCP server's stdin as `client`, the prompt ends when that ends,
+ * since its client is gone and nobody will answer.
  */
 export function readHiddenOn(
   question: string,
@@ -124,12 +137,16 @@ export function readHiddenOn(
   output: HiddenOutput,
   signals: HangupSource = process,
   raise: (signal: "SIGHUP") => void = raiseAgain,
+  client?: ClientSource,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    // A client that is gone already ends the prompt before the terminal is touched.
+    if (client?.readableEnded) return reject(new Error(CLIENT_GONE_MESSAGE));
     let value = "";
     /** Puts the terminal back and stops reading. */
     const putBack = (): void => {
       signals.removeListener("SIGHUP", onHangup);
+      client?.removeListener("end", onClientGone);
       input.setRawMode(false);
       input.removeListener("data", onData);
       input.pause();
@@ -144,6 +161,8 @@ export function readHiddenOn(
       putBack();
       raise("SIGHUP");
     };
+    /** Nobody will answer any more: the prompt ends as one aborted, with the terminal put back. */
+    const onClientGone = (): void => finish(new Error(CLIENT_GONE_MESSAGE));
     const onData = (chunk: string) => {
       for (const ch of chunk) {
         if (ch === "\r" || ch === "\n") return finish();
@@ -158,8 +177,10 @@ export function readHiddenOn(
       }
     };
     // Heard first, and ahead of any listener the process already has: the terminal is never
-    // raw without the hang-up being heard, and it is back whatever that other one does.
+    // raw without the hang-up being heard, and it is back whatever that other one does. The
+    // client's end is heard before raw mode as well.
     signals.prependOnceListener("SIGHUP", onHangup);
+    if (client) client.once("end", onClientGone);
     output.write(question);
     input.setRawMode(true);
     input.setEncoding("utf8");
