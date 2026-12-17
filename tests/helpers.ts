@@ -68,6 +68,8 @@ export interface StubReply {
   status: number;
   json?: unknown;
   text?: string;
+  /** Extra response headers (for example Retry-After). */
+  headers?: Record<string, string>;
 }
 
 export interface Stub {
@@ -98,10 +100,10 @@ export async function startStub(reply: StubReplyFn): Promise<Stub> {
       requests.push(rec);
       const r = await reply(rec);
       if (r.json !== undefined) {
-        res.writeHead(r.status, { "content-type": "application/json" });
+        res.writeHead(r.status, { "content-type": "application/json", ...r.headers });
         res.end(JSON.stringify(r.json));
       } else {
-        res.writeHead(r.status, { "content-type": "text/plain" });
+        res.writeHead(r.status, { "content-type": "text/plain", ...r.headers });
         res.end(r.text ?? "");
       }
     });
