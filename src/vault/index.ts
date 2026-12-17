@@ -16,10 +16,10 @@ import { b64urlDecode, utf8Decode } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { type VaultItem } from "./client.js";
 import { VaultCache } from "./cache.js";
-import { type Link, type Note, linksIn, parseNote, pathKey, resolveLink, tagMatches, unsortedPath } from "./format.js";
+import { type Note, type NoteLink, linksIn, parseNote, pathKey, resolveLinkId, tagMatches, unsortedPath } from "./format.js";
 
 /** A link of a note's body, and the note it resolves to (null: unresolved). */
-export interface ResolvedLink extends Link {
+export interface ResolvedLink extends NoteLink {
   to: string | null;
 }
 
@@ -88,7 +88,7 @@ export class VaultIndex {
     this.listed = notes.filter((note) => !note.duplicate).sort((left, right) => pathKey(left.path).localeCompare(pathKey(right.path)) || left.path.localeCompare(right.path));
 
     let unresolved = 0;
-    for (const note of notes) note.links = linksIn(note.body).map((link) => ({ ...link, line: link.line + bodyOffset(note), to: resolveLink(link.target, notes) }));
+    for (const note of notes) note.links = linksIn(note.body).map((link) => ({ ...link, line: link.line + bodyOffset(note), to: resolveLinkId(link.target, notes) }));
     for (const note of this.listed) {
       const lines = note.content.split("\n");
       for (const link of note.links) {

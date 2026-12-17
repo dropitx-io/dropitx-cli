@@ -41,7 +41,8 @@ must run on Node 20 must not pull a dependency whose `engines` excludes it
 - `src/vault/format.ts` is the only module that depends on the web app's
   vault item format, and the only one that uses YAML. A format choice goes
   there, with a fixture test that quotes the document.
-- `src/vault/casefold.generated.ts` is generated: regenerate it, never edit it.
+- `src/vault/web/` is the web app's `lib/vault/` copied as is: never edit a
+  file of it here. A rule of the format changes only by a new copy.
 
 ## Output
 

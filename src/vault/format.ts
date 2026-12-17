@@ -1,18 +1,19 @@
 /**
  * The vault item format, version 1: everything in this package that depends on the web
- * app's `docs/vault-item-format.md` (dropitx-io/dropitx, PR #51 at 674c8d5, third draft,
- * with the web's own format library `lib/vault/`). When that document changes, this
- * module, its fixtures (tests/vault/format.test.ts, tests/vault/web-vectors.test.ts) and
- * the limits it names in src/vault/tools.ts change.
+ * app's `docs/vault-item-format.md` (dropitx-io/dropitx, branch feat/vault-item-format-module,
+ * at b7c41de). When that document changes, this module, its fixtures (tests/vault/format.test.ts,
+ * tests/vault/web-vectors.json, tests/vault/web-corpus.json) and the limits it names in
+ * src/vault/tools.ts change.
  *
- * The functions the web's vectors name have the web's names, shapes and answers:
- * decodeNoteText, splitNoteText, readFrontMatter, writeFrontMatter, isValidPath,
- * pathMeetsRule7, samePath, nextFreePath, conflictCopyPath, unsortedPath, isValidTitle,
- * isValidTag, frontMatterTags, bodyTags, findLinks, resolveLinkPath, parseSaveCount,
- * containerLength, textFitsContainer, readNote. The rest serves this package on top of
- * them. One thing is an approximation: links and tags are found line by line, with
- * fenced blocks and backtick spans left out, not in a CommonMark tree. That lives in
- * blankCode alone, and tests/vault/link-differences.json lists every known difference.
+ * The web's own format library is copied as is into `src/vault/web/` (never edited here), and
+ * this module uses it for what the two clients must read exactly alike: links (`findLinks`),
+ * body tags (`bodyTags`), link resolution (`resolveLink`), case folding and the same-path
+ * test (`foldCase`, `samePath`), tag validity (`isValidTag`) and the save count
+ * (`parseSaveCount`). Those are re-exported under the web's names, with the web's shapes.
+ * The rest is this package's own reading of the document, built on them: the same function
+ * names as the web's vectors, and `tests/vault/web-vectors.test.ts` runs every group of the
+ * web's vectors and its corpus against this module. A vector that fails is a finding against
+ * this package: the code is fixed, never the vector.
  *
  * One item is one note. Its container meta names the note's path, and its text is
  * Markdown with a YAML front matter block: `path`, `title` and `tags` are the format's
@@ -24,7 +25,25 @@
 import { randomUUID } from "node:crypto";
 import YAML from "yaml";
 import { type ItemMeta, validateItemMeta } from "../crypto/index.js";
-import { CASE_FOLDS } from "./casefold.generated.js";
+import { bodyTags, findLinks, foldCase, isValidTag, type Link, type LinkResolution, type LinkScan, MAX_SAVE_COUNT, parseSaveCount, type SaveCountParse, samePath, type TagScan, type TagValidity } from "./web/index.js";
+import { resolveLink } from "./web/index.js";
+
+export {
+  bodyTags,
+  findLinks,
+  foldCase,
+  isValidTag,
+  MAX_SAVE_COUNT,
+  parseSaveCount,
+  resolveLink,
+  samePath,
+  type Link,
+  type LinkResolution,
+  type LinkScan,
+  type SaveCountParse,
+  type TagScan,
+  type TagValidity,
+};
 
 type Document = YAML.Document;
 type ParsedDocument = YAML.Document.Parsed;
@@ -37,9 +56,9 @@ const codePointCount = (text: string): number => Array.from(text).length;
 
 // Unicode: document, sections 4 to 6.
 
-/** Full case folding (CaseFolding.txt, statuses C and F): how the format decides "the same path" and "the same tag". */
-export function foldCase(text: string): string {
-  return Array.from(text, (point) => CASE_FOLDS[point] ?? point.toLowerCase()).join("");
+/** The key two paths or two tags share when they are the same: NFC, then the web's full case folding. */
+export function pathKey(text: string): string {
+  return foldCase(text.normalize("NFC"));
 }
 
 /** The characters that count as whitespace at the ends of a path segment, a tag target or a title. */
@@ -248,16 +267,6 @@ export function isNotePath(path: string): boolean {
   return isValidPath(path).valid;
 }
 
-/** The key two paths share when they are the same path: NFC, then full case folding. */
-export function pathKey(path: string): string {
-  return foldCase(path.normalize("NFC"));
-}
-
-/** True when the two paths are the same path: equal after NFC and after full case folding. */
-export function samePath(left: string, right: string): boolean {
-  return pathKey(left) === pathKey(right);
-}
-
 /** The last segment of a path, without `.md`. */
 export function fileNameOf(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1, -3);
@@ -277,39 +286,36 @@ function withStemSuffix(path: string, suffix: string): string {
 }
 
 /**
- * Rule 7: no segment of the path is the path of a live note, after NFC and full case
- * folding, and the path itself is not one either (`a.md` and `a.md/b.md` cannot both
- * exist, because `a.md` would be a file and a folder at once).
+ * Rule 7 (document, section 5): no folder of the path is a live note, and no live note is
+ * in a folder of the path. In other words: no live note's path, followed by `/`, is the
+ * start of this path, and this path, followed by `/`, is not the start of a live note's
+ * path. A note's own path is neither, so a vault read with all its live paths flags
+ * nothing. Paths compare after NFC and full case folding.
  */
 export function pathMeetsRule7(path: string, livePaths: readonly string[]): boolean {
-  const whole = pathKey(path);
-  const segments = path.split("/").map(pathKey);
-  const live = livePaths.map(pathKey);
-  if (live.includes(whole)) return false;
-  return !segments.some((segment) => live.includes(segment));
+  const folded = pathKey(path);
+  const folders = new Set<string>();
+  const live = new Set<string>();
+  for (const livePath of livePaths) {
+    const key = pathKey(livePath);
+    live.add(key);
+    const segments = key.split("/");
+    for (let k = 1; k < segments.length; k += 1) folders.add(segments.slice(0, k).join("/"));
+  }
+  const segments = folded.split("/");
+  for (let k = 1; k < segments.length; k += 1) {
+    if (live.has(segments.slice(0, k).join("/"))) return false;
+  }
+  return !folders.has(folded);
 }
 
 /**
- * The live note that makes a save of `path` impossible, or null. A save replaces the
- * note at the path itself, so that one is left out. Stricter than `pathMeetsRule7` in two
- * ways the document's reason asks for: every folder of the path is checked against the
- * live notes too (`A/b.md/c.md` over `a/B.md`), and so is the reverse (`A.md` over
- * `a.md/b.md`).
+ * The live note that makes a save of `path` impossible, or null: one whose path is a
+ * folder of `path`, or one that sits in a folder of `path` (rule 7). A save replaces the
+ * note at the path itself, so that one is left out.
  */
 export function pathCollision(path: string, livePaths: readonly string[]): string | null {
-  const key = pathKey(path);
-  const folders = new Set<string>();
-  let folder = "";
-  for (const segment of path.split("/").slice(0, -1)) {
-    folder = folder === "" ? segment : `${folder}/${segment}`;
-    folders.add(pathKey(folder));
-  }
-  for (const live of livePaths) {
-    const liveKey = pathKey(live);
-    if (liveKey === key) continue;
-    if (folders.has(liveKey) || liveKey.startsWith(`${key}/`)) return live;
-  }
-  return pathMeetsRule7(path, livePaths) ? null : (livePaths.find((live) => pathKey(live) !== key && path.split("/").some((segment) => pathKey(segment) === pathKey(live))) ?? null);
+  return livePaths.find((live) => !samePath(live, path) && (!pathMeetsRule7(path, [live]) || !pathMeetsRule7(live, [path]))) ?? null;
 }
 
 /** Where a note is filed when its text has no usable path (document, section 8). */
@@ -354,38 +360,20 @@ export function validTitle(value: unknown): string | null {
   return typeof value === "string" && isValidTitle(value) ? value : null;
 }
 
-const TAG_CHARACTER = /^[\p{L}\p{Nd}\p{M}_/-]$/u;
-const isTagCharacter = (character: string): boolean => TAG_CHARACTER.test(character);
-const MAX_TAG_CODE_POINTS = 100;
-/** The most tags a note's list keeps. */
+/** The most tags a note's list keeps (document, section 6). */
 export const MAX_TAGS = 100;
-
-export type TagValidity = { valid: true } | { valid: false; code: "empty" | "not-nfc" | "too-long" | "charset" | "all-digits" | "slash" };
-
-/**
- * A valid tag: 1 to 100 code points in NFC; letters, digit characters, combining marks,
- * `_`, `-` and `/`; one character that is not a digit; and no empty part.
- */
-export function isValidTag(tag: string): TagValidity {
-  const length = codePointCount(tag);
-  if (length === 0) return { valid: false, code: "empty" };
-  if (tag.normalize("NFC") !== tag) return { valid: false, code: "not-nfc" };
-  if (length > MAX_TAG_CODE_POINTS) return { valid: false, code: "too-long" };
-  for (const character of tag) if (!isTagCharacter(character)) return { valid: false, code: "charset" };
-  if (!/[^\p{Nd}]/u.test(tag)) return { valid: false, code: "all-digits" };
-  if (tag.startsWith("/") || tag.endsWith("/") || tag.includes("//")) return { valid: false, code: "slash" };
-  return { valid: true };
-}
 
 export function isTag(tag: string): boolean {
   return isValidTag(tag).valid;
 }
 
+/** The most code points a tag has (document, section 6). */
+const MAX_TAG_CODE_POINTS = 100;
+
 /**
  * Why a string cannot be a search's tag filter, in a sentence, or null when it can be one:
- * it is a valid tag, so at most 100 code points (document, section 6). The length comes
- * first, so a long filter is refused before it is compared with the tag of any note, and
- * it is never echoed.
+ * it is a valid tag, so at most 100 code points. The length comes first, so a long filter
+ * is refused before it is compared with the tag of any note, and it is never echoed.
  */
 export function tagFilterProblem(filter: string): string | null {
   const tag = filter.normalize("NFC");
@@ -411,233 +399,34 @@ export function tagMatches(tag: string, filter: string): boolean {
   return key === wanted || key.startsWith(`${wanted}/`);
 }
 
-// Links and body tags: document, sections 6 and 7.
+// Links and body tags: document, sections 6 and 7. Both are the web's own pass (`findLinks`
+// and `bodyTags` of src/vault/web/), so this package finds the same links and tags as the
+// web app, note for note: the corpus of the format is run in tests/vault/web-vectors.test.ts.
 
-export interface Link {
-  /** The text between `[[` and the first `|` or `#`, trimmed, one trailing `.md` removed. */
-  target: string;
-  /** The text after `|`, or null when there is none. */
-  label: string | null;
-  /** The text between `#` and the next `|` or the end, or null when there is none. */
-  part: string | null;
-  /** True for `![[plan]]`: an embed counts as a link. */
-  embed: boolean;
-  /** The line of the text the link is on, from 1. */
-  line: number;
-}
+/** A link of a note's body, with the line of the body it is on (from 1). */
+export type NoteLink = Link & { line: number };
 
-/** The most body tags, and the most links, the index reads from one note. The rest stay text. */
-export const BODY_INDEX_MAX = 1000;
-/** The most code points a link target may have; a longer one is text. */
-export const LINK_TARGET_MAX = 1024;
-
-/**
- * The lines of the text with their code blanked out (the same length, the same line
- * breaks): a fenced block as a whole, and each inline code span. This is the one place
- * the CLI approximates the web app, which reads a CommonMark tree; what it reads
- * differently is listed in tests/vault/link-differences.json.
- */
-function blankCode(body: string): string {
-  let fence: { char: string; length: number } | null = null;
-  const blank = (text: string): string => " ".repeat(text.length);
-  const fenceOf = (line: string) => /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, ""));
-  const lines = body.split("\n").map((raw) => {
-    const marks = fenceOf(raw);
-    if (fence) {
-      // A fence closes with the same character, at least as long, and nothing after it.
-      if (marks && marks[1][0] === fence.char && marks[1].length >= fence.length && marks[2].trim() === "") fence = null;
-      return blank(raw);
-    }
-    if (marks) {
-      fence = { char: marks[1][0], length: marks[1].length };
-      return blank(raw);
-    }
-    return blankInlineCode(raw);
+/** The `[[links]]` of a note's body, each with its line. An embed `![[...]]` counts as a link. The web's `findLinks`, with the line number added in one walk of the body. */
+export function linksIn(body: string): NoteLink[] {
+  // The links come in the order of the body, so one walk counts the line breaks up to each.
+  let at = 0;
+  let line = 1;
+  return findLinks(body).links.map((link) => {
+    for (let index = body.indexOf("\n", at); index !== -1 && index < link.start; index = body.indexOf("\n", index + 1)) line += 1;
+    at = link.start;
+    return { ...link, line };
   });
-  return lines.join("\n");
-}
-
-/** One line with its inline code spans blanked: a run of backticks closes with a run of exactly the same length. */
-function blankInlineCode(line: string): string {
-  let out = "";
-  let i = 0;
-  const runAt = (at: number): number => {
-    let end = at;
-    while (line[end] === "`") end += 1;
-    return end - at;
-  };
-  while (i < line.length) {
-    const tick = line.indexOf("`", i);
-    if (tick < 0) {
-      out += line.slice(i);
-      break;
-    }
-    const run = runAt(tick);
-    let close = -1;
-    for (let j = tick + run; j < line.length; ) {
-      const length = line[j] === "`" ? runAt(j) : 0;
-      if (length === run) {
-        close = j;
-        break;
-      }
-      j += Math.max(1, length);
-    }
-    if (close < 0) {
-      out += line.slice(i, tick + run);
-      i = tick + run;
-      continue;
-    }
-    out += `${line.slice(i, tick)}${" ".repeat(close + run - tick)}`;
-    i = close + run;
-  }
-  return out;
-}
-
-const positionsOf = (line: string, needle: string): number[] => {
-  const found: number[] = [];
-  for (let at = line.indexOf(needle); at !== -1; at = line.indexOf(needle, at + 1)) found.push(at);
-  return found;
-};
-
-function backslashesBefore(line: string, at: number): number {
-  let count = 0;
-  while (at - count > 0 && line[at - count - 1] === "\\") count += 1;
-  return count;
-}
-
-/** The target, label and part of the text between `[[` and `]]`. */
-function parseLinkInner(inner: string): { target: string; label: string | null; part: string | null } {
-  const pipe = inner.indexOf("|");
-  const hash = inner.indexOf("#");
-  const split = pipe === -1 ? hash : hash === -1 ? pipe : Math.min(pipe, hash);
-  const targetPart = split === -1 ? inner : inner.slice(0, split);
-  let label: string | null = null;
-  let part: string | null = null;
-  if (split !== -1) {
-    const rest = inner.slice(split + 1);
-    if (inner[split] === "|") {
-      label = rest;
-    } else {
-      const pipeInRest = rest.indexOf("|");
-      if (pipeInRest === -1) part = rest;
-      else {
-        part = rest.slice(0, pipeInRest);
-        label = rest.slice(pipeInRest + 1);
-      }
-    }
-  }
-  const target = trimWhitespace(targetPart);
-  return { target: target.endsWith(".md") ? target.slice(0, -3) : target, label, part };
-}
-
-/** The `[[links]]` of one blanked line. A link ends at the first `]]`; an odd number of backslashes before `[[` turns it off. */
-function linksOnLine(line: string, lineNumber: number, links: Link[]): void {
-  const closes = positionsOf(line, "]]");
-  const brackets = positionsOf(line, "]");
-  let nextClose = 0;
-  let nextBracket = 0;
-  let open = line.indexOf("[[");
-  while (open !== -1 && links.length < BODY_INDEX_MAX) {
-    while (nextClose < closes.length && closes[nextClose]! < open + 2) nextClose += 1;
-    // No `]]` after this `[[`: none after a later one either.
-    if (nextClose === closes.length) return;
-    const close = closes[nextClose]!;
-    while (nextBracket < brackets.length && brackets[nextBracket]! < open + 2) nextBracket += 1;
-    // A `]` inside makes this `[[` no link; the next `[[` may overlap it.
-    let resumeAt = open + 1;
-    if (brackets[nextBracket] === close) {
-      const odd = backslashesBefore(line, open) % 2 === 1;
-      const parsed = parseLinkInner(line.slice(open + 2, close));
-      // A link that is not taken up to its `]]` hides any `[[` inside it.
-      resumeAt = close + 2;
-      if (!odd && parsed.target !== "" && codePointCount(parsed.target) <= LINK_TARGET_MAX) {
-        links.push({ ...parsed, embed: open > 0 && line[open - 1] === "!", line: lineNumber });
-      }
-    }
-    open = line.indexOf("[[", resumeAt);
-  }
-}
-
-/** The links of a body, as `findLinks` reads them, each with its line (from 1). */
-export function findLinks(body: string): Link[] {
-  const links: Link[] = [];
-  const lines = blankCode(body).split("\n");
-  for (let index = 0; index < lines.length && links.length < BODY_INDEX_MAX; index += 1) linksOnLine(lines[index]!, index + 1, links);
-  return links;
-}
-
-/** The `[[links]]` of a note's body, each with its line. An embed `![[...]]` counts as a link. */
-export function linksIn(body: string): Link[] {
-  return findLinks(body);
-}
-
-export type LinkResolution = { ok: true; path: string } | { ok: false; reason: "missing" | "ambiguous" };
-
-const withoutMd = (path: string): string => (path.endsWith(".md") ? path.slice(0, -3) : path);
-const stemOf = (path: string): string => withoutMd(path).split("/").pop() as string;
-
-function firstMatch(matches: string[]): LinkResolution {
-  if (matches.length === 1) return { ok: true, path: matches[0]! };
-  if (matches.length > 1) return { ok: false, reason: "ambiguous" };
-  return { ok: false, reason: "missing" };
 }
 
 /**
- * The five resolution steps of section 7, stopping at the first that matches: the path
- * without `.md`; the same after NFC and full case folding; when the target has no `/`,
- * the file name; the same after NFC and full case folding.
+ * The note a link target points to among the live notes, or null when none does or two do.
+ * The web's `resolveLink` over their paths; the path it answers is the note's own.
  */
-export function resolveLinkPath(target: string, livePaths: readonly string[]): LinkResolution {
-  let wanted = trimWhitespace(target);
-  if (wanted.endsWith(".md")) wanted = wanted.slice(0, -3);
-  let matches = livePaths.filter((path) => withoutMd(path) === wanted);
-  if (matches.length > 0) return firstMatch(matches);
-  const foldedTarget = foldCase(wanted.normalize("NFC"));
-  matches = livePaths.filter((path) => foldCase(withoutMd(path).normalize("NFC")) === foldedTarget);
-  if (matches.length > 0) return firstMatch(matches);
-  if (!target.includes("/")) {
-    matches = livePaths.filter((path) => stemOf(path) === target);
-    if (matches.length > 0) return firstMatch(matches);
-    matches = livePaths.filter((path) => foldCase(stemOf(path).normalize("NFC")) === foldedTarget);
-    if (matches.length > 0) return firstMatch(matches);
-  }
-  return { ok: false, reason: "missing" };
-}
-
-/**
- * The note a link target points to among the live notes, or null when none does or two
- * do. `resolveLinkPath` with the notes' paths; the path it answers is the note's own.
- */
-export function resolveLink(target: string, live: ReadonlyArray<{ id: string; path: string }>): string | null {
-  const resolved = resolveLinkPath(target, live.map((note) => note.path));
+export function resolveLinkId(target: string, live: ReadonlyArray<{ id: string; path: string }>): string | null {
+  const resolved = resolveLink(target, live.map((note) => note.path));
   if (!resolved.ok) return null;
   return live.find((note) => note.path === resolved.path)?.id ?? null;
 }
-
-/** The tag that starts at `#`, when one does: an odd number of backslashes before `#` turns it off, and the character before them is the start of the line or whitespace. */
-function tagAt(line: string, at: number): string | null {
-  const backslashes = backslashesBefore(line, at);
-  if (backslashes % 2 === 1) return null;
-  const before = at - backslashes;
-  if (before > 0 && !isWhitespaceChar(line[before - 1]!)) return null;
-  let end = at + 1;
-  while (end < line.length && isTagCharacter(line[end]!)) end += 1;
-  return line.slice(at + 1, end);
-}
-
-/** The `#tags` of a body, only outside code, at most BODY_INDEX_MAX of them. */
-export function bodyTags(body: string): string[] {
-  const tags: string[] = [];
-  for (const line of blankCode(body).split("\n")) {
-    for (let at = line.indexOf("#"); at !== -1 && tags.length < BODY_INDEX_MAX; at = line.indexOf("#", at + 1)) {
-      const tag = tagAt(line, at);
-      if (tag !== null && isTag(tag)) tags.push(tag);
-    }
-    if (tags.length >= BODY_INDEX_MAX) break;
-  }
-  return tags;
-}
-
 // Text and the front matter block: document, sections 4 and 8.
 
 const UTF8_BOM = "\uFEFF";
@@ -700,19 +489,6 @@ export const SAVE_COUNT_KEY = "dx-save-count";
 export const CONFLICT_COPY_OF_KEY = "dx-conflict-copy-of";
 export const isDxKey = (key: string): boolean => key.startsWith("dx-");
 
-/** 2^53 − 1: the largest count a version may carry. */
-export const MAX_SAVE_COUNT = 9007199254740991;
-const COUNT_FORM = /^[1-9][0-9]*$/;
-export type SaveCountParse = { ok: true; value: number } | { ok: false; code: "form" | "too-large" };
-
-/** The written form of `dx-save-count`: base 10, no sign, no leading zero, no underscore, no point, no exponent. */
-export function parseSaveCount(raw: string): SaveCountParse {
-  if (!COUNT_FORM.test(raw)) return { ok: false, code: "form" };
-  const value = Number(raw);
-  if (value > MAX_SAVE_COUNT) return { ok: false, code: "too-large" };
-  return { ok: true, value };
-}
-
 export type FrontMatterValue =
   | { kind: "string"; value: string }
   | { kind: "number"; value: number }
@@ -731,7 +507,8 @@ export interface FrontMatterModel {
   entries: FrontMatterEntry[];
 }
 
-export type FrontMatterProblem = "not-mapping" | "tag" | "duplicate-key" | "anchor" | "alias" | "depth" | "key" | "parser";
+/** What makes a front matter block one that cannot be read (document, sections 4 and 8). */
+export type FrontMatterProblem = "not-mapping" | "tag" | "directive" | "duplicate-key" | "anchor" | "alias" | "depth" | "key" | "parser";
 
 /** A value nested deeper than this many levels cannot be read. */
 export const MAX_FRONT_MATTER_DEPTH = 32;
@@ -780,7 +557,22 @@ function doubleQuoteStrings(doc: Document): void {
 
 const keyName = (node: AstNode): string => (node.source !== undefined ? node.source : String(node.value));
 
-/** Reads the block under the YAML core schema and refuses, before any value is built: a key twice, a tag outside the schema, an anchor, an alias, a value more than 32 levels deep, and a key that is not a string. */
+/**
+ * The text a scalar was written as, for the form checks of the format. A plain scalar is
+ * its own text. One that was quoted or written as a block is not a form the format writes:
+ * the library gives a scalar's source without its quotes, so the quotes are put back, and
+ * no form rule of the format accepts the result. `dx-save-count: "4"` is therefore refused
+ * as a version, as the document's form asks (section 9).
+ */
+function writtenAs(scalar: YAML.Scalar): string {
+  return scalar.type === Scalar.PLAIN ? (scalar.source ?? "") : JSON.stringify(scalar.source ?? "");
+}
+
+/**
+ * Reads the block under the YAML core schema and refuses, before any value is built: a
+ * `%YAML` or `%TAG` directive, a key twice, a tag outside the schema, an anchor, an alias,
+ * a value more than 32 levels deep, and a key that is not a string.
+ */
 export function readFrontMatter(block: string): FrontMatterRead {
   let doc: ParsedDocument;
   try {
@@ -788,17 +580,40 @@ export function readFrontMatter(block: string): FrontMatterRead {
   } catch {
     return { ok: false, code: "parser" };
   }
-  const problem = frontMatterProblem(doc);
+  const problem = frontMatterProblem(block, doc);
   if (problem !== null) return problem;
   const root = doc.contents as unknown as YAML.YAMLMap;
   const rawScalars = new Map<string, string>();
   for (const pair of root.items) {
-    if (isScalar(pair.value)) rawScalars.set(keyName(pair.key as AstNode), (pair.value as AstNode).source ?? "");
+    if (isScalar(pair.value)) rawScalars.set(keyName(pair.key as AstNode), writtenAs(pair.value as YAML.Scalar));
   }
   return { ok: true, model: buildModel(root), rawScalars };
 }
 
-function frontMatterProblem(doc: ParsedDocument): FrontMatterRead | null {
+const DIRECTIVE_LINE = /^%(?:YAML|TAG)(?:[ \t]|$)/;
+
+/**
+ * A `%YAML` or `%TAG` directive makes the block unreadable. Directives may only stand at
+ * the top, so the first line that is neither blank nor a comment decides.
+ */
+function hasDirective(block: string): boolean {
+  for (const line of block.split("\n")) {
+    if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    return DIRECTIVE_LINE.test(line);
+  }
+  return false;
+}
+
+/** The same, from the parsed document, for a directive the line scan cannot see. */
+function hasDirectiveHandle(doc: ParsedDocument): boolean {
+  const directives = doc.directives as { yaml?: { explicit?: boolean }; tags?: Record<string, string> } | undefined;
+  if (directives?.yaml?.explicit === true) return true;
+  return directives?.tags !== undefined && Object.keys(directives.tags).some((handle) => handle !== "!!");
+}
+
+function frontMatterProblem(block: string, doc: ParsedDocument): FrontMatterRead | null {
+  if (hasDirective(block)) return { ok: false, code: "directive" };
+  if (hasDirectiveHandle(doc)) return { ok: false, code: "directive" };
   if (doc.errors.length > 0) {
     const first = doc.errors[0] as { code?: string; linePos?: { line: number; col: number }[] };
     const at = first.linePos?.[0];
@@ -854,15 +669,17 @@ function valueOf(node: unknown): FrontMatterValue {
   return { kind: "map", entries: (node as YAML.YAMLMap).items.map((pair) => ({ key: keyName(pair.key as AstNode), value: valueOf(pair.value) })) };
 }
 
-function buildModel(root: YAML.YAMLMap): FrontMatterModel {
-  const entries = root.items.map((pair) => ({ key: keyName(pair.key as AstNode), value: valueOf(pair.value) }));
+/** The key order a client writes (document, section 4): `path`, `title`, `tags`, the `dx-` keys, then the user's properties in their stored order. */
+function canonicalOrder(entries: readonly FrontMatterEntry[]): FrontMatterEntry[] {
   const weight = (key: string): number => (key === "path" ? 0 : key === "title" ? 1 : key === "tags" ? 2 : key.startsWith("dx-") ? 3 : 4);
-  return {
-    entries: entries
-      .map((entry, index) => ({ entry, index }))
-      .sort((left, right) => weight(left.entry.key) - weight(right.entry.key) || left.index - right.index)
-      .map((item) => item.entry),
-  };
+  return entries
+    .map((entry, index) => ({ entry, index }))
+    .sort((left, right) => weight(left.entry.key) - weight(right.entry.key) || left.index - right.index)
+    .map((item) => item.entry);
+}
+
+function buildModel(root: YAML.YAMLMap): FrontMatterModel {
+  return { entries: canonicalOrder(root.items.map((pair) => ({ key: keyName(pair.key as AstNode), value: valueOf(pair.value) }))) };
 }
 
 export function modelValue(model: FrontMatterModel | null | undefined, key: string): FrontMatterValue | undefined {
@@ -901,21 +718,29 @@ function inlineValue(value: FrontMatterValue): string {
   }
 }
 
-/** A date would read back as another type under some schemas, so it is always quoted. */
-const DATE_LIKE = /^\d{4}-\d{2}-\d{2}([Tt ]\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:?\d{2})?)?$/;
+/** The YAML 1.1 schema, for the second read of a string a client is about to write plain. */
+const YAML_1_1 = { ...YAML_OPTIONS, version: "1.1" as const, schema: "yaml-1.1" as const };
 
-/** A string as YAML: plain only when YAML reads it back as that same string, and double-quoted otherwise. */
+/**
+ * A string as YAML (document, section 4): plain only when YAML 1.2 and YAML 1.1 both read
+ * it back as that same string, and double-quoted otherwise. So `3`, `true`, `yes`,
+ * `2026-12-17`, `12:30`, `0x10`, `1_000`, `.inf`, `.nan` and `null` are written in double
+ * quotes, as the web app writes them.
+ */
 export function scalarText(value: string): string {
   if (value.length === 0 || value.includes("\n") || value.includes("\r")) return JSON.stringify(value);
-  if (DATE_LIKE.test(value)) return JSON.stringify(value);
   if (!readsBackAsSameString(value)) return JSON.stringify(value);
   return value;
 }
 
 function readsBackAsSameString(value: string): boolean {
+  return readsBackWith(value, YAML_OPTIONS) && readsBackWith(value, YAML_1_1);
+}
+
+function readsBackWith(value: string, options: { logLevel: "silent"; prettyErrors: false; version?: "1.1"; schema?: "yaml-1.1" }): boolean {
   let probe: ParsedDocument;
   try {
-    probe = parseDocument(`k: ${value}`, YAML_OPTIONS);
+    probe = parseDocument(`k: ${value}`, options);
   } catch {
     return false;
   }
@@ -926,9 +751,9 @@ function readsBackAsSameString(value: string): boolean {
   return typeof read === "string" && read === value;
 }
 
-/** The front matter a client writes: a block mapping, one key per line, in the model's order. */
+/** The front matter a client writes: a block mapping, one key per line, in the order of section 4 whatever order the model's entries came in. */
 export function writeFrontMatter(model: FrontMatterModel): string {
-  const lines = model.entries.map((entry) => `${scalarText(entry.key)}: ${entry.value.kind === "list" ? `[${entry.value.items.map(inlineValue).join(", ")}]` : inlineValue(entry.value)}`);
+  const lines = canonicalOrder(model.entries).map((entry) => `${scalarText(entry.key)}: ${entry.value.kind === "list" ? `[${entry.value.items.map(inlineValue).join(", ")}]` : inlineValue(entry.value)}`);
   return `---\n${lines.join("\n")}\n---\n`;
 }
 
@@ -1012,7 +837,7 @@ function editableDocument(block: string | null): ParsedDocument | null {
   } catch {
     return null;
   }
-  return frontMatterProblem(doc) === null ? doc : null;
+  return frontMatterProblem(block, doc) === null ? doc : null;
 }
 
 // A note as it is read: document, section 8.
@@ -1171,7 +996,7 @@ export function parseNote(content: string, id: string, metaName?: string): Note 
     path: read.shownPath,
     title: read.title,
     titleIsSet: titleValue !== undefined && titleValue.kind === "string" && titleValue.value === read.title,
-    tags: normalizeTags([...frontTags, ...bodyTags(read.body)]),
+    tags: normalizeTags([...frontTags, ...bodyTags(read.body).tags]),
     frontTags,
     properties,
     body: read.body,

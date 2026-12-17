@@ -1,7 +1,9 @@
 /**
  * Fixtures for src/vault/format.ts. Every example here is a table row or a sample of
- * dropitx-io/dropitx `docs/vault-item-format.md` (PR #51, commit 7acdeb3). The examples
- * that come from the document name their section, so a reader can check each one.
+ * dropitx-io/dropitx `docs/vault-item-format.md` (branch feat/vault-item-format-module, at
+ * b7c41de; the earlier drafts were 7acdeb3 and 674c8d5). The examples that come from the
+ * document name their section, so a reader can check each one. The web's own vectors and
+ * corpus, one test per vector, are in tests/vault/web-vectors.test.ts.
  */
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -26,7 +28,7 @@ import {
   pathCollision,
   pathKey,
   preparePutText,
-  resolveLink,
+  resolveLinkId,
   sameNoteText,
   samePath,
   serializeNote,
@@ -209,13 +211,14 @@ describe("section 6: title, tags and properties", () => {
   });
 
   it("the tags of the document's body example: # at the start of a line or after whitespace, and the rules that leave one out", () => {
-    expect(bodyTags("Status: #project/alpha #wip. Not tags: #2026, a#b, \\#x.")).toEqual(["project/alpha", "wip"]);
-    expect(bodyTags("#at-line-start\n\t#after-a-tab\nword#not\nx #yes")).toEqual(["at-line-start", "after-a-tab", "yes"]);
+    // Body tags are the web's own pass: it answers the tags and a code, null when the pass ran.
+    expect(bodyTags("Status: #project/alpha #wip. Not tags: #2026, a#b, \\#x.")).toEqual({ code: null, tags: ["project/alpha", "wip"] });
+    expect(bodyTags("#at-line-start\n\t#after-a-tab\nword#not\nx #yes")).toEqual({ code: null, tags: ["at-line-start", "after-a-tab", "yes"] });
   });
 
   it("a # inside a code block, an inline code span or the like is not a tag", () => {
     const body = ["```md", "#inside-fence", "```", "", "`#inline` after `x` #real", "~~~", "#tilde-fence", "~~~", "~~ #not-a-fence", "`` a # b ``", "#last"].join("\n");
-    expect(bodyTags(body)).toEqual(["real", "not-a-fence", "last"]);
+    expect(bodyTags(body)).toEqual({ code: null, tags: ["real", "not-a-fence", "last"] });
   });
 });
 
@@ -354,9 +357,13 @@ describe("section 8: reading a note that breaks a rule", () => {
     }
     // Over the largest count a version may carry.
     expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 9007199254740992\n`), ID).saveCount).toBeNull();
-    // A quoted "4" reads as 4, as in the web app: its library looks at the scalar's text, quotes or not. The
-    // document does not say which it is; the two clients agree, and change together.
-    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: "4"\n`), ID)).toMatchObject({ saveCount: 4, problems: [] });
+    // The plain form only. A count in quotes, single or double, or written as a block, is another form (section 9):
+    // the format's rule is run on the text as it was written, quotes included.
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: "4"\n`), ID)).toMatchObject({ saveCount: null, problems: ["save-count-invalid"] });
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: '4'\n`), ID)).toMatchObject({ saveCount: null, problems: ["save-count-invalid"] });
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: |-\n  4\n`), ID)).toMatchObject({ saveCount: null, problems: ["save-count-invalid"] });
+    // A tag on a plain count does not change it.
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: !!int 12\n`), ID)).toMatchObject({ saveCount: 12, problems: [] });
     expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 12\n${CONFLICT_COPY_OF_KEY}: ${itemId(9)}\n`), ID)).toMatchObject({ saveCount: 12, conflictCopyOf: itemId(9) });
   });
 
@@ -396,7 +403,7 @@ describe("section 4: how a client writes the front matter", () => {
     expect(serializeNote({ path: "plan.md", saveCount: 1 }, "")).toBe("---\npath: plan.md\ndx-save-count: 1\n---\n");
   });
 
-  it("a string is written plain only when YAML reads it back as that same string, and double-quoted otherwise", () => {
+  it("a string is written plain only when YAML 1.2 and YAML 1.1 both read it back as that same string, and double-quoted otherwise", () => {
     const note = serializeNote(
       {
         path: "plan.md",
@@ -407,12 +414,13 @@ describe("section 4: how a client writes the front matter", () => {
       "",
     );
     const front = note.slice(0, note.indexOf("\n---\n", 4));
+    // `yes` reads back as a boolean under YAML 1.1, so it is quoted, as `3`, `true` and `null` are under both.
     expect(front).toBe(
       [
         "---",
         "path: plan.md",
         'title: "123"',
-        "plain: yes",
+        'plain: "yes"',
         'number: "3"',
         'flag: "true"',
         'nothing: "null"',
@@ -607,11 +615,26 @@ describe("the document's second round (7acdeb3)", () => {
     expect(linksIn(`[[${"a".repeat(1024)}]] [[${"a".repeat(1025)}]]`).map((link) => link.target)).toEqual(["a".repeat(1024)]);
   });
 
+  it("the line numbers cost one walk of the body, whatever the number of links: a long note with many links is read in time", () => {
+    // Over 4 MiB of text with a link on every second line: the pass reads 1,000 of them, the most it reads, each far from the start.
+    const line = `${"x".repeat(4092)}\n[[a]]\n`;
+    const body = line.repeat(1040);
+    expect(body.length).toBeGreaterThan(4 * 1024 * 1024);
+    const started = performance.now();
+    const links = linksIn(body);
+    const elapsedMs = performance.now() - started;
+    expect(links).toHaveLength(1000);
+    expect(links[0]!.line).toBe(2);
+    expect(links[999]!.line).toBe(2000);
+    // The time bound is the web's own for a quarter of this size, widened: a guard against a rescan per link in its gross form.
+    expect(elapsedMs, `${elapsedMs.toFixed(0)} ms`).toBeLessThan(2000);
+  });
+
   it("at most 1,000 links and 1,000 body tags of one note are read", () => {
     const links = linksIn(Array.from({ length: 1500 }, (_, i) => `[[n${i}]]`).join(" "));
     expect(links).toHaveLength(1000);
     expect(links.at(-1)!.target).toBe("n999");
-    expect(bodyTags(Array.from({ length: 1200 }, (_, i) => `#t${i}`).join(" "))).toHaveLength(1000);
+    expect(bodyTags(Array.from({ length: 1200 }, (_, i) => `#t${i}`).join(" ")).tags).toHaveLength(1000);
   });
 
   it("the path of the container's meta and the front matter's path differ: the front matter wins and the note is marked", () => {
@@ -781,18 +804,34 @@ describe("section 7: links and backlinks", () => {
   });
 
   it("gives each link its line, its label, its part and whether it is an embed, and the whitespace at a target's ends is removed", () => {
-    expect(linksIn("first\nsee [[a|one]] and [[ b#h ]]\n![[c]]\n")).toEqual([
+    // The web's links carry their place in the body (`start`, `end`); this package adds the line.
+    expect(linksIn("first\nsee [[a|one]] and [[ b#h ]]\n![[c]]\n")).toMatchObject([
       { target: "a", label: "one", part: null, embed: false, line: 2 },
       { target: "b", label: null, part: "h ", embed: false, line: 2 },
       { target: "c", label: null, part: null, embed: true, line: 3 },
+    ]);
+    // `start` is the offset of the `[[` in the body (the `!` of an embed is not part of it), `end` one past the `]]`.
+    expect(linksIn("first\nsee [[a|one]] and [[ b#h ]]\n![[c]]\n").map((link) => [link.start, link.end])).toEqual([
+      [10, 19],
+      [24, 33],
+      [35, 40],
     ]);
   });
 
   it("[[ inside a code block or an inline code span is not a link, a \\ right before it turns the link off, and a Markdown link stays text", () => {
     const body = ["```", "[[fenced]]", "```", "`[[inline]]` [[real]]", "\\[[off]]", "[[unclosed", "[text](plan.md)", "~~~", "[[tilded]]", "~~~", "x `a [[b]] c` [[last]]"].join("\n");
-    expect(linksIn(body)).toEqual([
+    // A link ends at the first `]]` before the next blank line (section 7). There is no blank line after `[[unclosed`:
+    // the first `]]` outside code and code spans is the one of `[[last]]`, past a fence and a span. So the unclosed
+    // `[[` makes one link of everything up to it, on the line it starts; `[[last]]` is part of it, not a link of its own.
+    expect(linksIn(body)).toMatchObject([
       { target: "real", label: null, part: null, embed: false, line: 4 },
-      { target: "last", label: null, part: null, embed: false, line: 11 },
+      {
+        target: "unclosed\n[text](plan.md)\n~~~\n[[tilded]]\n~~~\nx `a [[b]] c` [[last",
+        label: null,
+        part: null,
+        embed: false,
+        line: 6,
+      },
     ]);
   });
 
@@ -803,40 +842,40 @@ describe("section 7: links and backlinks", () => {
     { id: itemId(4), path: "Standup.md" },
   ];
 
-  it("resolves in the document's order: the path, the path after NFC and lower-casing, the file name, the file name after NFC and lower-casing", () => {
+  it("resolves in the document's order: the path, the path after NFC and full case folding, the file name, the file name after NFC and full case folding", () => {
     // 1. The path without .md, exactly. With the .md it is the same link.
-    expect(resolveLink("projects/alpha/plan", live)).toBe(itemId(2));
-    expect(resolveLink("projects/alpha/plan.md", live)).toBe(itemId(2));
-    expect(resolveLink("plan", live)).toBe(itemId(1));
+    expect(resolveLinkId("projects/alpha/plan", live)).toBe(itemId(2));
+    expect(resolveLinkId("projects/alpha/plan.md", live)).toBe(itemId(2));
+    expect(resolveLinkId("plan", live)).toBe(itemId(1));
     // 2. The path after NFC and full case folding.
-    expect(resolveLink("Projects/Alpha/Plan", live)).toBe(itemId(2));
+    expect(resolveLinkId("Projects/Alpha/Plan", live)).toBe(itemId(2));
     // 3. A target without a / by its file name, exactly: no note is `Risks.md`.
-    expect(resolveLink("risks", live)).toBe(itemId(3));
+    expect(resolveLinkId("risks", live)).toBe(itemId(3));
     // 4. The same after NFC and full case folding.
-    expect(resolveLink("Standup", live)).toBe(itemId(4));
-    expect(resolveLink("STANDUP", live)).toBe(itemId(4));
+    expect(resolveLinkId("Standup", live)).toBe(itemId(4));
+    expect(resolveLinkId("STANDUP", live)).toBe(itemId(4));
     // A target with a / is not resolved by its file name.
-    expect(resolveLink("elsewhere/plan", live)).toBeNull();
-    expect(resolveLink("alpha/risks", live)).toBeNull();
+    expect(resolveLinkId("elsewhere/plan", live)).toBeNull();
+    expect(resolveLinkId("alpha/risks", live)).toBeNull();
   });
 
   it("a link is unresolved when no note matches, or when two live notes match", () => {
-    expect(resolveLink("missing", live)).toBeNull();
+    expect(resolveLinkId("missing", live)).toBeNull();
     // Two notes with one file name, and no note at that path: the file name is ambiguous.
     const twins = [...live.filter((note) => note.id !== itemId(1)), { id: itemId(5), path: "archive/plan.md" }, { id: itemId(6), path: "backup/plan.md" }];
-    expect(resolveLink("plan", twins)).toBeNull();
+    expect(resolveLinkId("plan", twins)).toBeNull();
     // By full path there is still exactly one.
-    expect(resolveLink("archive/plan", twins)).toBe(itemId(5));
-    expect(resolveLink("projects/alpha/plan", twins)).toBe(itemId(2));
+    expect(resolveLinkId("archive/plan", twins)).toBe(itemId(5));
+    expect(resolveLinkId("projects/alpha/plan", twins)).toBe(itemId(2));
     // The path comes first: with a note at `plan.md`, `[[plan]]` is that note.
-    expect(resolveLink("plan", [...live, { id: itemId(5), path: "archive/plan.md" }])).toBe(itemId(1));
+    expect(resolveLinkId("plan", [...live, { id: itemId(5), path: "archive/plan.md" }])).toBe(itemId(1));
     // Two live items with one path: every link to it is ambiguous.
     const doubled = [...live, { id: itemId(6), path: "plan.md" }];
-    expect(resolveLink("plan", doubled)).toBeNull();
-    expect(resolveLink("plan.md", doubled)).toBeNull();
+    expect(resolveLinkId("plan", doubled)).toBeNull();
+    expect(resolveLinkId("plan.md", doubled)).toBeNull();
     // The same path in another case (section 5) is a second match at step 2.
     const cased = [...live, { id: itemId(6), path: "PLAN.md" }];
-    expect(resolveLink("Plan", cased)).toBeNull();
+    expect(resolveLinkId("Plan", cased)).toBeNull();
   });
 });
 

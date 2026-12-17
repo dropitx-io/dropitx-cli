@@ -32,18 +32,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   equals the highest count in another container is refused. With a version of its own for
   the note, the CLI saves that one again over it and says so; with none, it keeps the
   refused version aside under `Unsorted/<item id>.md` and sends nothing.
-- The item format follows the web app's third draft, checked against the web app's own test
-  vectors (`tests/vault/web-vectors.json`, copied unchanged). Links and tags are found line
-  by line, not with a Markdown parser: the README lists where that reads differently from
-  the web app, and `tests/vault/link-differences.test.ts` pins each case.
+- The item format follows the web app's format document at commit `b7c41de`. The web app's
+  own format library is copied as is into `src/vault/web/` and finds the links, the body
+  tags, link resolution, the case folding of paths and tags, tag validity and the form of
+  the save count, so the CLI reads the same links and tags as the web app. The web app's own
+  test vectors and its corpus (44 notes) are part of the tests.
 - MCP server: `vault_search`, `vault_read`, `vault_write` and `vault_backlinks`.
   `vault_write` always sends an `expected_revision` and names the conflict copy it made. It
   answers `merged: true` when it merged a change made on another device, and
   `restored_after_delete: true` when it put a deleted note back. There is no tool for the
   trash.
-- `src/vault/format.ts`, the web app's vault item format in one module, with a generated
-  table for full Unicode case folding (`src/vault/casefold.generated.ts`), the `yaml`
-  package for the front matter, and `mergeNotes`, the line merge of two edits.
+- `src/vault/format.ts`, the web app's vault item format in one module, built on the copy
+  in `src/vault/web/`: the `yaml` package for the front matter, and `mergeNotes`, the line
+  merge of two edits.
 
 ### Security
 
