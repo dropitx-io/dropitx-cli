@@ -236,7 +236,7 @@ const numbersOf = (detail: Record<string, unknown>, names: string[]): Record<str
   Object.fromEntries(names.filter((name) => isCount(detail[name])).map((name) => [name, detail[name] as number]));
 
 /** Turns a failed answer into the error its code names, with a sentence that carries its numbers. */
-async function failure(resp: Response, what: { vault: boolean; item: boolean }): Promise<VaultClientError> {
+async function failure(resp: Response, what: { vault: boolean; item: boolean; vaultId?: string }): Promise<VaultClientError> {
   const text = await readCapped(resp, ERROR_ANSWER_MAX).catch(() => "");
   let detail: unknown = null;
   let shown = "Unknown error";
@@ -271,7 +271,7 @@ async function failure(resp: Response, what: { vault: boolean; item: boolean }):
   }
   if (status === 404) {
     if (code === "item_not_found" || !what.vault) return new VaultClientError("The server does not have that item: it may have been deleted.", "not_found", base);
-    return new VaultClientError("The server does not have that vault.", "not_found", base);
+    return new VaultClientError(`The server does not have vault ${what.vaultId ?? "that"}.`, "not_found", base);
   }
   if (status === 409 && code === "revision_conflict") {
     let current: VaultChange | null = null;
@@ -302,7 +302,7 @@ async function failure(resp: Response, what: { vault: boolean; item: boolean }):
 }
 
 /** A 2xx answer read up to `maxBytes` and parsed by `parse`; anything else is a bad answer, and none of its body is quoted. */
-async function answer<T>(resp: Response, maxBytes: number, parse: (raw: Record<string, unknown>) => T, what: { vault: boolean; item: boolean }): Promise<T> {
+async function answer<T>(resp: Response, maxBytes: number, parse: (raw: Record<string, unknown>) => T, what: { vault: boolean; item: boolean; vaultId?: string }): Promise<T> {
   if (resp.status >= 400) throw await failure(resp, what);
   let text: string;
   try {
@@ -359,7 +359,8 @@ export async function createVault(name: { name: string; name_dek_wrapped: string
 /** GET /api/vaults/{vault}/changes: the items changed after `since`, oldest first, tombstones included. */
 export async function getChanges(vaultId: string, since: number, limit = 100): Promise<{ items: VaultChange[]; cursor: number; has_more: boolean }> {
   const query = new URLSearchParams({ since: String(since), limit: String(limit) });
-  const resp = await call({ method: "GET", path: `${vaultPath(vaultId)}/changes?${query}`, timeoutMs: PAGE_TIMEOUT_MS });
+  const path = vaultPath(vaultId);
+  const resp = await call({ method: "GET", path: `${path}/changes?${query}`, timeoutMs: PAGE_TIMEOUT_MS });
   return answer(
     resp,
     PAGE_ANSWER_MAX,
@@ -367,7 +368,7 @@ export async function getChanges(vaultId: string, since: number, limit = 100): P
       if (!Array.isArray(raw.items) || !isCount(raw.cursor) || typeof raw.has_more !== "boolean") throw badAnswer();
       return { items: raw.items.map(toVaultChange), cursor: raw.cursor, has_more: raw.has_more };
     },
-    { vault: true, item: false },
+    { vault: true, item: false, vaultId },
   );
 }
 
@@ -388,8 +389,9 @@ export async function putItem(vaultId: string, id: string, body: { container: Ui
   if (!isCount(body.expectedRevision)) throw badRequest();
   const form = pushForm(id, body.container, body.dekWrapped, body.expectedRevision);
   const resp = await call({ method: "PUT", path: itemPath(vaultId, id), body: form, timeoutMs: CONTAINER_TIMEOUT_MS });
-  if (resp.status !== 200 && resp.status !== 201) throw await failure(resp, { vault: true, item: true });
-  return answer(resp, SMALL_ANSWER_MAX, toItemMeta, { vault: true, item: true });
+  const what = { vault: true, item: true, vaultId };
+  if (resp.status !== 200 && resp.status !== 201) throw await failure(resp, what);
+  return answer(resp, SMALL_ANSWER_MAX, toItemMeta, what);
 }
 
 /** GET /api/account: the plan and the storage numbers. */

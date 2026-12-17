@@ -1,0 +1,245 @@
+/**
+ * The promise of the vault, checked byte for byte: after create, put, pull, search,
+ * backlinks and one conflict, no note path, title, tag, body word, vault name or
+ * passphrase is in any file of the cache folder; and none is in any request the API saw,
+ * in any spelling (as `spellings` in tests/fake-api.ts encodes key bytes).
+ */
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
+import { b64urlDecode, b64urlEncode, utf8Decode } from "../../src/crypto/index.js";
+import { isItemId } from "../../src/vault/format.js";
+import { type FakeApi, type FakeLoggedRequest, type FakeVaultItem, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
+import { type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
+
+const env = useIsolatedHome();
+let api: FakeApi;
+
+const VAULT_NAME = "Hidden vault";
+const PATH = "secret/plan.md";
+const NOTE = `---
+path: ${PATH}
+title: Secret plan
+tags: [private-idea, hushproject]
+---
+The quixotic zephyr bends the wobbly lantern.
+`;
+const LINK = `---
+path: links.md
+---
+See [[secret/plan]].
+`;
+/** Every string that must never be on disk or on the wire, beyond what the user typed on the command line. */
+const NEEDLES = [PATH, "secret/plan", "Secret plan", "private-idea", "hushproject", "quixotic", "zephyr", "wobbly lantern", VAULT_NAME, "conflict copy", PASSPHRASE, "tangerine", "soda quilt"];
+
+/**
+ * A string as it could be written: UTF-8, UTF-16, hex, and base64 (standard and URL) at
+ * each of its three alignments, so a needle inside a larger encoded text is found too.
+ */
+function spellings(text: string): Buffer[] {
+  const bytes = Buffer.from(text, "utf8");
+  const out: Buffer[] = [bytes, Buffer.from(text, "utf16le"), Buffer.from(bytes.toString("hex"), "latin1"), Buffer.from(bytes.toString("hex").toUpperCase(), "latin1")];
+  for (const prefixLength of [0, 1, 2]) {
+    const padded = Buffer.concat([Buffer.alloc(prefixLength, 0x61), bytes]);
+    const groups = Math.floor(padded.length / 3);
+    // The groups that hold bytes of the needle only: after the one the prefix is in, before a last partial one.
+    const first = prefixLength === 0 ? 0 : 1;
+    const last = prefixLength === 0 ? groups : groups;
+    const standard = padded.toString("base64");
+    out.push(Buffer.from(standard.slice(first * 4, last * 4), "latin1"));
+    out.push(Buffer.from(b64urlEncode(new Uint8Array(padded)).slice(first * 4, last * 4), "latin1"));
+  }
+  return out.filter((spelling) => spelling.length >= 6);
+}
+
+const ALL_SPELLINGS = NEEDLES.flatMap((needle) => spellings(needle).map((spelling) => ({ needle, spelling })));
+
+/** Every file under a folder, by path. */
+function filesUnder(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else out.push(path);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/** The needles found in a buffer, by the needle's first characters only (never the whole secret). */
+function foundIn(data: Buffer): string[] {
+  const hits = new Set<string>();
+  for (const { needle, spelling } of ALL_SPELLINGS) if (data.includes(spelling)) hits.add(`${needle.slice(0, 4)}…`);
+  return [...hits];
+}
+
+async function cli(args: string[], stdin?: string): Promise<FakeIO> {
+  process.env.DROPITX_PASSPHRASE = PASSPHRASE;
+  const { run } = await import("../../src/program.js");
+  const io = await fakeIO(stdin === undefined ? {} : { stdin });
+  const code = await run(["vault", ...args], io);
+  expect(code, io.stderr()).toBe(0);
+  return io;
+}
+
+/** The live item of a vault whose note holds `needle`, found by opening the server's items with the account key. */
+async function serverNoteWith(vaultId: string, needle: string): Promise<FakeVaultItem> {
+  const account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
+  try {
+    for (const item of api.state.vaults.get(vaultId)!.items.values()) {
+      if (item.deleted) continue;
+      const opened = await openOwnerItem(new Uint8Array(item.container!), b64urlDecode(item.dekWrapped!), account);
+      if (utf8Decode(opened.plaintext).includes(needle)) return item;
+    }
+  } finally {
+    account.wipe();
+  }
+  throw new Error(`no live note of vault ${vaultId} holds that text`);
+}
+
+/** The request log as one buffer per request, with every part of the request in it. */
+function requestParts(log: FakeLoggedRequest[]): { label: string; data: Buffer }[] {
+  return log.flatMap((request) => {
+    const text = (value: unknown): string => (typeof value === "string" ? value : Array.isArray(value) ? value.join("\n") : "");
+    return [
+      { label: `${request.method} ${request.path}`, data: Buffer.from(`${request.method}\n${request.path}\n${request.search}\n`) },
+      ...Object.entries(request.headers).map(([name, value]) => ({ label: `header ${name}`, data: Buffer.from(`${name}: ${text(value)}\n`) })),
+      { label: "body", data: request.body },
+      ...request.parts.map((part) => ({ label: `part ${part.name}`, data: Buffer.concat([Buffer.from(`${part.name}\n${part.fileName ?? ""}\n${part.type ?? ""}\n${part.value ?? ""}\n`), part.bytes ?? Buffer.alloc(0)]) })),
+    ];
+  });
+}
+
+describe("no plain text on disk", () => {
+  beforeEach(async () => {
+    api = await startFakeApi();
+    process.env.DROPITX_API_URL = api.stub.url;
+    process.env.DROPITX_API_KEY = "shk_test";
+    // The account's second vault is created in these tests.
+    api.state.limits.vaultLimit = 2;
+  });
+  afterEach(async () => {
+    await api.close();
+  });
+
+  it("after create, put, pull, search, backlinks and one conflict, the cache folder holds ciphertext only", async () => {
+    const file = (name: string, text: string): string => {
+      const path = join(env.home(), name);
+      writeFileSync(path, text);
+      return path;
+    };
+    // Create a vault with a name.
+    await cli(["create", VAULT_NAME]);
+    expect(api.state.vaults.get(VAULT_2)!.name).not.toBeNull();
+    // Put two notes into it, by the vault's name.
+    await cli(["put", VAULT_NAME, PATH, file("plan.md", NOTE)]);
+    await cli(["put", VAULT_NAME, "links.md", file("links.md", LINK)]);
+    // Pull (each put already pulled the vault, so this one brings nothing), search and read backlinks.
+    const pulled = await cli(["pull", VAULT_NAME]);
+    expect(pulled.stdout()).toContain("0 new, 0 changed, 0 deleted (cursor 2).");
+    const found = await cli(["search", VAULT_NAME, "quixotic"]);
+    // Line 7 of the stored text: five lines of front matter (the save count was added), then the closing line.
+    expect(found.stdout()).toContain("7: The quixotic zephyr");
+    const links = await cli(["backlinks", VAULT_NAME, PATH]);
+    expect(links.stdout()).toEqual("links.md  links  5: See [[secret/plan]].\n");
+    // One conflict: another device saves the note first.
+    // (Ids are random, so the plan note is found by its text.)
+    const serverItem = await serverNoteWith(VAULT_2, "Secret plan");
+    await api.replace(VAULT_2, serverItem.id, NOTE.replace("quixotic", "altered"));
+    const conflicted = await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE)]);
+    expect(conflicted.stdout()).toMatch(/conflict copy/);
+    const status = await cli(["status", VAULT_NAME, "--key-stdin"], `${PASSPHRASE}\n`);
+    expect(status.stdout()).toContain("Notes: 3 live");
+
+    // Every byte of ~/.dropitx: the cache folder, and nothing else it might have written.
+    const files = filesUnder(join(env.home(), ".dropitx"));
+    // state.json and one file per live item (the note, the link, the conflict copy).
+    expect(files.length).toBeGreaterThanOrEqual(4);
+    for (const path of files) {
+      // A file is named by an id or by its role, never by a note.
+      expect(foundIn(Buffer.from(path.split("/").at(-1) ?? "")), path).toEqual([]);
+      expect(foundIn(readFileSync(path)), path).toEqual([]);
+    }
+    // What is there: ids, revisions, containers and wrapped keys.
+    const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"), "utf8")) as { vault_id: string; outbox: unknown[] };
+    expect(state.vault_id).toBe(VAULT_2);
+    expect(state.outbox).toEqual([]);
+  });
+
+  it("a write that waits in the outbox is ciphertext on disk too", async () => {
+    api.state.limits.itemLimit = 0;
+    process.env.DROPITX_PASSPHRASE = PASSPHRASE;
+    const { run } = await import("../../src/program.js");
+    const path = join(env.home(), "plan.md");
+    writeFileSync(path, NOTE);
+    const io = await fakeIO();
+    expect(await run(["vault", "put", VAULT_1, PATH, path], io)).toBe(1);
+    const files = filesUnder(join(env.home(), ".dropitx"));
+    expect(files.some((file) => file.endsWith("state.json"))).toBe(true);
+    for (const file of files) expect(foundIn(readFileSync(file)), file).toEqual([]);
+  });
+});
+
+describe("no plain text to the API", () => {
+  beforeEach(async () => {
+    api = await startFakeApi();
+    process.env.DROPITX_API_URL = api.stub.url;
+    process.env.DROPITX_API_KEY = "shk_test";
+    // The account's second vault is created in these tests.
+    api.state.limits.vaultLimit = 2;
+  });
+  afterEach(async () => {
+    await api.close();
+  });
+
+  it("no request holds a path, a title, a tag, a body word, the vault name or the passphrase, in any spelling", async () => {
+    const file = (name: string, text: string): string => {
+      const path = join(env.home(), name);
+      writeFileSync(path, text);
+      return path;
+    };
+    await cli(["create", VAULT_NAME]);
+    await cli(["put", VAULT_NAME, PATH, file("plan.md", NOTE)]);
+    await cli(["put", VAULT_NAME, "links.md", file("links.md", LINK)]);
+    await cli(["pull", VAULT_NAME]);
+    await cli(["search", VAULT_NAME, "quixotic"]);
+    await cli(["backlinks", VAULT_NAME, PATH]);
+    // (Ids are random, so the plan note is found by its text.)
+    const serverItem = await serverNoteWith(VAULT_2, "Secret plan");
+    await api.replace(VAULT_2, serverItem.id, NOTE.replace("quixotic", "altered"));
+    await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE)]);
+
+    expect(api.state.log.length).toBeGreaterThan(5);
+    for (const { label, data } of requestParts(api.state.log)) expect(foundIn(data), label).toEqual([]);
+    // The user's own argument, the vault's name, is asked for nowhere: the vault is found by decrypting names client-side.
+    expect(JSON.stringify(api.state.log.map((request) => [request.path, request.search, request.body.toString("utf8")]))).not.toContain(VAULT_NAME);
+  });
+
+  it("the multipart file name of a push is the item id, never the note path", async () => {
+    const path = join(env.home(), "plan.md");
+    writeFileSync(path, NOTE);
+    await cli(["put", PATH, path]);
+    const pushes = api.state.log.filter((request) => request.method === "PUT");
+    expect(pushes.length).toBeGreaterThan(0);
+    for (const push of pushes) {
+      const filePart = push.parts.find((part) => part.name === "file");
+      expect(filePart?.fileName, push.path).toMatch(/^[0-9a-f-]{36}$/);
+      expect(isItemId(filePart?.fileName ?? "")).toBe(true);
+      expect(filePart?.fileName).toBe(push.path.split("/").at(-1));
+      expect(push.parts.map((part) => part.name)).toEqual(["file", "dek_wrapped", "expected_revision"]);
+      expect(push.search).toBe("");
+    }
+  });
+
+  it("a vault is created with a sealed name only", async () => {
+    await cli(["create", VAULT_NAME]);
+    const post = api.state.log.find((request) => request.method === "POST")!;
+    const body = JSON.parse(post.body.toString("utf8")) as { name: string; name_dek_wrapped: string };
+    expect(Object.keys(body)).toEqual(["name", "name_dek_wrapped"]);
+    expect(Buffer.from(body.name, "base64").subarray(0, 4).toString("latin1")).toBe("DXE1");
+    expect(body.name_dek_wrapped).toMatch(/^[A-Za-z0-9_-]{80}$/);
+  });
+});

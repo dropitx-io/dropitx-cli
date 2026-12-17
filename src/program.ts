@@ -23,6 +23,7 @@ import { BUNDLED_SKILL_DIR, installSkill, skillDestination } from "./skill-insta
 import { terminalSafe } from "./terminal.js";
 import { addComment, listComments } from "./v1-client.js";
 import { type UploadOptions, type UploadResult, uploadFile, uploadStdin, uploadText } from "./uploader.js";
+import { registerVaultCommands } from "./vault/commands.js";
 import { VERSION } from "./version.js";
 
 /** Everything the CLI touches outside the process, so tests can drive it in memory. */
@@ -37,6 +38,9 @@ export interface CliIO {
   askHidden: Ask;
   /** Writes raw bytes (a decrypted page) to the output. Without it they are written as UTF-8 text. */
   writeBytes?: (bytes: Uint8Array) => void;
+  /** This process, for the lock of a vault folder: its id, and whether a process with an id is running. */
+  pid: number;
+  alive: (pid: number) => boolean;
 }
 
 /** Thrown by actions to stop with an exit code after printing their own message. */
@@ -77,6 +81,13 @@ export function buildProgram(io: CliIO): Command {
     io.err(`${p.red(message)}\n`);
     for (const h of hints) io.err(`${h}\n`);
     throw new Exit(1);
+  };
+
+  /** Prints the error (and usage hints) to stderr and exits 2: the arguments cannot be right. */
+  const failUsage = (message: string, ...hints: string[]): never => {
+    io.err(`${p.red(message)}\n`);
+    for (const h of hints) io.err(`${h}\n`);
+    throw new Exit(2);
   };
 
   /** `-p` with no value means "ask me"; a value is used as-is. */
@@ -667,6 +678,15 @@ export function buildProgram(io: CliIO): Command {
       line(p.green(`Installed drop-plan skill to: ${dest}`));
       line(p.dim('Try: /drop-plan, or just say "share this plan"'));
     });
+
+  registerVaultCommands(program, {
+    io,
+    paint: p,
+    fail,
+    failUsage,
+    unlock: (f) => unlockAccount(f),
+    refuseKeyStdinOnTerminal,
+  });
 
   return program;
 }

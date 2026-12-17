@@ -70,6 +70,8 @@ export interface StubReply {
   text?: string;
   /** Extra response headers (for example Retry-After). */
   headers?: Record<string, string>;
+  /** Cut the connection without answering, as a server that goes away does. */
+  drop?: boolean;
 }
 
 export interface Stub {
@@ -99,6 +101,10 @@ export async function startStub(reply: StubReplyFn): Promise<Stub> {
       };
       requests.push(rec);
       const r = await reply(rec);
+      if (r.drop) {
+        res.destroy();
+        return;
+      }
       if (r.json !== undefined) {
         res.writeHead(r.status, { "content-type": "application/json", ...r.headers });
         res.end(JSON.stringify(r.json));
@@ -167,6 +173,15 @@ export async function fakeIO(opts: { stdin?: string; hidden?: string[] } = {}): 
       return a;
     },
     writeBytes: (b) => void out.push(Buffer.from(b)),
+    pid: process.pid,
+    alive: (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "EPERM";
+      }
+    },
     stdout: () => Buffer.concat(out).toString("utf8"),
     stdoutBytes: () => Buffer.concat(out),
     stderr: () => err,

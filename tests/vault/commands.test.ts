@@ -1,0 +1,515 @@
+/**
+ * `dropitx vault …` (src/vault/commands.ts) against the fake API: each command, the
+ * three passphrase sources, and that `pull` and `status` never ask for the passphrase.
+ */
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { unlockAccountKey } from "../../src/account-key.js";
+import { NoTerminalError } from "../../src/prompt.js";
+import { run } from "../../src/program.js";
+import { VaultCache } from "../../src/vault/cache.js";
+import { stageWrite } from "../../src/vault/sync.js";
+import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
+import { type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
+
+const env = useIsolatedHome();
+let api: FakeApi;
+
+beforeEach(async () => {
+  api = await startFakeApi();
+  process.env.DROPITX_API_URL = api.stub.url;
+  process.env.DROPITX_API_KEY = "shk_test";
+});
+afterEach(async () => {
+  await api.close();
+});
+
+const note = (path: string, body = "Body.") => `---\npath: ${path}\n---\n${body}\n`;
+const outLines = (io: FakeIO) => io.stdout().split("\n").filter((line) => line !== "");
+const errLines = (io: FakeIO) => io.stderr().split("\n").filter((line) => line !== "");
+const errors = (io: FakeIO) => errLines(io).filter((line) => line.startsWith("Error"));
+
+async function vault(args: string[], opts: Parameters<typeof fakeIO>[0] = {}): Promise<{ code: number; out: string; err: string; io: FakeIO }> {
+  const io = await fakeIO(opts);
+  const code = await run(["vault", ...args], io);
+  return { code, out: io.stdout(), err: io.stderr(), io };
+}
+/** The passphrase through the environment, as a script would pass it. */
+async function withKey(args: string[], stdin?: string): Promise<{ code: number; out: string; err: string; io: FakeIO }> {
+  process.env.DROPITX_PASSPHRASE = PASSPHRASE;
+  return vault(args, stdin === undefined ? {} : { stdin });
+}
+
+const ITEM_ANY = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+describe("help", () => {
+  it("the root help lists vault, and the vault help lists its nine commands", async () => {
+    const root = await vault(["--help"]);
+    expect(root.out).toMatch(/\bvault\b/);
+    const help = await vault(["--help"]);
+    for (const name of ["list", "create", "pull", "push", "status", "put", "get", "search", "backlinks"]) {
+      expect(help.out, name).toMatch(new RegExp(`^  ${name} `, "m"));
+    }
+    expect(help.code).toBe(0);
+  });
+});
+
+describe("vault list", () => {
+  it("lists the id and the name of each vault, and how many the plan allows", async () => {
+    await api.addVault({ id: VAULT_2, name: "Second vault" });
+    api.state.limits.vaultLimit = 2;
+    const { code, out } = await withKey(["list"]);
+    expect(code).toBe(0);
+    expect(out).toContain(VAULT_1);
+    expect(out).toContain(VAULT_2);
+    expect(out).toContain("Second vault");
+    expect(out).toContain("2 of 2 vaults on this plan.");
+  });
+
+  it("without a passphrase it lists the ids and says the names are locked, and it never asks", async () => {
+    await api.addVault({ id: VAULT_2, name: "Second vault" });
+    const { code, out, io } = await vault(["list"]);
+    expect(code).toBe(0);
+    expect(out).toContain(VAULT_2);
+    expect(out).not.toContain("Second vault");
+    expect(out).toContain("Names are locked");
+    expect(io.hiddenQuestions).toEqual([]);
+  });
+});
+
+describe("vault create", () => {
+  it("seals the name, creates the vault and prints its id and the name", async () => {
+    api.state.limits.vaultLimit = 2;
+    const { code, out } = await withKey(["create", "Work notes"]);
+    expect(code).toBe(0);
+    expect(out).toContain(`Vault created: ${VAULT_2}`);
+    expect(out).toContain("Name: Work notes");
+    const created = api.state.vaults.get(VAULT_2)!;
+    expect(created.name).not.toBeNull();
+  });
+
+  it("a name that cannot be stored is a usage error: empty, too long, or with a line break", async () => {
+    expect((await withKey(["create", "   "])).code).toBe(2);
+    expect((await withKey(["create", "n".repeat(101)])).code).toBe(2);
+    expect((await withKey(["create", "two\nlines"])).code).toBe(2);
+    expect(api.state.vaults.size).toBe(1);
+  });
+
+  it("over the vault limit: exit 1 with both numbers, and nothing is created", async () => {
+    const { code, err } = await withKey(["create", "Another"]);
+    expect(code).toBe(1);
+    expect(err).toContain("The account has 1 of 1 vaults, so no new vault was created.");
+    expect(api.state.vaults.size).toBe(1);
+  });
+
+  it("asks for the passphrase, hidden, when no other source gives it", async () => {
+    api.state.limits.vaultLimit = 2;
+    const { code, io } = await vault(["create", "Asked"], { hidden: [PASSPHRASE] });
+    expect(code).toBe(0);
+    expect(io.hiddenQuestions).toEqual(["Account passphrase: "]);
+  });
+});
+
+describe("vault pull", () => {
+  it("prints new, changed and deleted, the cursor, and the conflicts, and never asks for the passphrase", async () => {
+    await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
+    await api.seal(VAULT_1, note("b.md"), { id: itemId(2) });
+    await api.seal(VAULT_1, note("c.md"), { id: itemId(3) });
+    api.tombstone(VAULT_1, itemId(3));
+    const first = await vault(["pull"]);
+    expect(first.code).toBe(0);
+    expect(outLines(first.io)).toEqual([
+      `Vault ${VAULT_1}: 2 new, 0 changed, 0 deleted (cursor 4).`,
+      "Local changes now in conflict: 0.",
+    ]);
+    expect(first.io.hiddenQuestions).toEqual([]);
+    // c.md was created and deleted before this machine ever saw it: nothing was deleted here.
+
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere."));
+    const second = await vault(["pull"]);
+    expect(outLines(second.io)).toEqual([
+      `Vault ${VAULT_1}: 0 new, 1 changed, 0 deleted (cursor 5).`,
+      "Local changes now in conflict: 0.",
+    ]);
+  });
+
+  it("works without a passphrase source at all", async () => {
+    const { code, io } = await vault(["pull"], { stdin: "" });
+    expect(code).toBe(0);
+    expect(io.hiddenQuestions).toEqual([]);
+  });
+
+  it("the vault may be named by its id, or left out when the account has one", async () => {
+    const byId = await vault(["pull", VAULT_1]);
+    expect(byId.code).toBe(0);
+    const none = await vault(["pull"]);
+    expect(none.code).toBe(0);
+  });
+
+  it("with several vaults and none named, it says which there are and exits 1", async () => {
+    await api.addVault({ id: VAULT_2 });
+    const { code, err } = await vault(["pull"]);
+    expect(code).toBe(1);
+    expect(err).toContain("2 vaults");
+    expect(err).toContain(VAULT_1);
+    expect(err).toContain(VAULT_2);
+  });
+
+  it("a vault that is not there is an error with exit 1", async () => {
+    const { code, err } = await vault(["pull", VAULT_2]);
+    expect(code).toBe(1);
+    expect(err).toContain(VAULT_2);
+  });
+
+  it("a vault may be named by its exact name, which asks for the passphrase to read", async () => {
+    await api.addVault({ id: VAULT_2, name: "Work notes" });
+    const { code, out, io } = await vault(["pull", "Work notes"], { hidden: [PASSPHRASE] });
+    expect(code).toBe(0);
+    expect(out).toContain(`Vault ${VAULT_2}:`);
+    expect(io.hiddenQuestions).toEqual(["Account passphrase: "]);
+  });
+
+  it("a lock held by a live process stops it with exit 1, the pid and where the lock file is", async () => {
+    const dir = join(env.home(), ".dropitx", "vaults", VAULT_1);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "lock"), JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
+    const io = await fakeIO();
+    io.alive = (pid) => pid === 4242;
+    expect(await run(["vault", "pull"], io)).toBe(1);
+    expect(errors(io)[0]).toBe("Error: Another process (pid 4242) is using that vault. Lock file: " + join(dir, "lock"));
+    // The vault was looked up (one read); the pull itself never started.
+    expect(api.state.log.map((request) => request.path)).toEqual(["/api/vaults"]);
+  });
+});
+
+describe("vault push", () => {
+  it("prints each conflict copy path, what it pushed, and what is still waiting", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    // Two writes staged offline: an edit of a.md, and a new note.
+    const cache = new VaultCache(VAULT_1);
+    const account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
+    try {
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") }, { now: () => new Date("2026-12-17T14:00:00Z") });
+      await stageWrite(cache, account, { id: itemId(9), baseRevision: 0, content: note("new.md") }, { now: () => new Date("2026-12-17T14:01:00Z") });
+    } finally {
+      account.wipe();
+    }
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere."));
+
+    const pushed = await withKey(["push"]);
+    expect(pushed.code).toBe(0);
+    const lines = outLines(pushed.io);
+    expect(lines[0]).toMatch(/^Conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}\)\.$/);
+    expect(lines[1]).toBe(`Pushed item ${itemId(9)} (revision 1).`);
+    expect(lines[2]).toBe("Still waiting: 0.");
+    // The original item holds the other device's text.
+    const got = await withKey(["get", "a.md"]);
+    expect(got.out).toBe(note("a.md", "Edited elsewhere."));
+  });
+
+  it("with nothing to push it says so and asks for no passphrase", async () => {
+    const { code, out, io } = await vault(["push"]);
+    expect(code).toBe(0);
+    expect(out).toContain("Nothing to push.");
+    expect(io.hiddenQuestions).toEqual([]);
+  });
+
+  it("a limit answer is exit 1 with its sentence, and the entry stays for a later push", async () => {
+    api.state.limits.itemLimit = 0;
+    const put = await withKey(["put", VAULT_1, "new.md", "-"], note("new.md"));
+    expect(put.code).toBe(1);
+    expect(put.err).toContain("The vault is full: 0 of 0 items. Nothing was sent.");
+    expect(put.err).toContain("dropitx vault push");
+    const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_1, "state.json"), "utf8")) as { outbox: unknown[] };
+    expect(state.outbox).toHaveLength(1);
+    api.state.limits.itemLimit = 50_000;
+    const later = await withKey(["push"]);
+    expect(later.code).toBe(0);
+    expect(outLines(later.io)[0]).toMatch(/^Pushed item [0-9a-f-]{36} \(revision 1\)\.$/);
+  });
+
+  it("without a passphrase source, a push that must read a note says how to give one and leaves the entry", async () => {
+    const cache = new VaultCache(VAULT_1);
+    const account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
+    try {
+      await stageWrite(cache, account, { id: itemId(9), baseRevision: 0, content: note("offline.md") });
+    } finally {
+      account.wipe();
+    }
+    const io = await fakeIO({ stdin: "" });
+    const asked: string[] = [];
+    io.askHidden = async (question) => {
+      asked.push(question);
+      throw new NoTerminalError("no terminal");
+    };
+    expect(await run(["vault", "push"], io)).toBe(1);
+    expect(asked).toEqual(["Account passphrase: "]);
+    expect(errors(io)[0]).toContain("--key-stdin");
+    expect(new VaultCache(VAULT_1).state().outbox.map((entry) => entry.id)).toEqual([itemId(9)]);
+    expect(api.state.log.some((request) => request.method === "PUT")).toBe(false);
+  });
+
+  it("a pending replace that the server accepts as it is needs no passphrase at all", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    const cache = new VaultCache(VAULT_1);
+    const account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
+    try {
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+    } finally {
+      account.wipe();
+    }
+    const io = await fakeIO({ stdin: "" });
+    io.askHidden = async (question) => {
+      throw new Error("asked: " + question);
+    };
+    expect(await run(["vault", "push"], io)).toBe(0);
+    expect(outLines(io)).toEqual([`Pushed item ${itemId(1)} (revision 2).`, "Still waiting: 0."]);
+  });
+});
+
+describe("vault status", () => {
+  it("prints the cursor, the last pull, the live and deleted counts, the outbox, and the storage, and never asks", async () => {
+    await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
+    await api.seal(VAULT_1, note("b.md"), { id: itemId(2) });
+    api.tombstone(VAULT_1, itemId(2));
+    api.state.limits.storageUsedBytes = 1234;
+    api.state.limits.storageLimitBytes = 5000;
+    await vault(["pull"]);
+    const { code, out, io } = await vault(["status"]);
+    expect(code).toBe(0);
+    const lines = outLines(io);
+    expect(lines).toEqual([
+      `Vault ${VAULT_1}`,
+      "Cursor: 3",
+      expect.stringMatching(/^Last pull: \d{4}-\d{2}-\d{2}T/),
+      "Notes: 1 live, 1 deleted",
+      "Local changes: 0 waiting, 0 in conflict",
+      "Duplicate paths: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
+      "Unsorted notes: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
+      // The account's bytes: what it uses elsewhere, plus each vault row's container and its fixed 512 bytes.
+      `Storage: ${1234 + 512 * 2 + api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.container!.length} of 5000 bytes used`,
+    ]);
+    expect(io.hiddenQuestions).toEqual([]);
+  });
+
+  it("with a passphrase given it counts the duplicates and the unsorted notes", async () => {
+    await api.seal(VAULT_1, note("a.md", "older"), { id: itemId(1) });
+    await api.seal(VAULT_1, note("A.md", "newer"), { id: itemId(2) });
+    await api.seal(VAULT_1, "# Loose\n", { id: itemId(3), metaName: "loose.md" });
+    await vault(["pull"]);
+    const { code, out } = await withKey(["status"]);
+    expect(code).toBe(0);
+    expect(out).toContain("Duplicate paths: 1");
+    expect(out).toContain("Unsorted notes: 1");
+    expect(out).toContain("Notes: 3 live, 0 deleted");
+  });
+
+  it("when the account cannot be read the storage line is left out", async () => {
+    api.setOverride((req) => (req.path === "/api/account" ? { status: 500, json: { detail: "boom" } } : undefined));
+    const { code, out } = await vault(["status"]);
+    expect(code).toBe(0);
+    expect(out).not.toContain("Storage:");
+  });
+
+  it("before the first pull it says so", async () => {
+    const { code, out } = await vault(["status"]);
+    expect(code).toBe(0);
+    expect(out).toContain("Last pull: never");
+    expect(out).toContain("Cursor: 0");
+  });
+});
+
+describe("vault put", () => {
+  it("saves the file as the note, and get prints it back as it is", async () => {
+    const file = join(env.home(), "plan.md");
+    const text = note("projects/plan.md", "# Plan\n\nBody.\n");
+    writeFileSync(file, text);
+    const put = await withKey(["put", "projects/plan.md", file]);
+    expect(put.code).toBe(0);
+    expect(outLines(put.io)).toHaveLength(1);
+    expect(outLines(put.io)[0]).toMatch(new RegExp(`^Saved projects/plan\\.md \\(item ${ITEM_ANY}, revision 1\\)\\.$`));
+    const got = await withKey(["get", "projects/plan.md"]);
+    expect(got.code).toBe(0);
+    // Every save writes its count (the format's dx-save-count); the rest is the file as it was.
+    expect(got.io.stdoutBytes().toString("utf8")).toBe("---\npath: projects/plan.md\ndx-save-count: 1\n---\n# Plan\n\nBody.\n\n");
+  });
+
+  it("a file without front matter gets the path; a different path in the file is a usage error", async () => {
+    const loose = join(env.home(), "loose.md");
+    writeFileSync(loose, "# Loose\n\nText.\n");
+    const put = await withKey(["put", "ideas/loose.md", loose]);
+    expect(put.code).toBe(0);
+    const got = await withKey(["get", "ideas/loose.md"]);
+    expect(got.out).toBe("---\npath: ideas/loose.md\ndx-save-count: 1\n---\n# Loose\n\nText.\n");
+
+    const other = join(env.home(), "other.md");
+    writeFileSync(other, note("elsewhere/other.md"));
+    const mismatch = await withKey(["put", "ideas/other.md", other]);
+    expect(mismatch.code).toBe(2);
+    expect(errors(mismatch.io)[0]).toContain("another path");
+  });
+
+  it("reads the note from stdin with -, and with --key-stdin it needs a file", async () => {
+    const piped = await withKey(["put", "stdin.md", "-"], note("stdin.md", "From a pipe."));
+    expect(piped.code).toBe(0);
+    const keyStdin = await vault(["put", "stdin.md", "-", "--key-stdin"], { stdin: `${PASSPHRASE}\n` });
+    expect(keyStdin.code).toBe(2);
+    expect(errors(keyStdin.io)[0]).toContain("--key-stdin");
+  });
+
+  it("a path that is not a valid note path is a usage error that says why", async () => {
+    for (const bad of ["/leading.md", "notes/plan.markdown", "aux.md", "a//b.md"]) {
+      const result = await withKey(["put", bad, "-"], note("x.md"));
+      expect(result.code, bad).toBe(2);
+      expect(errors(result.io)[0], bad).toContain("Error:");
+    }
+  });
+
+  it("a note changed on the server: the text is saved as a conflict copy and the command says where", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere."));
+    const put = await withKey(["put", "a.md", "-"], note("a.md", "Edited here."));
+    expect(put.code).toBe(0);
+    const lines = outLines(put.io);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^The note changed on the server\. Your text is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}\)\.$/);
+  });
+
+  it("two saves of one new note in a row are one item, not a conflict with itself", async () => {
+    expect((await withKey(["put", "fresh.md", "-"], note("fresh.md", "one"))).code).toBe(0);
+    const second = await withKey(["put", "fresh.md", "-"], note("fresh.md", "two"));
+    expect(second.code).toBe(0);
+    expect(outLines(second.io)).toHaveLength(1);
+    expect(outLines(second.io)[0]).toMatch(new RegExp(`^Saved fresh\\.md \\(item ${ITEM_ANY}, revision 2\\)\\.$`));
+    // One item, at revision 2.
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()].map((item) => [item.revision, item.deleted])).toEqual([[2, false]]);
+  });
+
+  it("a file that is not UTF-8 is refused", async () => {
+    const file = join(env.home(), "binary.md");
+    writeFileSync(file, Buffer.from([0xff, 0xfe, 0x00, 0x41]));
+    const result = await withKey(["put", "bin.md", file]);
+    expect(result.code).toBe(1);
+    expect(errors(result.io)[0]).toContain("UTF-8");
+  });
+});
+
+describe("vault get", () => {
+  it("prints the stored text as it is, on stdout and nothing else; a missing path is exit 1", async () => {
+    await api.seal(VAULT_1, "---\npath: a.md\ntitle: A\n---\nLine\u0007with\u001b[31m controls.\n", { id: itemId(1) });
+    const got = await withKey(["get", "a.md"]);
+    expect(got.code).toBe(0);
+    expect(got.io.stdoutBytes().toString("utf8")).toBe("---\npath: a.md\ntitle: A\n---\nLine\u0007with\u001b[31m controls.\n");
+    expect(got.err).toBe("");
+    const missing = await withKey(["get", "missing.md"]);
+    expect(missing.code).toBe(1);
+    expect(errors(missing.io)[0]).toContain("No note");
+  });
+
+  it("when the pull fails on the network it answers from the local copy and says so on stderr", async () => {
+    await api.seal(VAULT_1, note("a.md", "Local copy."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    // The changes route goes away; the account key can still be fetched, as a fresh process must.
+    api.setOverride((req) => (req.path.endsWith("/changes") ? { status: 0, drop: true } : undefined));
+    const offline = await withKey(["get", "a.md"]);
+    expect(offline.code).toBe(0);
+    expect(offline.out).toBe(note("a.md", "Local copy."));
+    expect(offline.err).toContain("could not be reached");
+  });
+});
+
+describe("vault search", () => {
+  const PLAN = "---\npath: projects/plan.md\ntitle: Alpha plan\ntags: [work]\n---\nFirst line.\n\nSee [[Risks]].\n\nStatus: #wip\n";
+  const RISKS = "---\npath: risks.md\ntitle: Risks\n---\nRisk one.\n[[plan]]\n";
+
+  beforeEach(async () => {
+    await api.seal(VAULT_1, PLAN, { id: itemId(1) });
+    await api.seal(VAULT_1, RISKS, { id: itemId(2) });
+    await api.seal(VAULT_1, "---\npath: loose.md\ntitle: NUL\u0000here\n---\nloose body\n", { id: itemId(3) });
+    await vault(["pull"]);
+  });
+
+  it("one line per hit: the path, the title, the line number and the line", async () => {
+    const { code, out } = await withKey(["search", "risk"]);
+    expect(code).toBe(0);
+    expect(out.split("\n").filter((line) => line !== "")).toEqual([
+      "projects/plan.md  Alpha plan  8: See [[Risks]].",
+      "risks.md  Risks  [title] Risks",
+      "risks.md  Risks  [path] risks.md",
+      "risks.md  Risks  5: Risk one.",
+    ]);
+  });
+
+  it("an empty query lists every note, and control characters never reach the terminal", async () => {
+    const { code, out } = await withKey(["search", ""]);
+    expect(code).toBe(0);
+    const lines = out.split("\n").filter((line) => line !== "");
+    expect(lines).toEqual(["loose.md  NULhere", "projects/plan.md  Alpha plan", "risks.md  Risks"]);
+    expect(out).not.toContain("\u0000");
+  });
+
+  it("a tag filter and a limit", async () => {
+    const tagged = await withKey(["search", "", "--tag", "work"]);
+    expect(outLines(tagged.io)).toEqual(["projects/plan.md  Alpha plan"]);
+    const limited = await withKey(["search", "", "--limit", "2"]);
+    expect(outLines(limited.io)).toEqual(["loose.md  NULhere", "projects/plan.md  Alpha plan"]);
+    const none = await withKey(["search", "", "--tag", "nope"]);
+    expect(none.code).toBe(0);
+    expect(outLines(none.io)).toEqual([]);
+  });
+
+  it("when the pull fails on the network it searches the local copy and says so on stderr", async () => {
+    api.setOverride((req) => (req.path.endsWith("/changes") ? { status: 0, drop: true } : undefined));
+    const offline = await withKey(["search", "risk"]);
+    expect(offline.code).toBe(0);
+    expect(outLines(offline.io)[0]).toBe("projects/plan.md  Alpha plan  8: See [[Risks]].");
+    expect(offline.err).toContain("could not be reached");
+  });
+});
+
+describe("vault backlinks", () => {
+  it("one line per link to the path; none is a line that says so; a missing path is exit 1", async () => {
+    await api.seal(VAULT_1, "---\npath: plan.md\n---\n[[missing]]\n", { id: itemId(1) });
+    await api.seal(VAULT_1, "---\npath: other.md\n---\nSee [[plan]].\n![[plan]]\n", { id: itemId(2) });
+    await vault(["pull"]);
+    const links = await withKey(["backlinks", "plan.md"]);
+    expect(links.code).toBe(0);
+    expect(outLines(links.io)).toEqual(["other.md  other  4: See [[plan]].", "other.md  other  5: ![[plan]]"]);
+    const none = await withKey(["backlinks", "other.md"]);
+    expect(outLines(none.io)).toEqual(["No notes link to other.md."]);
+    const missing = await withKey(["backlinks", "missing.md"]);
+    expect(missing.code).toBe(1);
+  });
+});
+
+describe("the passphrase sources, on one command", () => {
+  beforeEach(async () => {
+    await api.seal(VAULT_1, note("a.md", "Three sources."), { id: itemId(1) });
+    await vault(["pull"]);
+  });
+
+  it("--key-stdin reads one line of stdin", async () => {
+    const result = await vault(["get", "a.md", "--key-stdin"], { stdin: `${PASSPHRASE}\nnot read\n` });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(note("a.md", "Three sources."));
+    expect(result.io.hiddenQuestions).toEqual([]);
+  });
+
+  it("DROPITX_PASSPHRASE gives it, and leaves the environment as it is read", async () => {
+    const result = await withKey(["get", "a.md"]);
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(note("a.md", "Three sources."));
+    expect(process.env.DROPITX_PASSPHRASE).toBeUndefined();
+  });
+
+  it("the hidden prompt asks for it", async () => {
+    const result = await vault(["get", "a.md"], { hidden: [PASSPHRASE] });
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(note("a.md", "Three sources."));
+    expect(result.io.hiddenQuestions).toEqual(["Account passphrase: "]);
+  });
+});

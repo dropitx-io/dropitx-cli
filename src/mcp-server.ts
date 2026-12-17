@@ -33,6 +33,7 @@ import {
 import { UNTITLED_NAME, buildItemMeta, displayName, pageMime } from "./items.js";
 import { ConfirmRequiredError, type OwnerOpener, type PageTarget, parsePageTarget, readEncryptedPage } from "./page-reader.js";
 import { type ClientSource, readHidden, tellTerminal } from "./prompt.js";
+import { thisProcess } from "./process-info.js";
 import type { CliIO } from "./program.js";
 import {
   addComment,
@@ -143,6 +144,7 @@ async function unlockFromEnvironmentOrTerminal(
     err: (s) => void process.stderr.write(s),
     color: false,
     askHidden: (question) => hiddenPrompt(question, stdin),
+    ...thisProcess(),
   };
   try {
     return await loadUnlockedAccount(terminal, {}, notice);
