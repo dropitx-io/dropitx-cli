@@ -25,7 +25,7 @@
 import { randomUUID } from "node:crypto";
 import YAML from "yaml";
 import { type ItemMeta, validateItemMeta } from "../crypto/index.js";
-import { bodyTags, findLinks, foldCase, isValidTag, type Link, type LinkResolution, type LinkScan, MAX_SAVE_COUNT, type NoteProblem, parseSaveCount, pathMeetsRule7, prepareRule7Index, type SaveCountParse, samePath, type TagScan, type TagValidity } from "./web/index.js";
+import { bodyTags, findLinks, foldCase, isLivePath, isValidTag, type Link, type LinkResolution, type LinkScan, MAX_SAVE_COUNT, type NoteProblem, parseSaveCount, pathMeetsRule7, prepareLivePaths, prepareRule7Index, type PreparedLivePaths, prepareTakenPaths, type SaveCountParse, samePath, type TagScan, type TagValidity } from "./web/index.js";
 import { resolveLink } from "./web/index.js";
 
 export {
@@ -33,11 +33,14 @@ export {
   findLinks,
   foldCase,
   isValidTag,
+  isLivePath,
   MAX_SAVE_COUNT,
   type NoteProblem,
   parseSaveCount,
   pathMeetsRule7,
+  prepareLivePaths,
   prepareRule7Index,
+  prepareTakenPaths,
   resolveLink,
   samePath,
   type Link,
@@ -301,11 +304,17 @@ export function pathCollision(path: string, livePaths: readonly string[]): strin
 export const UNSORTED_FOLDER = "Unsorted";
 export const unsortedPath = (id: string): string => `${UNSORTED_FOLDER}/${id}.md`;
 
-/** The first of `path`, `path 2.md`, `path 3.md`… that no taken path equals after NFC and full case folding. */
-export function nextFreePath(path: string, taken: readonly string[]): string {
+/** The paths a note cannot take: the live paths as an array, or the folded set `prepareTakenPaths` builds once for many searches. */
+type Taken = readonly string[] | ReadonlySet<string>;
+
+const isTaken = (taken: Taken, candidate: string): boolean =>
+  taken instanceof Array ? taken.some((takenPath) => samePath(candidate, takenPath)) : taken.has(pathKey(candidate));
+
+/** The first of `path`, `path 2.md`, `path 3.md`… that no taken path equals after NFC and full case folding. `taken` may be the set `prepareTakenPaths` builds. */
+export function nextFreePath(path: string, taken: Taken): string {
   for (let n = 1; ; n += 1) {
     const candidate = n === 1 ? path : withStemSuffix(path, ` ${n}`);
-    if (!taken.some((takenPath) => samePath(candidate, takenPath))) return candidate;
+    if (!isTaken(taken, candidate)) return candidate;
   }
 }
 
@@ -856,7 +865,12 @@ export function marksText(marks: readonly Mark[]): string {
 }
 
 export interface NoteReadOptions {
-  livePaths?: readonly string[];
+  /**
+   * The paths of the live notes, for rule 7 of section 5 and for a duplicate path: the raw
+   * array, or what `prepareLivePaths` builds once for a vault, which makes one read cost
+   * the same whatever the vault's size.
+   */
+  livePaths?: readonly string[] | PreparedLivePaths;
   metaName?: string;
 }
 
@@ -912,8 +926,13 @@ export function readNoteText(text: string, id: string, options: NoteReadOptions 
     frontPath = pathValue.value;
     if (isValidPath(frontPath).valid) {
       shownPath = frontPath;
-      if (options.livePaths && !pathMeetsRule7(shownPath, options.livePaths)) problems.push("path-rule7");
-      if (options.livePaths && options.livePaths.filter((live) => samePath(live, shownPath)).length > 1) problems.push("duplicate-path");
+      const live = options.livePaths;
+      if (live !== undefined && (!(live instanceof Array) || live.length > 0)) {
+        // The index the web prepares once for a vault, or the one prepared from the array here.
+        if (!pathMeetsRule7(shownPath, "rule7" in live ? live.rule7 : prepareRule7Index(live))) problems.push("path-rule7");
+        const ofThisPath = "rule7" in live ? (live.foldedCounts.get(foldCase(shownPath.normalize("NFC"))) ?? 0) : live.filter((path) => samePath(path, shownPath)).length;
+        if (ofThisPath > 1) problems.push("duplicate-path");
+      }
     } else {
       problems.push("path-invalid");
     }
@@ -1236,11 +1255,11 @@ const stampOf = (now: Date): string => {
  * clock `date`; while a taken path equals a candidate after NFC and full case folding,
  * ` (conflict copy <date> <time> UTC 2)`, ` 3` and so on.
  */
-export function conflictCopyPath(path: string, date: Date, taken: readonly string[] = []): string {
+export function conflictCopyPath(path: string, date: Date, taken: Taken = []): string {
   const stamp = stampOf(date);
   for (let n = 1; ; n += 1) {
     const candidate = withStemSuffix(path, ` (conflict copy ${stamp}${n === 1 ? "" : ` ${n}`})`);
-    if (!taken.some((takenPath) => samePath(candidate, takenPath))) return candidate;
+    if (!isTaken(taken, candidate)) return candidate;
   }
 }
 

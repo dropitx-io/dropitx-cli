@@ -150,14 +150,14 @@ describe("V5C: every character of rule 3", () => {
 describe("V5R7: rule 7 against the live notes", () => {
   it.each(each("V5R7").map((vector) => [vector.name, vector] as const))("%s", (_name, vector) => {
     if (vector.kind === "rule7" || vector.kind === "live") {
-      // `isLivePath` (the field `live`) is not a function of this package: a note's own path among the live paths is `samePath`'s to tell (V6), so that field is not asserted.
       expect(format.pathMeetsRule7(vector.path, vector.livePaths)).toBe(vector.expect);
+      if (vector.live !== undefined) expect(format.isLivePath(vector.path, vector.livePaths)).toBe(vector.live);
       return;
     }
-    // The web reads each note against the live paths prepared once; this package reads them from the array, which must answer the same.
     for (const [path, expected] of Object.entries(vector.expect as Record<string, string[]>)) {
       const note = `---\npath: ${path}\ndx-save-count: 1\n---\nbody\n`;
-      const read = format.readNote(utf8(note), `id-${path}`, { livePaths: vector.livePaths });
+      // As the web reads a vault: the live paths prepared once, and each note read against them.
+      const read = format.readNote(utf8(note), `id-${path}`, { livePaths: format.prepareLivePaths(vector.livePaths) });
       expect(read.ok, `${vector.name}: ${path}`).toBe(true);
       expect(read.ok ? read.problems : [], `${vector.name}: ${path}`).toEqual(expected);
     }
@@ -307,9 +307,29 @@ describe("V14T: hostile bodies stay fast for both readers", () => {
   });
 });
 
-describe.skip("V15: skipped. It times the prepared indexes of the web's library (prepareLivePaths, prepareTakenPaths), functions this package does not have: a note is read here without the vault's live paths, and a free path is looked for once per conflict copy, against the live paths as an array", () => {
-  it.each(each("V15").map((vector) => [vector.name, vector] as const))("%s", () => {
-    expect(true).toBe(true);
+describe("V15: the prepared indexes meet the time bounds", () => {
+  it.each(each("V15").map((vector) => [vector.name, vector] as const))("%s", (_name, vector) => {
+    if (vector.kind === "readnote") {
+      const livePaths = Array.from({ length: vector.live }, (_, i) => `folder/note-${i}.md`);
+      const prepared = format.prepareLivePaths(livePaths);
+      const started = performance.now();
+      for (let i = 0; i < vector.notes; i += 1) {
+        const note = `---\npath: folder/note-${i}.md\ntitle: Note ${i}\ntags: [t]\ndx-save-count: 1\n---\nbody [[l]] #tag\n`;
+        const read = format.readNote(utf8(note), `id-${i}`, { livePaths: prepared });
+        expect(read.ok, vector.name).toBe(true);
+      }
+      const readMs = performance.now() - started;
+      expect(readMs, `${vector.name}: ${readMs.toFixed(0)} ms`).toBeLessThan(vector.maxMs * TIME_MARGIN);
+      return;
+    }
+    const taken = format.prepareTakenPaths(Array.from({ length: vector.taken }, (_, i) => `p/f${i % 100}/name-${i}.md`));
+    const started = performance.now();
+    const free = format.nextFreePath("p/f0/name-5000.md", taken);
+    const copy = format.conflictCopyPath("p/f0/name-5000.md", new Date("2026-12-17T14:30:05Z"), taken);
+    const freeMs = performance.now() - started;
+    expect(free, vector.name).toBe("p/f0/name-5000 2.md");
+    expect(copy.startsWith("p/f0/name-5000 (conflict copy 2026-12-17 143005 UTC)"), vector.name).toBe(true);
+    expect(freeMs, `${vector.name}: ${freeMs.toFixed(2)} ms`).toBeLessThan(vector.maxMs * TIME_MARGIN);
   });
 });
 
