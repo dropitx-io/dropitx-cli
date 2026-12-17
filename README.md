@@ -4,7 +4,8 @@
 
 Developer-friendly file sharing from the command line, plus an MCP server that
 lets AI agents publish pages to [dropitx.site](https://dropitx.site). Files and
-pages can be encrypted on your machine before anything is uploaded.
+pages can be encrypted on your machine before anything is uploaded, and an
+encrypted vault keeps notes that only you can read.
 
 ## Installation
 
@@ -126,7 +127,7 @@ Any MCP client that launches stdio servers works:
 }
 ```
 
-See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the ten tools, including `list_comments` and `add_comment`.
+See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the fourteen tools: the ten page and comment tools, and `vault_search`, `vault_read`, `vault_write` and `vault_backlinks` for encrypted notes.
 
 ### Encrypt before uploading
 
@@ -246,6 +247,38 @@ the page's slug instead: the sender's name never creates a hidden file on
 your machine, nor one that a shell takes as an option.
 A page that deletes itself once read (burn after reading, or one download) is
 read only after `[y/N]`, or right away with `--yes`.
+
+### `dropitx vault`
+
+```
+Usage: dropitx vault list
+       dropitx vault create <name>
+       dropitx vault pull [vault]
+       dropitx vault push [vault]
+       dropitx vault status [vault]
+       dropitx vault put [vault] <path> <file|->
+       dropitx vault get [vault] <path>
+       dropitx vault search [vault] <query> [--tag <tag>] [--limit <n>]
+       dropitx vault backlinks [vault] <path>
+```
+
+An encrypted vault holds notes: Markdown with a YAML front matter, sealed on your machine with your account key before anything is sent. The server stores ciphertext only: it never sees a path, a title, a tag or the text. It needs an API key and an account key (`dropitx key init`). `<vault>` is a vault's id or its exact name; leave it out when the account has one vault.
+
+```bash
+dropitx vault create "Work notes"          # prints the vault's id
+dropitx vault put ideas/plan.md plan.md    # a file, or - for stdin
+dropitx vault get ideas/plan.md            # the stored text, as it is
+dropitx vault search "storage limits"      # title, path, tags and body
+dropitx vault search "" --tag work         # every note with a tag
+dropitx vault backlinks ideas/plan.md      # the notes that link to it
+dropitx vault status                       # cursor, notes, waiting writes, storage
+```
+
+- **The note.** The file is the whole note text, as `get` prints it: a front matter with `path`, and `title`, `tags` and your own keys when you want them. A file without front matter gets its `path`. A file whose front matter names another path is refused. Every save writes `dx-save-count`. A path is relative, uses `/`, ends in `.md`, and follows the DropItX web app's vault item format (`docs/vault-item-format.md` in its repository), so a note reads the same there.
+- **Nothing is lost.** A save is sealed and staged on this machine first, then sent with the revision it is based on. When the note changed on the server in the meantime, the server's note stays and your text becomes a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`. Run `dropitx vault pull` before the first `put` on a machine, so it knows the note's revision.
+- **When the server refuses a write** (storage full, an item or a limit, too many writes in a minute), the note stays on this machine and `dropitx vault push` sends it later. The message says so, with the numbers.
+- **The passphrase** comes as for every encrypted command: `--key-stdin`, `DROPITX_PASSPHRASE`, or the hidden prompt. A command asks for it only when a step needs it. `pull` and `status` never ask.
+- **On this machine** the cache is `~/.dropitx/vaults/<vault id>/`: ciphertext only, one file per item named by its item id. Search and backlinks run over the notes decrypted in memory; nothing decrypted is written to disk.
 
 ### `dropitx config`
 

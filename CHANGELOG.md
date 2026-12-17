@@ -7,6 +7,46 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Encrypted vaults: notes sealed on your machine with your account key and synced with the
+  server's vault routes. The server stores ciphertext only: it never sees a path, a title,
+  a tag, the text or a vault's name.
+- `dropitx vault list|create|pull|push|status|put|get|search|backlinks`. `put` saves a note
+  from a file (or stdin) and `get` prints it as it is stored; `search` finds text in the
+  title, the path, the tags and the body; `backlinks` lists the notes that link to one.
+  `<vault>` is a vault's id or its exact name, and is left out when the account has one.
+- Conflict copies. A save is sealed and staged on the machine first, then sent with the
+  revision it is based on. A write based on an old revision never overwrites the server's
+  note: the local text becomes a conflict copy, `plan (conflict copy 2026-12-17 143005 UTC).md`.
+  When the two texts are the same, nothing is copied.
+- MCP server: `vault_search`, `vault_read`, `vault_write` and `vault_backlinks`.
+  `vault_write` always sends an `expected_revision` and names the conflict copy it made.
+- `src/vault/format.ts`, the web app's vault item format in one module, with a generated
+  table for full Unicode case folding (`src/vault/casefold.generated.ts`) and the `yaml`
+  package for the front matter.
+
+### Security
+
+- The vault cache in `~/.dropitx/vaults/` holds ciphertext only, one file per item named by
+  its item id; new files are 0600 and new folders 0700, and every write goes through a
+  temp file and a rename. Two tests search every byte of it, and every part of every
+  request the API receives, for note text, the vault name and the passphrase.
+- The account passphrase is asked for only when a step needs it. `vault pull` and
+  `vault status` never ask; `vault list` and `vault status` read vault names and note
+  paths only when the passphrase is given with `--key-stdin` or `DROPITX_PASSPHRASE`.
+- One process syncs a vault at a time: a lock file made with `O_EXCL` names its owner, a
+  dead owner's lock is taken over, and the lock is released after a failure too.
+- A path, title, tag or line that `vault search`, `backlinks`, `list`, `pull` and `push`
+  print goes through `terminalSafe`, and a zero-width or bidirectional character in it is
+  shown as a visible escape.
+- A front matter with a key twice, a tag outside the YAML core schema, an anchor, an alias,
+  a value more than 32 levels deep, or a block over 64 KiB is not read, and none of it
+  reaches a parser's values. The YAML library is silenced, so it cannot print a tag (which
+  is the user's text).
+- A vault id or an item id is accepted only in the shape of a UUID, so nothing else becomes
+  a file name in the cache or a path on the server.
+
 ## [2.2.0] - 2026-12-17
 
 ### Added
