@@ -114,6 +114,13 @@ describe("what the check accepts", () => {
 });
 
 describe("what the check refuses", () => {
+  /** The server hands item 1 back its next version in a container sealed elsewhere, with a meta that is not a note's (section 3); the item it was sealed for is gone. */
+  const foreignVersion = async (meta: { mime?: string; kind?: "text" | "binary" }): Promise<void> => {
+    const elsewhere = await api.seal(VAULT_1, note("a.md", "Not a note.", 3), { id: itemId(90), meta, saveCount: 3 });
+    api.state.vaults.get(VAULT_1)!.items.delete(itemId(90));
+    api.handBack(VAULT_1, itemId(1), { container: new Uint8Array(elsewhere.container!), dekWrapped: elsewhere.dekWrapped! });
+  };
+
   /** Each makes the server hold a refused version of item 1, whose accepted version here is revision 2 with count 2. */
   const refused: [string, () => Promise<unknown>][] = [
     ["a lower count", () => api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 })],
@@ -131,15 +138,10 @@ describe("what the check refuses", () => {
         serverItem(itemId(1)).container = bytes;
       },
     ],
-    [
-      "a version whose meta is not that of section 3",
-      async () => {
-        // A container sealed as a binary item, handed back as this note's next version; the item it was sealed for is gone.
-        const elsewhere = await api.seal(VAULT_1, note("a.md", "Not a note.", 3), { id: itemId(90), meta: { mime: "application/octet-stream", kind: "binary" }, saveCount: 3 });
-        api.state.vaults.get(VAULT_1)!.items.delete(itemId(90));
-        api.handBack(VAULT_1, itemId(1), { container: new Uint8Array(elsewhere.container!), dekWrapped: elsewhere.dekWrapped! });
-      },
-    ],
+    // Rule 4 looks at all three keys of the meta (section 3): a text container of another mime is not a note either.
+    ["a version whose meta has the mime text/plain", () => foreignVersion({ mime: "text/plain" })],
+    ["a version whose meta has the mime application/json", () => foreignVersion({ mime: "application/json" })],
+    ["a version whose kind is binary", () => foreignVersion({ mime: "application/octet-stream", kind: "binary" })],
   ];
 
   it.each(refused)("%s: refused, our version stays, and it is pushed back once with the next count", async (_name, makeBad) => {
@@ -182,6 +184,49 @@ describe("what the check refuses", () => {
       expect(pushes()).toHaveLength(2);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n" });
       expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, repaired: { [itemId(1)]: [badHash] }, outbox: [] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("no version of our own: a version whose meta is not a note's is kept aside like any other refused one, and nothing is shown or sent", async () => {
+    await start();
+    try {
+      const outside: [string, { mime: string; kind: "text" | "binary" }][] = [
+        ["a.md", { mime: "text/plain", kind: "text" }],
+        ["b.md", { mime: "application/json", kind: "text" }],
+        ["c.md", { mime: "application/octet-stream", kind: "binary" }],
+      ];
+      for (const [position, [path, meta]] of outside.entries()) await api.seal(VAULT_1, note(path, "Not a note."), { id: itemId(position + 1), meta });
+      const { cache, found } = await opened();
+      const ids = outside.map((_, position) => itemId(position + 1));
+      expect([found.refused, found.aside, found.staged, found.unanswered, found.ignored]).toEqual([ids, ids, [], [], []]);
+      expect([cache.acceptedIds(), cache.refusedIds()]).toEqual([[], ids]);
+      // Nothing of them is a note: not at its path, not under Unsorted/.
+      const index = await buildIndex(cache, account);
+      expect(index.notes).toEqual([]);
+      expect(outside.map(([path]) => index.noteAt(path))).toEqual([null, null, null]);
+      expect(pushes()).toEqual([]);
+      expect(cache.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a version whose meta is not a note's, met in a 409 body: our edit goes back over it before any merge or conflict copy", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.", 2) });
+      const elsewhere = await api.seal(VAULT_1, note("a.md", "Plain text.", 3), { id: itemId(90), meta: { mime: "text/plain" }, saveCount: 3 });
+      api.state.vaults.get(VAULT_1)!.items.delete(itemId(90));
+      api.handBack(VAULT_1, itemId(1), { container: new Uint8Array(elsewhere.container!), dekWrapped: elsewhere.dekWrapped! });
+      const result = await pushPulled(cache, deps());
+      expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
+      expect([result.conflictCopies, result.merged, result.sameText]).toEqual([[], [], 0]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Edited here.\n", marks: ["refused-version"] });
     } finally {
       await stop();
     }

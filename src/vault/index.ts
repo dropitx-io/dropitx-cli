@@ -24,6 +24,7 @@
  */
 import { type UnlockedAccount, openOwnerItem } from "../account-key.js";
 import { b64urlDecode, utf8Decode } from "../crypto/index.js";
+import type { ItemMeta } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { type VaultItem } from "./client.js";
 import { type PendingChange, VaultCache } from "./cache.js";
@@ -203,26 +204,37 @@ function bodyOffset(note: Note): number {
   return note.content.slice(0, note.content.length - note.body.length).split("\n").length - 1;
 }
 
-/** Opens a write that waits in the outbox with the account key and reads it as a note; null when it cannot be opened or is not text. */
+/** Opens a write that waits in the outbox with the account key and reads it as a note; null when it cannot be opened or its container is not a note's. */
 async function readWaitingEntry(entry: Pick<PendingChange, "id" | "blob" | "dek_wrapped">, account: UnlockedAccount): Promise<Note | null> {
   try {
     const container = decodeStrictBase64(entry.blob);
     if (container === null) return null;
     const opened = await openOwnerItem(container, b64urlDecode(entry.dek_wrapped), account);
-    if (opened.meta.kind !== "text") return null;
+    if (!isNoteMeta(opened.meta)) return null;
     return parseNote(utf8Decode(opened.plaintext), entry.id);
   } catch {
     return null;
   }
 }
 
-/** Opens one stored item with the account key and reads it as a note; null when it cannot be opened or is not text. */
+/**
+ * The meta of a note's container, exactly as section 3 of the format document writes it.
+ * Every container from the server is opened through this rule before it is trusted (the
+ * check, a 409 body, a merge, a restore, the trash): a version whose meta is anything else
+ * does not open as a note, and is refused like one that does not decrypt (section 9).
+ * `v` is already enforced by the container's reader; it is named here as the rule names it.
+ */
+export function isNoteMeta(meta: ItemMeta): boolean {
+  return meta.v === 1 && meta.mime === "text/markdown" && meta.kind === "text";
+}
+
+/** Opens one stored item with the account key and reads it as a note; null when it cannot be opened or its container is not a note's. */
 export async function readStoredItem(item: { id: string; blob: string; dek_wrapped: string }, account: UnlockedAccount): Promise<Note | null> {
   try {
     const container = decodeStrictBase64(item.blob);
     if (container === null) return null;
     const opened = await openOwnerItem(container, b64urlDecode(item.dek_wrapped), account);
-    if (opened.meta.kind !== "text") return null;
+    if (!isNoteMeta(opened.meta)) return null;
     return parseNote(utf8Decode(opened.plaintext), item.id, opened.meta.name);
   } catch {
     // A container this key does not open, or text that is not UTF-8: skipped and counted by the caller.

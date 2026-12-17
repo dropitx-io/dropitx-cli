@@ -865,6 +865,23 @@ describe("vault trash", () => {
     expect(outLines(open.io)).toEqual([`${itemId(1)}  ${deletedAt}  a.md`]);
   });
 
+  it("a trash entry whose container is not a note's is listed as one that cannot be opened, and restore leaves it in the trash", async () => {
+    // A cache made before the check looked at the meta of a container: this one was accepted, and the note was deleted since.
+    await api.seal(VAULT_1, note("a.md", "Plain."), { id: itemId(1), meta: { mime: "text/plain" } });
+    await vault(["pull"]);
+    const cache = new VaultCache(VAULT_1);
+    const held = cache.item(itemId(1));
+    if (held?.kind !== "live") throw new Error("the item was not pulled");
+    cache.saveAccepted(held.item);
+    api.tombstone(VAULT_1, itemId(1));
+    await vault(["pull"]);
+    const listed = await withKey(["trash"]);
+    expect(outLines(listed.io)).toEqual([expect.stringMatching(new RegExp(`^${itemId(1)}  \\S+  \\(cannot be opened\\)$`))]);
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect([restored.code, errors(restored.io)]).toEqual([1, ["Error: The trashed copy of the note cannot be opened, so it was not brought back. The note stays in the trash: run `dropitx vault restore` again later."]]);
+    expect(pushes()).toEqual([]);
+  });
+
   it("a refused version of a deleted note is ignored: nothing is sent, the entry stays, and status counts the bad version on the server", async () => {
     await trashed();
     // The server holds a live version of the item again, one whose count fell behind.
