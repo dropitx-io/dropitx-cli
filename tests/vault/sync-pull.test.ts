@@ -7,8 +7,9 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync } from "nod
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CacheError, type VaultState, VaultCache, vaultDir } from "../../src/vault/cache.js";
+import { VaultClientError } from "../../src/vault/client.js";
 import { LockHeldError } from "../../src/vault/lock.js";
-import { pullUnlocked, pullVault, type PullResult } from "../../src/vault/sync.js";
+import { PULL_MAX_PAGES, pullUnlocked, pullVault, type PullResult } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -121,6 +122,52 @@ describe("pullUnlocked", () => {
     await pullUnlocked(new VaultCache(VAULT_1), { now: () => new Date("2026-12-17T15:00:00Z") });
     await pullUnlocked(new VaultCache(VAULT_1), { now: () => new Date("2026-12-17T16:00:00Z") });
     expect(state().pulled_at).toBe("2026-12-17T16:00:00.000Z");
+  });
+
+  it("a page that says there is more but does not move its cursor stops the pull after that page, with a sentence to run pull again: the pull never asks for the same page again and again", async () => {
+    let asked = 0;
+    api.setOverride((req) => {
+      if (!req.path.endsWith("/changes")) return undefined;
+      asked += 1;
+      // A stuck server, up to 199 times; then it lets go, so a pull that keeps asking ends by itself.
+      return { status: 200, json: { items: [], cursor: 0, has_more: asked < 200 } };
+    });
+    const error = await pullUnlocked(new VaultCache(VAULT_1)).catch((e: unknown) => e);
+    expect(asked).toBe(1);
+    expect(error).toBeInstanceOf(VaultClientError);
+    expect((error as Error).message).toBe("The server says there are more changes but its cursor does not move (after 0 it answers 0). The pull stopped after that page. Run `dropitx vault pull` again.");
+    expect(state().cursor).toBe(0);
+  });
+
+  it("a cursor that moves backwards while the server says there is more stops the pull the same way", async () => {
+    await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
+    await pullUnlocked(new VaultCache(VAULT_1));
+    let asked = 0;
+    api.setOverride((req) => {
+      if (!req.path.endsWith("/changes")) return undefined;
+      asked += 1;
+      return { status: 200, json: { items: [], cursor: 0, has_more: asked < 200 } };
+    });
+    const error = await pullUnlocked(new VaultCache(VAULT_1)).catch((e: unknown) => e);
+    expect(asked).toBe(1);
+    expect((error as Error).message).toBe("The server says there are more changes but its cursor does not move (after 1 it answers 0). The pull stopped after that page. Run `dropitx vault pull` again.");
+    // The cursor does not go backwards.
+    expect(state().cursor).toBe(1);
+  });
+
+  it("a pull stops after its limit of pages, with a sentence to run pull again, and keeps what the pages brought", async () => {
+    let asked = 0;
+    api.setOverride((req) => {
+      if (!req.path.endsWith("/changes")) return undefined;
+      asked += 1;
+      return { status: 200, json: { items: [], cursor: asked, has_more: true } };
+    });
+    const error = await pullUnlocked(new VaultCache(VAULT_1), { maxPages: 5 }).catch((e: unknown) => e);
+    expect(asked).toBe(5);
+    expect((error as Error).message).toBe("The pull stopped after 5 pages, and the server says there are more changes (cursor 5). Run `dropitx vault pull` again to bring the rest.");
+    expect(state().cursor).toBe(5);
+    // Without a limit given, it is 10,000 pages.
+    expect(PULL_MAX_PAGES).toBe(10_000);
   });
 
   it.skipIf(asRoot)("a state file that cannot be read stops the pull before any request: nothing is written, and the staged write is still in the outbox", async () => {

@@ -126,6 +126,19 @@ describe("vault create", () => {
 });
 
 describe("vault pull", () => {
+  it("a server whose cursor does not move: the pull makes one request and stops with exit 1, and says to run pull again", async () => {
+    let asked = 0;
+    api.setOverride((req) => {
+      if (!req.path.endsWith("/changes")) return undefined;
+      asked += 1;
+      return { status: 200, json: { items: [], cursor: 0, has_more: asked < 200 } };
+    });
+    const pulled = await withKey(["pull", VAULT_1]);
+    expect([pulled.code, asked]).toEqual([1, 1]);
+    expect(pulled.err).toContain("Error: The server says there are more changes but its cursor does not move (after 0 it answers 0). The pull stopped after that page. Run `dropitx vault pull` again.");
+    expect(pulled.io.hiddenQuestions).toEqual([]);
+  });
+
   it.skipIf(asRoot)("a vault whose local state cannot be read: pull and push stop with exit 1, name the file, make no request, and the staged note is still sent once the file can be read", async () => {
     await stageOffline(itemId(5), 0, note("a.md"));
     const file = join(env.home(), ".dropitx", "vaults", VAULT_1, "state.json");

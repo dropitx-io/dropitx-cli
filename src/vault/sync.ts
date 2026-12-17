@@ -72,9 +72,14 @@ export interface PullResult {
   repaired: Repaired[];
 }
 
+/** The most pages one pull reads. A pull that reaches it stops and says to run `pull` again, so a server that keeps answering "more" never keeps a pull for good. */
+export const PULL_MAX_PAGES = 10_000;
+
 export interface SyncClock {
   /** The time of a pull or of a staged write. Default: the system clock. */
   now?: () => Date;
+  /** The most pages one pull reads. Default: PULL_MAX_PAGES. */
+  maxPages?: number;
 }
 
 /**
@@ -98,16 +103,25 @@ export async function pullVault(vaultId: string, proc: ProcessView, opts: SyncCl
 /** Pulls into a cache whose folder the caller has locked. Needs no account key. At each pull, a trash entry older than 30 days is deleted. */
 export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Promise<PullResult> {
   const now = opts.now ?? (() => new Date());
+  const maxPages = opts.maxPages ?? PULL_MAX_PAGES;
   const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0, restores: 0, repaired: [] };
   let state = cache.state();
   let since = state.cursor;
-  for (;;) {
+  for (let pages = 1; ; pages += 1) {
     const page = await getChanges(cache.vaultId, since, PAGE_LIMIT);
     for (const change of page.items) applyChange(cache, change, result);
+    // A page that says there is more must move the cursor forward: on one that does not, asking again would
+    // fetch the same page forever. The items of the page are kept (the cache takes each change by its seq); the cursor stays.
+    if (page.has_more && page.cursor <= since) {
+      throw new VaultClientError(`The server says there are more changes but its cursor does not move (after ${since} it answers ${page.cursor}). The pull stopped after that page. Run \`dropitx vault pull\` again.`, "bad_answer");
+    }
     state = { ...state, cursor: page.cursor, pulled_at: now().toISOString() };
     cache.saveState(state);
     result.cursor = page.cursor;
     if (!page.has_more) break;
+    if (pages >= maxPages) {
+      throw new Error(`The pull stopped after ${maxPages} pages, and the server says there are more changes (cursor ${page.cursor}). Run \`dropitx vault pull\` again to bring the rest.`);
+    }
     since = page.cursor;
   }
   purgeTrash(cache, now());
