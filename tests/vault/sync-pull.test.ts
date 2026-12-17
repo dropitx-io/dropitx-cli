@@ -254,20 +254,26 @@ describe("the outbox after a pull", () => {
 
 describe("pullVault", () => {
   const me = { pid: process.pid, alive: () => true };
+  /** The files of the lock in the vault's folder: one while a job of this process holds it, none when it is done. */
+  const lockFiles = (): string[] => readdirSync(vaultDir(VAULT_1)).filter((name) => name.startsWith("lock."));
 
   it("runs under the lock of the vault folder and releases it", async () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     expect(counts(await pullVault(VAULT_1, me))).toEqual([1, 0, 0, 1, 0]);
-    expect(existsSync(join(vaultDir(VAULT_1), "lock"))).toBe(false);
+    expect(lockFiles()).toEqual([]);
   });
 
   it("a lock held by a live process stops the pull before any request, with the pid and the lock file", async () => {
     mkdirSync(vaultDir(VAULT_1), { recursive: true });
     const { writeFileSync } = await import("node:fs");
-    writeFileSync(join(vaultDir(VAULT_1), "lock"), JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
+    const held = join(vaultDir(VAULT_1), "lock.other");
+    writeFileSync(held, JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
     const error = await pullVault(VAULT_1, { pid: process.pid, alive: (pid) => pid === 4242 }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(LockHeldError);
     expect((error as LockHeldError).pid).toBe(4242);
+    expect((error as LockHeldError).lockFile).toBe(held);
+    // The refused pull leaves the other's file alone, and none of its own.
+    expect(lockFiles()).toEqual(["lock.other"]);
     expect(api.state.log).toEqual([]);
   });
 
@@ -278,12 +284,12 @@ describe("pullVault", () => {
     const one = pullVault(VAULT_1, me);
     // The request is held once the override has it.
     while (gate.release === null) await new Promise((resolve) => setTimeout(resolve, 2));
-    expect(existsSync(join(vaultDir(VAULT_1), "lock"))).toBe(true);
+    expect(lockFiles()).toHaveLength(1);
     const two = await pullVault(VAULT_1, me).catch((e: unknown) => e);
     expect(two).toBeInstanceOf(LockHeldError);
     expect((two as LockHeldError).sameProcess).toBe(true);
     gate.release();
     await one;
-    expect(existsSync(join(vaultDir(VAULT_1), "lock"))).toBe(false);
+    expect(lockFiles()).toEqual([]);
   });
 });

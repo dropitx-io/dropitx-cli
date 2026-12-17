@@ -1,8 +1,9 @@
 /**
  * The lock of a vault folder (src/vault/lock.ts): one process syncs a vault at a time.
- * A lock made with O_EXCL holds the owner's pid and the start time; a live owner refuses
- * the next one, a dead one is taken over, and the lock is released after a failure too.
- * Two real processes must never both be inside on one stale lock.
+ * A process writes a file of its own into the folder, naming its pid and the time it
+ * started, and is inside only when a second look shows no other live file. A live owner
+ * refuses the next one, the file of a dead one is removed by whoever meets it, and the lock
+ * is released after a failure too. Rounds of real processes must never leave two inside.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -18,21 +19,31 @@ const DEAD = 777;
 /** This process is 1000; of the others only 4242 is running. */
 const proc: ProcessView = { pid: 1000, alive: (pid) => pid === LIVE };
 const dir = () => join(env.home(), "vault");
-const lockFile = () => join(dir(), "lock");
+/** The files of the lock in the folder; none when the folder is gone, as after a run that made it for the lock alone. */
+const lockFiles = (): string[] => (existsSync(dir()) ? readdirSync(dir()).filter((name) => name.startsWith("lock.")) : []);
 const old = new Date("2026-12-17T10:00:00Z");
+const lockOf = (pid: number): string => JSON.stringify({ pid, started_at: old.toISOString() });
+/** Puts the file of another process into the folder. */
+const plant = (name: string, text: string): string => {
+  mkdirSync(dir(), { recursive: true });
+  const file = join(dir(), name);
+  writeFileSync(file, text);
+  return file;
+};
 
 describe("withLock", () => {
-  it("holds the lock file while the work runs, with the pid and the start time, and releases it after", async () => {
+  it("holds a file of its own while the work runs, with the pid and the start time, and removes it after", async () => {
     let seen: unknown;
     const result = await withLock(dir(), proc, async () => {
-      seen = JSON.parse(readFileSync(lockFile(), "utf8"));
+      expect(lockFiles()).toHaveLength(1);
+      seen = JSON.parse(readFileSync(join(dir(), lockFiles()[0]!), "utf8"));
       return "done";
     });
     expect(result).toBe("done");
     expect(Object.keys(seen as object)).toEqual(["pid", "started_at"]);
     expect(seen).toMatchObject({ pid: 1000 });
     expect(Number.isNaN(Date.parse((seen as { started_at: string }).started_at))).toBe(false);
-    expect(existsSync(lockFile())).toBe(false);
+    expect(lockFiles()).toEqual([]);
   });
 
   it("releases the lock when the work fails, and the failure is the caller's", async () => {
@@ -41,12 +52,11 @@ describe("withLock", () => {
         throw new Error("the work failed");
       }),
     ).rejects.toThrow("the work failed");
-    expect(existsSync(lockFile())).toBe(false);
+    expect(lockFiles()).toEqual([]);
   });
 
-  it("a lock held by a live process refuses the work, and says which pid holds it and where the lock file is", async () => {
-    mkdirSync(dir(), { recursive: true });
-    writeFileSync(lockFile(), JSON.stringify({ pid: LIVE, started_at: old.toISOString() }));
+  it("a lock held by a live process refuses the work, and says which pid holds it and where its lock file is", async () => {
+    const other = plant("lock.other", lockOf(LIVE));
     let ran = false;
     const error = await withLock(dir(), proc, async () => {
       ran = true;
@@ -54,55 +64,55 @@ describe("withLock", () => {
     expect(error).toBeInstanceOf(LockHeldError);
     expect((error as LockHeldError).pid).toBe(LIVE);
     expect((error as LockHeldError).message).toContain(`pid ${LIVE}`);
-    expect((error as LockHeldError).message).toContain(lockFile());
+    expect((error as LockHeldError).message).toContain(other);
     expect(ran).toBe(false);
-    // And the other process's lock is still there for it to release.
-    expect(readFileSync(lockFile(), "utf8")).toContain(String(LIVE));
+    // And the other process's lock is still there for it to release, alone.
+    expect(lockFiles()).toEqual(["lock.other"]);
   });
 
-  it("a lock of a dead process is taken over, and released after", async () => {
-    mkdirSync(dir(), { recursive: true });
-    writeFileSync(lockFile(), JSON.stringify({ pid: DEAD, started_at: old.toISOString() }));
+  it("the file of a dead process is removed by the next one, which is inside: the lock is taken over, and released after", async () => {
+    plant("lock.dead", lockOf(DEAD));
     const result = await withLock(dir(), proc, async () => {
-      expect(JSON.parse(readFileSync(lockFile(), "utf8"))).toMatchObject({ pid: 1000 });
+      // Only this process's own file is left: the dead one's is gone.
+      expect(lockFiles().map((name) => JSON.parse(readFileSync(join(dir(), name), "utf8")).pid)).toEqual([1000]);
       return 1;
     });
     expect(result).toBe(1);
-    expect(existsSync(lockFile())).toBe(false);
+    expect(lockFiles()).toEqual([]);
   });
 
-  it("a lock that names this process's own id is taken over: a dead process can have had the id", async () => {
-    mkdirSync(dir(), { recursive: true });
-    writeFileSync(lockFile(), JSON.stringify({ pid: 1000, started_at: old.toISOString() }));
+  it("a file that names this process's own id is that of a dead process which had the id: it is removed too", async () => {
+    plant("lock.own", lockOf(1000));
     await expect(withLock(dir(), proc, async () => "took over")).resolves.toBe("took over");
+    expect(lockFiles()).toEqual([]);
   });
 
-  it("a lock file that cannot be read is left alone while it is new, and taken over once it is old", async () => {
-    mkdirSync(dir(), { recursive: true });
-    writeFileSync(lockFile(), "");
+  it("a file that names no owner is left alone while it is new, and removed once it is old", async () => {
+    plant("lock.unknown", "");
     const fresh = await withLock(dir(), proc, async () => "ran").catch((e: unknown) => e);
     expect(fresh).toBeInstanceOf(LockHeldError);
     expect((fresh as LockHeldError).pid).toBeNull();
     expect((fresh as LockHeldError).message).not.toContain("pid");
 
-    utimesSync(lockFile(), old, old);
+    utimesSync(join(dir(), "lock.unknown"), old, old);
     await expect(withLock(dir(), proc, async () => "ran")).resolves.toBe("ran");
+    expect(lockFiles()).toEqual([]);
   });
 
-  it("a lock file that is not JSON is treated the same way", async () => {
-    mkdirSync(dir(), { recursive: true });
-    writeFileSync(lockFile(), "{pid:");
+  it("a file that is not JSON is treated the same way", async () => {
+    plant("lock.broken", "{pid:");
     await expect(withLock(dir(), proc, async () => "ran")).rejects.toBeInstanceOf(LockHeldError);
-    utimesSync(lockFile(), old, old);
+    utimesSync(join(dir(), "lock.broken"), old, old);
     await expect(withLock(dir(), proc, async () => "ran")).resolves.toBe("ran");
   });
 
   it("two jobs of this process on one vault: the second is refused while the first holds the lock", async () => {
     let release: () => void = () => {};
     const first = withLock(dir(), proc, () => new Promise<void>((resolve) => (release = resolve)));
-    while (!existsSync(lockFile())) await new Promise((resolve) => setTimeout(resolve, 2));
+    while (lockFiles().length === 0) await new Promise((resolve) => setTimeout(resolve, 2));
     const second = await withLock(dir(), proc, async () => "second ran").catch((e: unknown) => e);
     expect(second).toBeInstanceOf(LockHeldError);
+    expect((second as LockHeldError).sameProcess).toBe(true);
     release();
     await first;
     await expect(withLock(dir(), proc, async () => "second ran")).resolves.toBe("second ran");
@@ -110,32 +120,34 @@ describe("withLock", () => {
 
   it("the lock file is 0600, in a folder that is 0700", async () => {
     await withLock(dir(), proc, async () => {
-      expect(statSync(lockFile()).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dir(), lockFiles()[0]!)).mode & 0o777).toBe(0o600);
       expect(statSync(dir()).mode & 0o777).toBe(0o700);
     });
   });
 
-  it("releases only the lock this process made: a lock file another process put in its place stays", async () => {
-    await withLock(
-      dir(),
-      proc,
-      async () => {
-        // Another process took the lock from this one while it worked (a takeover that should not have happened): its file is not ours to remove.
-        writeFileSync(lockFile(), JSON.stringify({ pid: LIVE, started_at: old.toISOString() }));
-      },
-    );
-    expect(existsSync(lockFile()), "the other process's lock file was removed").toBe(true);
-    expect(JSON.parse(readFileSync(lockFile(), "utf8"))).toEqual({ pid: LIVE, started_at: old.toISOString() });
+  it("removes only its own file: a file another process put in the folder while it worked stays, as it was", async () => {
+    await withLock(dir(), proc, async () => {
+      plant("lock.theirs", lockOf(LIVE));
+    });
+    expect(lockFiles()).toEqual(["lock.theirs"]);
+    expect(readFileSync(join(dir(), "lock.theirs"), "utf8")).toBe(lockOf(LIVE));
+  });
+
+  it("a file that a dead process left half made is removed once it is old; a new one is left alone", async () => {
+    const temp = plant("lock.half.tmp", "");
+    utimesSync(temp, old, old);
+    await withLock(dir(), proc, async () => "ran");
+    expect(existsSync(temp)).toBe(false);
   });
 });
 
 /**
- * Two real processes and one stale lock. Each round compiles nothing new: the lock module
- * is compiled once into a folder outside the working tree, and each contender is a real
+ * Two real processes and one folder. Each round compiles nothing new: the lock module is
+ * compiled once into a folder outside the working tree, and each contender is a real
  * `node` process that waits for a start signal, takes the lock or is refused, holds it a
  * moment, and writes what happened.
  */
-describe("two real processes and one stale lock", () => {
+describe("two real processes", () => {
   const ROUNDS = 24;
   let folder = "";
   /** What the contenders wrote to stderr: nothing, when all goes well. */
@@ -177,13 +189,15 @@ describe("two real processes and one stale lock", () => {
     rmSync(folder, { recursive: true, force: true });
   });
 
-  it(`in ${ROUNDS} rounds started together, exactly one process ends inside each time, and no stale file is left`, async () => {
-    /** A pid no process has: every contender sees the lock's owner as dead. */
-    const stalePid = "999999";
+  /** A pid no process has: every contender sees the stale lock's owner as dead. */
+  const stalePid = "999999";
+
+  /** Runs the rounds, under `label`, on folders prepared by `prepare`. */
+  const roundsOn = async (label: string, prepare: (base: string) => void): Promise<void> => {
     const rounds = Array.from({ length: ROUNDS }, (_, round) => {
-      const base = join(folder, `round-${round}`);
+      const base = join(folder, `${label}-${round}`);
       mkdirSync(base);
-      writeFileSync(join(base, "lock"), JSON.stringify({ pid: Number(stalePid), started_at: old.toISOString() }));
+      prepare(base);
       return { base, outcomes: ["a", "b"].map((name) => ({ go: join(base, `go-${name}`), ready: join(base, `ready-${name}`), result: join(base, `result-${name}`) })) };
     });
     const children = rounds.flatMap((round) =>
@@ -192,7 +206,7 @@ describe("two real processes and one stale lock", () => {
     noise = "";
     for (const child of children) child.stderr.on("data", (chunk: Buffer) => (noise += chunk.toString("utf8")));
     try {
-      // Every contender is up before any starts, so each pair hits the stale lock together.
+      // Every contender is up before any starts, so each pair hits the folder together.
       await waitFor(() => rounds.every((round) => round.outcomes.every((files) => existsSync(files.ready))));
       for (const round of rounds) for (const files of round.outcomes) writeFileSync(files.go, "go");
       await waitFor(() => rounds.every((round) => round.outcomes.every((files) => existsSync(files.result))));
@@ -204,8 +218,16 @@ describe("two real processes and one stale lock", () => {
       const outcomes = round.outcomes.map((files) => readFileSync(files.result, "utf8"));
       expect(outcomes.filter((outcome) => outcome === "inside"), round.base).toHaveLength(1);
       expect(outcomes.filter((outcome) => outcome === "refused"), round.base).toHaveLength(1);
-      // Nothing is left: no lock, and no file of a stale lock that was taken.
+      // Nothing is left: neither a lock nor the file of a stale one.
       expect(readdirSync(round.base).filter((name) => name.startsWith("lock"))).toEqual([]);
     }
+  };
+
+  it(`on one stale lock, in ${ROUNDS} rounds started together, exactly one process ends inside each time, and no file is left`, async () => {
+    await roundsOn("stale", (base) => writeFileSync(join(base, "lock.stale"), JSON.stringify({ pid: Number(stalePid), started_at: old.toISOString() })));
+  }, 60_000);
+
+  it(`on a free folder, in ${ROUNDS} rounds started together, exactly one process ends inside each time, and no file is left`, async () => {
+    await roundsOn("free", () => undefined);
   }, 60_000);
 });

@@ -4,7 +4,7 @@
  * server's item, and the local text becomes a conflict copy. The six cases of the
  * conflict path, the five limit answers, and the one retry after a 429.
  */
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
@@ -190,11 +190,12 @@ describe("push", () => {
       const me = { pid: process.pid, alive: () => true };
       const result = await pushVault(VAULT_1, me, deps());
       expect(result.pushed).toHaveLength(1);
-      expect(existsSync(join(vaultDir(VAULT_1), "lock"))).toBe(false);
+      expect(readdirSync(vaultDir(VAULT_1)).filter((name) => name.startsWith("lock."))).toEqual([]);
       await stage(note("two.md"), itemId(2), 0);
       mkdirSync(vaultDir(VAULT_1), { recursive: true });
-      writeFileSync(join(vaultDir(VAULT_1), "lock"), JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
+      writeFileSync(join(vaultDir(VAULT_1), "lock.other"), JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
       await expect(pushVault(VAULT_1, { pid: process.pid, alive: (pid) => pid === 4242 }, deps())).rejects.toBeInstanceOf(LockHeldError);
+      expect(readdirSync(vaultDir(VAULT_1)).filter((name) => name.startsWith("lock."))).toEqual(["lock.other"]);
     } finally {
       await stop();
     }

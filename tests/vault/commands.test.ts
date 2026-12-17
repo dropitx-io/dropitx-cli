@@ -249,11 +249,12 @@ describe("vault pull", () => {
   it("a lock held by a live process stops it with exit 1, the pid and where the lock file is", async () => {
     const dir = join(env.home(), ".dropitx", "vaults", VAULT_1);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "lock"), JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
+    const held = join(dir, "lock.other");
+    writeFileSync(held, JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
     const io = await fakeIO();
     io.alive = (pid) => pid === 4242;
     expect(await run(["vault", "pull"], io)).toBe(1);
-    expect(errors(io)[0]).toBe("Error: Another process (pid 4242) is using that vault. Lock file: " + join(dir, "lock"));
+    expect(errors(io)[0]).toBe("Error: Another process (pid 4242) is using that vault. Lock file: " + held);
     // The vault was looked up (one read); the pull itself never started.
     expect(api.state.log.map((request) => request.path)).toEqual(["/api/vaults"]);
   });
