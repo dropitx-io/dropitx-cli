@@ -231,7 +231,7 @@ ${helpers.notice}
   server.registerTool(
     "vault_write",
     {
-      description: `Write one note of an encrypted vault. The note is sealed on this machine and sent with the revision it is based on, so it never overwrites a change made elsewhere: on a conflict the server's note stays and this text is saved as a conflict copy. A note that was deleted on another device is put back by an edit made here.
+      description: `Write one note of an encrypted vault. The note is sealed on this machine and sent with the revision it is based on, so it never overwrites a change made elsewhere: a change on other lines is merged with this one, and on the same lines the server's note stays and this text is saved as a conflict copy. A note that was deleted on another device is put back by an edit made here.
 
     Args:
         vault: Optional vault id or exact name. Left out when the account has one vault.
@@ -246,7 +246,8 @@ ${helpers.notice}
 
     Returns:
         Dict with path, item_id, revision and pushed. When the write put a deleted note
-        back, restored_after_delete is true. When pushed is false, error says
+        back, restored_after_delete is true; when it merged a change made on another
+        device, merged is true. When pushed is false, error says
         why and holds a sentence: a conflict also has conflict true,
         conflict_copy_path (where this text is now) and current_revision (the server's);
         a note the server refused is kept on this machine for \`dropitx vault push\`.
@@ -327,7 +328,8 @@ ${helpers.notice}
         if (pushed.sameText > 0) {
           return { ...facts, conflict: false, current_revision: revisionOf(now), error: "The server already has this text: nothing was sent." };
         }
-        return { path, item_id: plan.id, revision: pushed.pushed[0]?.revision ?? baseRevision, pushed: true, ...(pushed.restored.length > 0 ? { restored_after_delete: true } : {}) };
+        const revision = pushed.pushed[0]?.revision ?? baseRevision;
+        return { path, item_id: plan.id, revision, pushed: true, ...(pushed.restored.length > 0 ? { restored_after_delete: true } : {}), ...(pushed.merged.length > 0 ? { merged: true } : {}) };
       }),
   );
 

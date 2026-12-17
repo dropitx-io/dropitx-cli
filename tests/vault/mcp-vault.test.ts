@@ -274,6 +274,18 @@ describe("vault_write", () => {
     expect(described).toContain("restored_after_delete");
   });
 
+  it("a change on another device on other lines is merged into one note, and the result says merged", async () => {
+    // (The helper ends a body with a newline of its own, so the body does not.)
+    await api.seal(VAULT_1, note("a.md", "one\ntwo\nthree"), { id: itemId(1) });
+    await call("vault_read", { path: "a.md" });
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\nTHREE\n");
+    const result = parsed(await call("vault_write", { path: "a.md", body: "ONE\ntwo\nthree\n", expected_revision: 1 }));
+    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, merged: true });
+    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 3\n---\nONE\ntwo\nTHREE\n");
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(1);
+    expect((await client.listTools()).tools.find((tool) => tool.name === "vault_write")!.description).toContain("merged");
+  });
+
   it("the same text on both sides sends nothing and copies nothing; the save count each save writes does not count", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await call("vault_read", { path: "a.md" });

@@ -5,8 +5,9 @@
  * The key and the plain text never leave the machine: a push sends sealed containers,
  * and the cache on disk holds ciphertext only. A write is staged in the outbox before it
  * is sent, so a failed push never loses text; a write based on an old revision never
- * overwrites the server's item, and the local text becomes a conflict copy. An edit of a
- * note that was deleted on another device puts the note back.
+ * overwrites the server's item. When the two changed different lines they are merged; when
+ * they changed the same line, the local text becomes a conflict copy. An edit of a note
+ * that was deleted on another device puts the note back.
  *
  * The passphrase comes as it does for every command: `--key-stdin`, then
  * `DROPITX_PASSPHRASE`, then the hidden prompt. A command asks for it only at the moment
@@ -189,6 +190,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       line(`The note was deleted on another device; your edit brings it back: ${safe(path)} (item ${back.id}, revision ${back.revision}).`);
       return;
     }
+    const merged = result.merged[0];
+    if (merged) {
+      line(`The note changed on another device too; both changes were saved as revision ${merged.revision}.`);
+      return;
+    }
     if (result.sameText > 0) {
       line("The server already has this text: nothing was sent.");
       return;
@@ -263,7 +269,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
 
   vault
     .command("push")
-    .description("Send the writes waiting on this machine. A note that changed on the server is kept there, and the local text becomes a conflict copy. An edit of a note that was deleted on another device puts the note back.")
+    .description("Send the writes waiting on this machine. A note that changed on other lines on the server is merged with the local edit; one that changed on the same lines is kept there, and the local text becomes a conflict copy. An edit of a note that was deleted on another device puts the note back.")
     .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
     .option("--key-stdin", KEY_STDIN)
     .action(async (wanted: string | undefined, flags: KeyFlags) => {
@@ -273,9 +279,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         // With a passphrase given without a prompt, what the pull brought is checked before anything is sent.
         const result = await orFail(() => pushVault(target, proc, { unlock: () => key.get(), keyAtHand: keyGiven(flags) }));
         for (const copy of result.conflictCopies) line(`Conflict copy: ${safe(copy.path)} (item ${copy.id}).`);
-        // A push-back is said once, by its sentence below.
+        for (const merged of result.merged) {
+          line(`The note ${merged.path === null ? `of item ${merged.id}` : safe(merged.path)} changed on another device too; both changes were saved as revision ${merged.revision}.`);
+        }
+        // A push-back is said once, by its sentence below, and a merge by its line above.
         for (const pushed of result.pushed) {
-          if (result.repaired.some((back) => back.id === pushed.id)) continue;
+          if (result.repaired.some((back) => back.id === pushed.id) || result.merged.some((merged) => merged.id === pushed.id)) continue;
           line(
             result.restored.some((back) => back.id === pushed.id)
               ? `Restored item ${pushed.id} (revision ${pushed.revision}): it was deleted on another device, and an edit made here brings it back.`
@@ -328,11 +337,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         });
         const conflicts = state.state.outbox.filter((entry) => entry.state === "conflict").length;
         const restores = state.state.outbox.filter((entry) => entry.state === "restore").length;
+        const kept = state.state.outbox.filter((entry) => entry.state === "kept").length;
         line(`Vault ${target}`);
         line(`Cursor: ${state.state.cursor}`);
         line(`Last pull: ${state.state.pulled_at ?? "never"}`);
         line(`Notes: ${state.live} live, ${state.deleted} deleted, ${state.trashed} in the trash`);
-        line(`Local changes: ${state.state.outbox.length - conflicts - restores} waiting, ${conflicts} in conflict, ${restores} to restore`);
+        line(`Local changes: ${state.state.outbox.length - conflicts - restores - kept} waiting, ${conflicts} in conflict, ${restores} to restore${kept > 0 ? `, ${kept} kept, not pushed` : ""}`);
         if (state.bad.size > 0) {
           const back = Object.values(state.state.repaired).filter((hashes) => hashes.length > 0).length;
           line(`${state.bad.size === 1 ? "1 note has" : `${state.bad.size} notes have`} a bad or older version on the server; ${back === 0 ? "none" : back} pushed back.`);

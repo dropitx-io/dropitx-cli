@@ -4,7 +4,7 @@
  * server's item, and the local text becomes a conflict copy. The six cases of the
  * conflict path, the five limit answers, and the one retry after a 429.
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
@@ -14,7 +14,7 @@ import { LockHeldError } from "../../src/vault/lock.js";
 import { buildIndex } from "../../src/vault/index.js";
 import { planSave } from "../../src/vault/service.js";
 import { createVault, KEPT_NOTE_SENTENCE, type VaultClientError } from "../../src/vault/client.js";
-import { pullUnlocked, pushUnlocked, pushVault, stageWrite, verifyUnlocked, type PushDependencies, type PushResult } from "../../src/vault/sync.js";
+import { openEntry, pullUnlocked, pushUnlocked, pushVault, stageWrite, verifyUnlocked, type PushDependencies, type PushResult } from "../../src/vault/sync.js";
 import { type FakeApi, type FakeVaultItem, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -671,6 +671,224 @@ describe("the limit answers", () => {
       expect(error.kind).toBe("vault_limit");
       expect(error.message).toBe("The account has 1 of 1 vaults, so no new vault was created.");
       expect(api.state.vaults.size).toBe(1);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("the merge before a conflict copy", () => {
+  const BASE = note("a.md", "one\ntwo\nthree\n");
+  /** A note pulled and checked, edited here, and then changed on another device. */
+  async function diverged(theirs: string): Promise<VaultCache> {
+    await api.seal(VAULT_1, BASE, { id: itemId(1) });
+    const local = await pulled();
+    await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "ONE\ntwo\nthree\n") });
+    await api.replace(VAULT_1, itemId(1), theirs);
+    return local;
+  }
+
+  it("(m) an entry keeps the version its edit started from: the accepted one at the revision it is based on", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, BASE, { id: itemId(1) });
+      const local = await pulled();
+      const entry = await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "ONE\ntwo\nthree\n") });
+      const accepted = local.accepted(itemId(1))!;
+      expect(entry).toMatchObject({ base_blob: accepted.blob, base_dek_wrapped: accepted.dek_wrapped });
+      expect(local.state().outbox[0]).toMatchObject({ base_blob: accepted.blob });
+      // A new note has no base, nor has an edit based on a revision that is not the accepted one.
+      expect(await stageWrite(local, account, { id: itemId(7), baseRevision: 0, content: note("new.md") })).not.toHaveProperty("base_blob");
+      expect(await stageWrite(local, account, { id: itemId(1), baseRevision: 5, content: note("a.md", "ONE\ntwo\nthree\n") })).not.toHaveProperty("base_blob");
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(m) changes on different lines are one note: sent on the server's revision, with the higher count plus one, and the result says merged", async () => {
+    await start();
+    try {
+      const local = await diverged(note("a.md", "one\ntwo\nTHREE\n"));
+      const result = await pushUnlocked(local, deps());
+      expect(result.merged).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
+      expect(result.conflictCopies).toEqual([]);
+      expect(result.pushed).toEqual([{ id: itemId(1), revision: 3 }]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "ONE\ntwo\nTHREE\n", 3));
+      // One PUT, on the revision the server is at.
+      expect(pushes()).toEqual(["2"]);
+      expect(local.state().outbox).toEqual([]);
+      expect(local.state().counts).toEqual({ [itemId(1)]: 3 });
+      expect(liveIds()).toEqual([itemId(1)]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(m) the same line changed differently is not merged: a conflict copy, as before", async () => {
+    await start();
+    try {
+      // The other device changes the line this machine changed.
+      const local = await diverged(note("a.md", "1\ntwo\nthree\n"));
+      const result = await pushUnlocked(local, deps());
+      expect(result.merged).toEqual([]);
+      expect(result.conflictCopies).toHaveLength(1);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "1\ntwo\nthree\n", 2));
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(m) an entry without a base is not merged: a conflict copy, as before", async () => {
+    await start();
+    try {
+      const local = await diverged(note("a.md", "one\ntwo\nTHREE\n"));
+      const held = local.state();
+      const { base_blob: _blob, base_dek_wrapped: _dek, ...bare } = held.outbox[0]!;
+      local.saveState({ ...held, outbox: [bare] });
+      const result = await pushUnlocked(local, deps());
+      expect(result.merged).toEqual([]);
+      expect(result.conflictCopies).toHaveLength(1);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "one\ntwo\nTHREE\n", 2));
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(m) a 409 on the merged push: the note is merged once more against the new version", async () => {
+    await start();
+    try {
+      const local = await diverged(note("a.md", "one\ntwo\nTHREE\n"));
+      // After this machine's pull, another device adds a line at the end.
+      onFirstPut(async () => {
+        await api.replace(VAULT_1, itemId(1), note("a.md", "one\ntwo\nTHREE\nfour\n"));
+      });
+      const result = await pushUnlocked(local, deps());
+      expect(result.failure).toBeUndefined();
+      expect(result.merged).toEqual([{ id: itemId(1), path: "a.md", revision: 4 }]);
+      expect(result.conflictCopies).toEqual([]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "ONE\ntwo\nTHREE\nfour\n", 4));
+      expect(pushes()).toEqual(["2", "3"]);
+      expect(local.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(m) a third change while it is being merged: the push stops, keeps the entry, and says the note changed again", async () => {
+    await start();
+    try {
+      const local = await diverged(note("a.md", "one\ntwo\nTHREE\n"));
+      let changes = 0;
+      api.setOverride(async (request) => {
+        if (request.method === "PUT" && request.path.endsWith(itemId(1)) && changes < 2) {
+          changes += 1;
+          await api.replace(VAULT_1, itemId(1), note("a.md", `one\ntwo\nTHREE\n${Array(changes).fill("extra").join("\n")}`));
+        }
+        return undefined;
+      });
+      const result = await pushUnlocked(local, deps());
+      expect(result.failure).toBe(`The note changed again on the server while it was being merged; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`);
+      expect(result.merged).toEqual([]);
+      expect(result.conflictCopies).toEqual([]);
+      expect(result.waiting).toBe(1);
+      // Two merges, two pushes: the third change is one too many for one push.
+      expect(pushes()).toEqual(["2", "3"]);
+      // The entry holds the second merge, based on the version that merge started from.
+      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "conflict", base_revision: 3, save_count: 4 })]);
+      expect((await openEntry(local.state().outbox[0]!, account)).body).toBe("ONE\ntwo\nTHREE\nextra\n");
+      // A later push finishes it.
+      const later = await pushUnlocked(local, deps());
+      expect(later.failure).toBeUndefined();
+      expect(later.merged).toEqual([{ id: itemId(1), path: "a.md", revision: 5 }]);
+      expect(await serverText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 5\n---\nONE\ntwo\nTHREE\nextra\nextra\n");
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(m) a second merge that cannot be made: the push stops and keeps the entry, since a merge was already made", async () => {
+    await start();
+    try {
+      const local = await diverged(note("a.md", "one\ntwo\nTHREE\n"));
+      // The other device then changes the line this machine changed.
+      onFirstPut(async () => {
+        await api.replace(VAULT_1, itemId(1), note("a.md", "one\ntwo\nTHREE\n").replace("one\n", "1\n"));
+      });
+      const result = await pushUnlocked(local, deps());
+      expect(result.failure).toContain("changed again on the server while it was being merged");
+      expect(result.conflictCopies).toEqual([]);
+      expect(result.waiting).toBe(1);
+      expect(liveIds()).toEqual([itemId(1)]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(i) a conflict copy is made once: when its create gets a 409 for another text, the copy is kept on this machine and never pushed again", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
+      // Another device holds the item id the copy gets: the create of the copy is a 409, with that other note.
+      api.setOverride(async (request) => {
+        if (request.method !== "PUT" || request.path.endsWith(itemId(1))) return undefined;
+        await api.seal(VAULT_1, note("elsewhere.md", "Someone else's note."), { id: request.path.split("/").at(-1)! });
+        return undefined;
+      });
+      const result = await pushUnlocked(local, deps());
+      expect(result.failure).toContain("kept on this machine");
+      expect(result.conflictCopies).toEqual([]);
+      expect(result.kept).toHaveLength(1);
+      const kept = local.state().outbox[0]!;
+      expect(kept).toMatchObject({ state: "kept", base_revision: 0 });
+      expect(kept.id).not.toBe(itemId(1));
+      expect(liveIds().sort()).toEqual([itemId(1), kept.id].sort());
+      expect(await serverText(kept.id)).toBe(note("elsewhere.md", "Someone else's note."));
+      // A later push sends nothing for it.
+      api.setOverride(() => undefined);
+      const later = await pushUnlocked(local, deps());
+      expect(later.failure).toBeUndefined();
+      expect(later.pushed).toEqual([]);
+      expect(later.conflictCopies).toEqual([]);
+      expect(local.state().outbox).toEqual([kept]);
+      expect(pushes()).toEqual(["0"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(i) a copy whose push went through but whose answer was lost: the next push adopts the item on the server and keeps nothing else", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
+      const first = await pushUnlocked(local, deps());
+      const copyId = first.conflictCopies[0]!.id;
+      // The same local state as on a machine that holds the copy in its outbox and does not know the item yet.
+      const onServer = serverItem(copyId)!;
+      unlinkSync(join(vaultDir(VAULT_1), "items", `${copyId}.json`));
+      unlinkSync(join(vaultDir(VAULT_1), "accepted", `${copyId}.json`));
+      // The change log was read up to the copy's creation, so the pull brings nothing.
+      local.saveState({
+        ...local.state(),
+        cursor: api.state.vaults.get(VAULT_1)!.cursor,
+        counts: { [itemId(1)]: 2 },
+        outbox: [{ id: copyId, base_revision: 0, dek_wrapped: onServer.dekWrapped!, blob: onServer.container!.toString("base64"), sealed_at: NOW.toISOString(), state: "pending", save_count: 1 }],
+      });
+      // The create is a 409 that carries the item, and it holds the same text: nothing is copied again.
+      const again = await pushUnlocked(local, deps());
+      expect(again.failure).toBeUndefined();
+      expect(again.sameText).toBe(1);
+      expect(again.conflictCopies).toEqual([]);
+      expect(again.kept).toEqual([]);
+      expect(local.state().outbox).toEqual([]);
+      expect(local.accepted(copyId)).toMatchObject({ revision: 1 });
+      expect(pushes()).toEqual(["0", "0"]);
+      expect(liveIds().sort()).toEqual([itemId(1), copyId].sort());
     } finally {
       await stop();
     }

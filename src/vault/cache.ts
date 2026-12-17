@@ -63,9 +63,11 @@ export interface PendingChange {
   /**
    * `pending`: to send as it is. `restore`: the note was deleted on another device, and
    * sending the text on the tombstone's revision puts it back under its own id. `conflict`: the server
-   * has another live version, and the push settles the two (a conflict copy of the local text).
+   * has another live version, and the push settles the two (a merge, or a conflict copy of the local
+   * text). `kept`: a conflict copy whose create the server refused because another note is under that
+   * id; it stays on this machine and is never sent.
    */
-  state: "pending" | "conflict" | "restore";
+  state: "pending" | "conflict" | "restore" | "kept";
   /** The save count of the sealed version as its front matter has it, null when it has none. Read when the entry is staged, so a push records the count without a key. */
   save_count: number | null;
   /**
@@ -73,6 +75,12 @@ export interface PendingChange {
    * back over them, and each is answered once.
    */
   answers?: string[];
+  /**
+   * The version the edit started from, when that is the accepted one at staging: it is the base
+   * of a merge with what the server holds now. Sealed, like the entry.
+   */
+  base_blob?: string;
+  base_dek_wrapped?: string;
 }
 
 export interface VaultState {
@@ -134,12 +142,19 @@ function toPendingChange(raw: unknown): PendingChange {
   if (!isObject(raw) || !isText(raw.id) || !isItemId(raw.id) || !isCount(raw.base_revision)) throw notAnEntry();
   if (!isText(raw.dek_wrapped) || !WRAPPED_KEY.test(raw.dek_wrapped)) throw notAnEntry();
   if (!isText(raw.blob) || raw.blob === "" || raw.blob.length % 4 !== 0 || !STANDARD_BASE64.test(raw.blob)) throw notAnEntry();
-  if (!isText(raw.sealed_at) || (raw.state !== "pending" && raw.state !== "conflict" && raw.state !== "restore")) throw notAnEntry();
+  if (!isText(raw.sealed_at) || (raw.state !== "pending" && raw.state !== "conflict" && raw.state !== "restore" && raw.state !== "kept")) throw notAnEntry();
   if (!(raw.save_count === null || (isCount(raw.save_count) && raw.save_count >= 1))) throw notAnEntry();
   const answers = raw.answers;
   if (answers !== undefined && (!Array.isArray(answers) || !answers.every((hash) => isText(hash) && SHA256.test(hash)))) throw notAnEntry();
+  if ((raw.base_blob === undefined) !== (raw.base_dek_wrapped === undefined)) throw notAnEntry();
+  if (raw.base_blob !== undefined && (!isText(raw.base_blob) || raw.base_blob === "" || raw.base_blob.length % 4 !== 0 || !STANDARD_BASE64.test(raw.base_blob))) throw notAnEntry();
+  if (raw.base_dek_wrapped !== undefined && (!isText(raw.base_dek_wrapped) || !WRAPPED_KEY.test(raw.base_dek_wrapped))) throw notAnEntry();
   const entry: PendingChange = { id: raw.id, base_revision: raw.base_revision, dek_wrapped: raw.dek_wrapped, blob: raw.blob, sealed_at: raw.sealed_at, state: raw.state, save_count: raw.save_count };
   if (answers !== undefined) entry.answers = answers as string[];
+  if (raw.base_blob !== undefined && raw.base_dek_wrapped !== undefined) {
+    entry.base_blob = raw.base_blob;
+    entry.base_dek_wrapped = raw.base_dek_wrapped;
+  }
   return entry;
 }
 

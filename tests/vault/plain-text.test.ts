@@ -143,11 +143,17 @@ describe("no plain text on disk", () => {
     expect(found.stdout()).toContain("7: The quixotic zephyr");
     const links = await cli(["backlinks", VAULT_NAME, PATH]);
     expect(links.stdout()).toEqual("links.md  links  5: See [[secret/plan]].\n");
-    // (Ids are random, so the plan note is found by its text.)
+    // (Ids are random, so the notes are found by their text.)
     const serverItem = await serverNoteWith(VAULT_2, "Secret plan");
     await api.replace(VAULT_2, serverItem.id, NOTE.replace("quixotic", "altered"));
-    const conflicted = await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE)]);
+    // The same line changed on both devices: a conflict copy.
+    const conflicted = await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE.replace("quixotic", "local"))]);
     expect(conflicted.stdout()).toMatch(/conflict copy/);
+    // Different lines: the server changed the link note's line, this machine only adds lines after it: one note.
+    const linkItem = await serverNoteWith(VAULT_2, "See [[secret/plan]]");
+    await api.replace(VAULT_2, linkItem.id, LINK.replace("See [[secret/plan]].", "Saw [[secret/plan]]."));
+    const merged = await cli(["put", VAULT_NAME, "links.md", file("links2.md", LINK + "\nRead it.\n")]);
+    expect(merged.stdout()).toMatch(/both changes were saved as revision 3/);
     const status = await cli(["status", VAULT_NAME, "--key-stdin"], `${PASSPHRASE}\n`);
     expect(status.stdout()).toContain("Notes: 3 live");
 
@@ -158,7 +164,6 @@ describe("no plain text on disk", () => {
     const repaired = await cli(["search", VAULT_NAME, "quixotic"]);
     expect(repaired.stdout()).toContain(`The server had an older version of ${PATH}; your version was saved again`);
     // A note deleted on another device: its last version moves to the trash.
-    const linkItem = await serverNoteWith(VAULT_2, "See [[secret/plan]]");
     api.tombstone(VAULT_2, linkItem.id);
     const after = await cli(["pull", VAULT_NAME]);
     expect(after.stdout()).toContain("1 deleted");
@@ -221,10 +226,14 @@ describe("no plain text to the API", () => {
     await cli(["pull", VAULT_NAME]);
     await cli(["search", VAULT_NAME, "quixotic"]);
     await cli(["backlinks", VAULT_NAME, PATH]);
-    // (Ids are random, so the plan note is found by its text.)
+    // (Ids are random, so the notes are found by their text.)
     const serverItem = await serverNoteWith(VAULT_2, "Secret plan");
     await api.replace(VAULT_2, serverItem.id, NOTE.replace("quixotic", "altered"));
-    await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE)]);
+    await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE.replace("quixotic", "local"))]);
+    // A merge: the server changed one line of the link note, this machine adds a line after it.
+    const linkItem = await serverNoteWith(VAULT_2, "See [[secret/plan]]");
+    await api.replace(VAULT_2, linkItem.id, LINK.replace("See [[secret/plan]].", "Saw [[secret/plan]]."));
+    await cli(["put", VAULT_NAME, "links.md", file("links2.md", LINK + "Read it.\n")]);
     // A note without a save count on the server, and a refused version of the plan that this machine pushes back over.
     await api.seal(VAULT_2, "---\npath: loose.md\ntitle: Quixotic hushproject\n---\nWobbly lantern.\n", { saveCount: null });
     await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: 1 });

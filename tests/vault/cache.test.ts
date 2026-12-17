@@ -117,6 +117,16 @@ describe("state", () => {
     expect(() => cache.saveState({ ...base, outbox: [{ ...pending(1), save_count: null }] })).not.toThrow();
   });
 
+  it("an entry may keep the version its edit started from, sealed: both of its fields together and well formed. A kept copy is a state of its own", () => {
+    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+    const withBase: PendingChange = { ...pending(1), base_blob: "QUJD", base_dek_wrapped: "B".repeat(80) };
+    cache.saveState({ ...base, outbox: [withBase, pending(2, "kept")] });
+    expect(cache.state().outbox).toEqual([withBase, pending(2, "kept")]);
+    expect(() => cache.saveState({ ...base, outbox: [{ ...withBase, base_dek_wrapped: undefined } as never] })).toThrow(CacheError);
+    expect(() => cache.saveState({ ...base, outbox: [{ ...withBase, base_dek_wrapped: "short" }] })).toThrow(CacheError);
+    expect(() => cache.saveState({ ...base, outbox: [{ ...withBase, base_blob: "not base64!" }] })).toThrow(CacheError);
+  });
+
   it("a state file that cannot be read is an error that says where it is, never a silent empty state", () => {
     cache.saveState(cache.state());
     writeFileSync(join(vaultDir(VAULT_1), "state.json"), "{not json");
