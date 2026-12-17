@@ -27,12 +27,22 @@ const WEB_VECTORS_SHA256 = "01592a58db647bfea561306d4ceb26354ebac928734af5428afd
 
 describe("the fixtures", () => {
   const digestOf = (name: string): string => createHash("sha256").update(readFileSync(new URL(name, import.meta.url))).digest("hex");
+  /** Every line of SHA256SUMS as `[digest, file]`; the comment at its top is left out. */
+  const sums = (): string[][] =>
+    readFileSync(new URL("SHA256SUMS", import.meta.url), "utf8")
+      .split("\n")
+      .filter((line) => line.trim() !== "" && !line.startsWith("#"))
+      .map((line) => line.trim().split(/\s+/));
 
   it("web-vectors.json is the web's own file, unchanged: the digest it came with, and the one SHA256SUMS names", () => {
     expect(digestOf("web-vectors.json")).toBe(WEB_VECTORS_SHA256);
-    const lines = readFileSync(new URL("SHA256SUMS", import.meta.url), "utf8").split("\n").filter((line) => line.trim() !== "" && !line.startsWith("#"));
-    expect(lines).toEqual([`${WEB_VECTORS_SHA256}  web-vectors.json`]);
-    for (const line of lines) expect(digestOf(line.trim().split(/\s+/)[1]!)).toBe(line.trim().split(/\s+/)[0]);
+    expect(sums().filter(([, name]) => name === "web-vectors.json")).toEqual([[WEB_VECTORS_SHA256, "web-vectors.json"]]);
+  });
+
+  it("every file SHA256SUMS names has the digest it names", () => {
+    const lines = sums();
+    expect(lines.length).toBeGreaterThan(0);
+    for (const [digest, name] of lines) expect(digestOf(name!), name!).toBe(digest);
   });
 });
 

@@ -280,6 +280,24 @@ dropitx vault status                       # cursor, notes, waiting writes, stor
 - **The passphrase** comes as for every encrypted command: `--key-stdin`, `DROPITX_PASSPHRASE`, or the hidden prompt. A command asks for it only when a step needs it. `pull` and `status` never ask.
 - **On this machine** the cache is `~/.dropitx/vaults/<vault id>/`: ciphertext only, one file per item named by its item id. Search and backlinks run over the notes decrypted in memory; nothing decrypted is written to disk.
 
+#### Links and tags the CLI reads differently from the web app
+
+The CLI finds `[[links]]` and `#tags` line by line, with fenced blocks and inline code left out. The web app reads the note as Markdown. On ordinary text both find the same. On the bodies below they do not, so `dropitx vault search` by tag and `dropitx vault backlinks` can answer differently there. The same is true of `#tags` as of `[[links]]`. The note itself is the same in both: only what is read from it differs.
+
+- Indented code: a line that starts with four spaces or a tab is code in the web app. The CLI still reads a link or a tag on it.
+- Code after a quoted line (a fence or an indented line that follows a `>` mark) is code in the web app. The CLI still reads a link or a tag there.
+- A code span that runs over two lines: the web app leaves all of it out. The CLI reads a link or a tag on the lines after the first.
+- An HTML block (a line that starts with a tag such as `<div>`) or an HTML comment: the web app leaves it out. The CLI reads a link or a tag in it.
+- An escaped backtick (a backtick with one backslash before it) is plain text in the web app, so a link or a tag after it counts. The CLI takes it for the start of code and leaves the text up to the next backtick out.
+- A fence whose first line has a backtick in its text is not code in the web app. The CLI takes it for a code block.
+- A wikilink that Markdown uses for something else: written as a Markdown link (`[[plan]]` followed by a URL in brackets), inside the alt text of an image, or with a reference definition of the same name. The web app does not see a wikilink there. The CLI does.
+- A tag inside the alt text of an image, inside the title of a Markdown link, or inside a reference definition: not a tag in the web app. The CLI reads it as a tag.
+- A link whose closing `]]` sits inside bold or italic text: the web app sees no link. The CLI reads a link with a target that holds the Markdown marks.
+- One bracket inside a link, as in `[[a]b]]`: the web app reads a link whose target is `a]b`. The CLI reads no link. Such a target can never match a path, so nothing is lost either way.
+- A link that runs over two lines: the web app reads it. The CLI reads no link.
+- An empty or blank target, as in `[[]]`: the web app reports a link with an empty target, which can never match a note. The CLI reports no link.
+- The 1,024-character limit of a link: the web app counts the label too, the CLI counts the target only (the words of the format document). A short target with a label of 2,000 characters is no link in the web app and a link in the CLI.
+
 ### `dropitx config`
 
 ```

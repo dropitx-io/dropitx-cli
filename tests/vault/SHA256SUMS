@@ -1,2 +1,3 @@
-# Fixtures of the vault item format, copied unchanged. Source: dropitx-io/dropitx, branch feat/vault-item-format-module, commit 674c8d5 (lib/vault/vectors.json).
+# Fixtures of the vault item format, copied unchanged. Sources: the web's vectors are dropitx-io/dropitx, branch feat/vault-item-format-module, commit 674c8d5 (lib/vault/vectors.json); the link difference table was made from that commit and dropitx-cli d2c81be.
 01592a58db647bfea561306d4ceb26354ebac928734af5428afdb9922f62df3d  web-vectors.json
+4c2a7e342c6658ad37615d049c6890c7d9f29192848408e034ab5bb162792ac7  link-differences.json
