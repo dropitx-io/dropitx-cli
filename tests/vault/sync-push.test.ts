@@ -917,6 +917,9 @@ describe("the merge before a conflict copy", () => {
       expect(later.conflictCopies).toEqual([]);
       expect(local.state().outbox).toEqual([kept]);
       expect(pushes()).toEqual(["0"]);
+      // The kept copy is a note on this machine: in the index, marked, and readable.
+      const shown = (await buildIndex(local, account)).noteAt(result.kept[0]!.path)!;
+      expect([shown.id === kept.id, shown.marks, shown.body, shown.revision]).toEqual([true, ["kept-not-pushed"], "Edited here.\n", 0]);
     } finally {
       await stop();
     }

@@ -271,6 +271,24 @@ describe("what the check refuses", () => {
     }
   }, 60_000);
 
+  it("a version whose save count is in quotes is refused, as one of another form: our version goes back over it", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      // Another device wrote the count in quotes: not the form of section 9.
+      await api.replace(VAULT_1, itemId(1), `---\npath: a.md\ndx-save-count: "2"\nowner: Dana\n---\nQuoted.\n`, { saveCount: null });
+      await pullUnlocked(cache);
+      expect(await verifyUnlocked(cache, account)).toMatchObject({ refused: [itemId(1)], staged: [{ id: itemId(1), path: "a.md" }] });
+      const pushed = await pushPulled(cache, deps(), [itemId(1)]);
+      expect(pushed.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "First.", 2));
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "First.\n", marks: ["refused-version"] });
+    } finally {
+      await stop();
+    }
+  });
+
   it("a refused version met in a 409 body: our version goes back over it before any same-text rule or conflict copy", async () => {
     await start();
     try {

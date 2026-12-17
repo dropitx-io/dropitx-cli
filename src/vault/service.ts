@@ -158,6 +158,8 @@ export interface SavePlan {
   baseRevision: number;
   /** The save count the version is sealed with: the highest count synced for the item, plus one. */
   saveCount: number;
+  /** Set when the path is a kept copy's (a conflict copy the server would not take): the note is saved as a new one, and the kept copy gives way to the save. */
+  replacesKept?: string;
 }
 
 /**
@@ -174,6 +176,8 @@ export async function planSave(cache: VaultCache, index: VaultIndex, account: Un
   }
   const counts = cache.state().counts;
   const live = index.noteAt(path);
+  // A kept copy is a note of this machine only, and its item id may be another note's on the server: saving its path again makes a new note there.
+  if (live?.kept === true) return { id: newItemId(), baseRevision: 0, saveCount: 1, replacesKept: live.id };
   if (live) return { id: live.id, baseRevision: live.revision, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
   for (const entry of cache.state().outbox) {
     if (entry.state === "conflict" || (entry.state === "pending" && entry.base_revision !== 0)) continue;

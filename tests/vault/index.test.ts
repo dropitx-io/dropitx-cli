@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, unlockAccountKey } from "../../src/account-key.js";
 import { VaultCache } from "../../src/vault/cache.js";
 import { buildIndex } from "../../src/vault/index.js";
-import { pullUnlocked, verifyUnlocked } from "../../src/vault/sync.js";
+import { pullUnlocked, pushUnlocked, stageWrite, verifyUnlocked } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -188,6 +188,39 @@ describe("search", () => {
       await api.seal(VAULT_1, "---\npath: DUP.md\n---\nnewer\n", { id: itemId(2) });
       const index = await indexed();
       expect(index.find("dup").map((found) => [found.note.path, found.note.body])).toEqual([["DUP.md", "newer\n"]]);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("a conflict copy kept on this machine", () => {
+  it("is a note of the index, at its path, marked as kept and not pushed, beside the note the server kept", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, "---\npath: a.md\ndx-save-count: 1\n---\nFirst.\n", { id: itemId(1) });
+      const cache = new VaultCache(VAULT_1);
+      await pullUnlocked(cache);
+      await verifyUnlocked(cache, account);
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: "---\npath: a.md\ndx-save-count: 2\n---\nEdited here.\n" });
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 2\n---\nEdited there.\n", { saveCount: 2 });
+      // Another device holds the item id the copy gets: its create is a 409, and the copy is kept here for good.
+      api.setOverride(async (request) => {
+        if (request.method !== "PUT" || request.path.endsWith(itemId(1))) return undefined;
+        await api.seal(VAULT_1, "---\npath: elsewhere.md\n---\nSomeone else's note.\n", { id: request.path.split("/").at(-1)! });
+        return undefined;
+      });
+      const result = await pushUnlocked(cache, { unlock: async () => account, keyAtHand: true });
+      expect(result.kept).toHaveLength(1);
+      const keptPath = result.kept[0]!.path;
+      const index = await buildIndex(cache, account);
+      const kept = index.noteAt(keptPath)!;
+      expect([kept.id === result.kept[0]!.id, kept.body, kept.marks, kept.revision, kept.seq, kept.updatedAt]).toEqual([true, "Edited here.\n", ["kept-not-pushed"], 0, -1, cache.state().outbox[0]!.sealed_at]);
+      expect(index.find("edited here").map((found) => found.note.path)).toEqual([keptPath]);
+      // The server's note is the other device's, and the note it holds under the copy's id is not the copy.
+      expect(index.noteAt("a.md")!.body).toBe("Edited there.\n");
+      // The note the other device holds under the copy's id was never pulled here: it is not in the index.
+      expect(index.notes.map((note) => note.path).sort()).toEqual(["a.md", keptPath].sort());
     } finally {
       await stop();
     }

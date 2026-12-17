@@ -77,8 +77,11 @@ describe("dropitx mcp over stdio", () => {
         expect((found.results as { path: string }[]).map((note) => note.path)).toEqual(["stdio/link.md", "stdio/plan.md"]);
         const read = parsed(await call("vault_read", { path: "stdio/plan.md" }));
         expect(read).toMatchObject({ title: "Stdio plan", tags: ["work"], body: "Written over stdio.", revision: 1 });
+        // Every vault tool result carries the push-backs of its call: none here.
+        expect([found.pushed_back, read.pushed_back]).toEqual([[], []]);
         expect(parsed(await call("vault_backlinks", { path: "stdio/plan.md" }))).toEqual({
           path: "stdio/plan.md",
+          pushed_back: [],
           // Line 5 of the stored text: four lines of front matter (the save count included) come first.
           backlinks: [{ from_path: "stdio/link.md", from_title: "link", line: 5, text: "See [[stdio/plan]]." }],
         });

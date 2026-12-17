@@ -784,6 +784,13 @@ describe("section 9: the line merge", () => {
     expect(mergeNotes(long(`${lines.join("\n")}\n`), long(`${shuffled.join("\n")}\n`), long(`${lines.join("\n")}\nlast\n`), 2)).toEqual({ merged: false, reason: "too-complex" });
   });
 
+  it("a change that rewrites a line and adds lines under it is one change to that line: the same line changed on the server is a clash, even to the same text; lines added under an untouched line change no line", () => {
+    // Ours rewrites the first line and adds a line under it; theirs rewrites the first line the same way. One change to that line meets another: a clash, and a copy is never wrong.
+    expect(mergeNotes(BASE, fm("ONE\nunder\ntwo\nthree\nfour\nfive\n", 2), fm("ONE\ntwo\nthree\nfour\nfive\n", 3), 4)).toEqual({ merged: false, reason: "clash" });
+    // Ours only adds a line under the first line, which stays as it was: no line is changed, and theirs' change merges with it.
+    expect(mergeNotes(BASE, fm("one\nunder\ntwo\nthree\nfour\nfive\n", 2), fm("ONE\ntwo\nthree\nfour\nfive\n", 3), 4)).toEqual({ merged: true, text: fm("ONE\nunder\ntwo\nthree\nfour\nfive\n", 4) });
+  });
+
   it("a merged text whose container would be over the limit for one item is not merged (rule 5): a copy is the safe answer", () => {
     const long = (body: string, count = 1): string => `---\npath: a.md\ndx-save-count: ${count}\n---\n${body}`;
     const base = long("one\ntwo\n");

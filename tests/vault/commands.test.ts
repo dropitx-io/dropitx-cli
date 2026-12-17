@@ -601,6 +601,43 @@ describe("vault status", () => {
     }
   });
 
+  it("a conflict copy the server would not take is kept as a note: search lists it with its mark, get prints it, and status counts it", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
+    // Another device holds the item id the copy gets.
+    api.setOverride(async (request) => {
+      if (request.method !== "PUT" || request.path.endsWith(itemId(1))) return undefined;
+      await api.seal(VAULT_1, note("elsewhere.md", "Someone else's note."), { id: request.path.split("/").at(-1)! });
+      return undefined;
+    });
+    const pushed = await withKey(["push", VAULT_1]);
+    expect([pushed.code, errors(pushed.io)[0]]).toEqual([1, "Error: The conflict copy was not saved: the server already holds another note under that item. It is kept on this machine and is not pushed again."]);
+    const listed = outLines((await withKey(["search", ""])).io);
+    expect(listed).toHaveLength(3);
+    const keptLine = listed.find((line) => line.includes("conflict copy"))!;
+    expect(keptLine).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md  a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)  \[marked: kept on this machine, not pushed\]$/);
+    const keptPath = keptLine.slice(0, keptLine.indexOf("  a (conflict copy"));
+    expect((await withKey(["get", keptPath])).out).toMatch(/^---\npath: a \(conflict copy .+ UTC\)\.md\ndx-save-count: 1\ndx-conflict-copy-of: 10000000-0000-4000-8000-000000000001\n---\nEdited here\.\n$/);
+    const status = (await withKey(["status"])).out;
+    expect(status).toContain("Local changes: 0 waiting, 0 in conflict, 0 to restore, 1 kept, not pushed\n");
+    expect(status).toContain("Marks: kept on this machine, not pushed: 1\n");
+    // Nothing is sent for it again.
+    api.setOverride(() => undefined);
+    expect(outLines((await withKey(["push", VAULT_1])).io)).toEqual(["Nothing to push.", "Still waiting: 0."]);
+    // Saving its path again gets the note to the server under that path, as a new note: the kept copy gives way to it.
+    const again = join(env.home(), "again.md");
+    writeFileSync(again, `---\npath: ${keptPath}\ndx-save-count: 1\n---\nEdited here, and saved again.\n`);
+    const saved = await withKey(["put", keptPath, again]);
+    expect(saved.code).toBe(0);
+    expect(outLines(saved.io)[0]).toMatch(new RegExp("^Saved " + keptPath.replaceAll(/[()]/g, "\\$&") + " \\(item " + ITEM_ANY + ", revision 1\\)\\.$"));
+    expect(outLines((await withKey(["search", "saved again"])).io)).toEqual([`${keptPath}  ${keptPath.slice(0, -3)}  5: Edited here, and saved again.`]);
+    const after = (await withKey(["status"])).out;
+    expect(after).toContain("Local changes: 0 waiting, 0 in conflict, 0 to restore\n");
+    expect(after).toContain("Marks: none\n");
+  });
+
   it("counts the local edits that wait to put a deleted note back, among the local changes", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await vault(["pull"]);

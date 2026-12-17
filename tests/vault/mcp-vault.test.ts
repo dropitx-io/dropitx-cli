@@ -212,6 +212,7 @@ describe("vault_read", () => {
       updated_at: expect.any(String),
       conflict_copy_of: null,
       marks: [],
+      pushed_back: [],
     });
     // The path may differ in case, as the format document sees paths.
     expect(parsed(await call("vault_read", { path: "A.MD" })).path).toBe("a.md");
@@ -231,7 +232,7 @@ describe("vault_write", () => {
     const result = parsed(
       await call("vault_write", { path: "ideas/new.md", body: "First body.", title: "New idea", tags: ["work", "idea"], properties: { owner: "Dana", estimate: 3 } }),
     );
-    expect(result).toEqual({ path: "ideas/new.md", item_id: expect.stringMatching(ITEM), revision: 1, pushed: true });
+    expect(result).toEqual({ path: "ideas/new.md", item_id: expect.stringMatching(ITEM), revision: 1, pushed: true, pushed_back: [] });
     expect(pushes()).toEqual([{ path: expect.stringMatching(/\/items\/[0-9a-f-]{36}$/), expected: "0" }]);
     const id = result.item_id as string;
     expect(await liveText(id)).toBe("---\npath: ideas/new.md\ntitle: New idea\ntags: [work, idea]\ndx-save-count: 1\nowner: Dana\nestimate: 3\n---\nFirst body.");
@@ -242,11 +243,11 @@ describe("vault_write", () => {
     await api.seal(VAULT_1, note("a.md", "Server one."), { id: itemId(1) });
     await call("vault_read", { path: "a.md" });
     const implicit = parsed(await call("vault_write", { path: "a.md", body: "Local two." }));
-    expect(implicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 2, pushed: true });
+    expect(implicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 2, pushed: true, pushed_back: [] });
     expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "1" }]);
 
     const explicit = parsed(await call("vault_write", { path: "a.md", body: "Local three.", expected_revision: 2 }));
-    expect(explicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true });
+    expect(explicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, pushed_back: [] });
     expect(pushes()[1]).toEqual({ path: expect.stringContaining(itemId(1)), expected: "2" });
     // The server's note counts 1: each write is one over what it is based on.
     expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 3\n---\nLocal three.");
@@ -279,6 +280,7 @@ describe("vault_write", () => {
       conflict_copy_path: copyPath,
       current_revision: 2,
       error: expect.stringContaining("changed on the server"),
+      pushed_back: [],
     });
     expect(result.error).toContain(copyPath);
     expect(await liveText(itemId(1))).toBe(note("a.md", "Edited elsewhere.", "", 2));
@@ -295,7 +297,7 @@ describe("vault_write", () => {
     await call("vault_read", { path: "a.md" });
     api.tombstone(VAULT_1, itemId(1));
     const result = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
-    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true });
+    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true, pushed_back: [] });
     // The PUT named the tombstone's revision, and no second item was made.
     expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "2" }]);
     expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 2\n---\nEdited here.");
@@ -309,7 +311,7 @@ describe("vault_write", () => {
     await call("vault_read", { path: "a.md" });
     await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\nTHREE\n");
     const result = parsed(await call("vault_write", { path: "a.md", body: "ONE\ntwo\nthree\n", expected_revision: 1 }));
-    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, merged: true });
+    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, merged: true, pushed_back: [] });
     expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 3\n---\nONE\ntwo\nTHREE\n");
     expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(1);
     expect((await client.listTools()).tools.find((tool) => tool.name === "vault_write")!.description).toContain("merged");
@@ -354,7 +356,7 @@ describe("vault_write", () => {
       const body = JSON.parse(result.content[0]!.text) as Record<string, unknown>;
       expect(body).toMatchObject({ pushed: false, conflict: true, current_revision: null });
       expect(body.conflict_copy_path).toMatch(/^ideas\/new \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md$/);
-      expect(body.error).toContain("already has this path");
+      expect(body.error).toContain("A note with this path is already on the server (this machine had not pulled it).");
     } finally {
       await other.close();
     }
@@ -464,8 +466,51 @@ describe("vault_backlinks", () => {
       { from_path: "b.md", from_title: "b", line: 5, text: "[[plan|0]]" },
     ]);
     const none = parsed(await call("vault_backlinks", { path: "a.md" }));
-    expect(none).toEqual({ path: "a.md", backlinks: [] });
+    expect(none).toEqual({ path: "a.md", backlinks: [], pushed_back: [] });
     expect((await call("vault_backlinks", { path: "missing.md" })).isError).toBe(true);
+  });
+});
+
+describe("what a tool changed in the vault", () => {
+  it("every result carries pushed_back: empty when nothing was pushed back, and the push-backs of the call otherwise", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    expect(parsed(await call("vault_search", { query: "" })).pushed_back).toEqual([]);
+    expect(parsed(await call("vault_read", { path: "a.md" })).pushed_back).toEqual([]);
+    expect(parsed(await call("vault_backlinks", { path: "a.md" })).pushed_back).toEqual([]);
+    // The server hands an older version of the note back: a read tool pushes ours over it in the same call, and says so.
+    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", "", 1), { saveCount: 1 });
+    const read = parsed(await call("vault_read", { path: "a.md" }));
+    expect([read.body, read.pushed_back]).toEqual(["First.\n", [{ id: itemId(1), path: "a.md", revision: 3 }]]);
+    expect(parsed(await call("vault_search", { query: "" })).pushed_back).toEqual([]);
+    // A write sends the push-backs the check staged, and names them too.
+    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version again.", "", 1), { saveCount: 1 });
+    const written = parsed(await call("vault_write", { path: "b.md", body: "New." }));
+    expect([written.pushed, written.pushed_back]).toEqual([true, [{ id: itemId(1), path: "a.md", revision: 5 }]]);
+    expect(await liveText(itemId(1))).toBe(note("a.md", "First.", "", 3));
+    // When the caller must name a vault, that answer carries it as well.
+    await api.addVault({ id: VAULT_2, name: "Second vault" });
+    const asked = parsed(await call("vault_read", { path: "a.md" }));
+    expect([typeof asked.error, asked.pushed_back]).toEqual(["string", []]);
+  });
+
+  it("a conflict copy the server would not take is kept as a note: vault_search lists it with its mark, and vault_read gives it", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", "", 2), { saveCount: 2 });
+    // Another device holds the item id the copy gets.
+    api.setOverride(async (request) => {
+      if (request.method !== "PUT" || request.path.endsWith(itemId(1))) return undefined;
+      await api.seal(VAULT_1, note("elsewhere.md", "Someone else's note."), { id: request.path.split("/").at(-1)! });
+      return undefined;
+    });
+    const made = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
+    expect(made.pushed).toBe(false);
+    expect(String(made.error)).toContain("It is kept on this machine and is not pushed again.");
+    api.setOverride(() => undefined);
+    const listed = (parsed(await call("vault_search", { query: "" })).results as { path: string; marked: boolean }[]).filter((found) => found.path.includes("conflict copy"));
+    expect(listed).toHaveLength(1);
+    expect(listed[0]!.marked).toBe(true);
+    const kept = parsed(await call("vault_read", { path: listed[0]!.path }));
+    expect([kept.body, kept.revision, kept.conflict_copy_of, kept.marks, kept.pushed_back]).toEqual(["Edited here.", 0, itemId(1), ["kept-not-pushed"], []]);
   });
 });
 

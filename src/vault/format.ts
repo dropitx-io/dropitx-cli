@@ -824,17 +824,18 @@ function editableDocument(block: string | null): ParsedDocument | null {
 /**
  * A mark: what marks a note, in the words of the format. The first seven are the problems
  * of section 8 that mark a note, with the names the format's own library gives them (a
- * title or a tag that is not valid is a problem but no mark). The last is of section 9:
- * the server held a refused version of the note, and the note stays marked after this
- * machine's version went back over it, or while the refused one is kept aside.
+ * title or a tag that is not valid is a problem but no mark). The last two are of
+ * section 9: the server held a refused version of the note, and the note stays marked
+ * after this machine's version went back over it, or while the refused one is kept aside;
+ * and a conflict copy this machine keeps as a note that is not pushed.
  */
-export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version";
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "kept-not-pushed";
 
 /** The problems that mark a note. */
 const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid"]);
 
 /** The marks in the order the format names what they mean: section 8's rows, then section 9. */
-export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", "refused-version"];
+export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", "refused-version", "kept-not-pushed"];
 
 /** What a mark means, in words. */
 export const MARK_TEXT: Readonly<Record<Mark, string>> = {
@@ -846,6 +847,7 @@ export const MARK_TEXT: Readonly<Record<Mark, string>> = {
   "meta-path-mismatch": "a path that differs from the one in its container",
   "save-count-invalid": "no valid save count",
   "refused-version": "a refused version on the server",
+  "kept-not-pushed": "kept on this machine, not pushed",
 };
 
 /** The marks of a note in words, for a line a person reads; an empty string when there are none. */

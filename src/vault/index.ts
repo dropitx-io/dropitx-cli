@@ -15,12 +15,17 @@
  * that need the whole vault, a path another live note has and a path that cannot exist
  * beside another note (rule 7). A refused version keeps its mark for as long as the server
  * holds one it answered.
+ *
+ * A conflict copy the server would not take is kept as a note of this machine (the format
+ * document, section 9: "keeps the copy as a note that is not pushed, and marks it"): it is
+ * in the index at its path, marked, and can be read and saved again. It has no revision on
+ * the server.
  */
 import { type UnlockedAccount, openOwnerItem } from "../account-key.js";
 import { b64urlDecode, utf8Decode } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { type VaultItem } from "./client.js";
-import { VaultCache } from "./cache.js";
+import { type PendingChange, VaultCache } from "./cache.js";
 import { type Mark, type Note, type NoteLink, linksIn, parseNote, pathKey, pathMeetsRule7, prepareRule7Index, resolveLinkId, tagMatches, unsortedPath } from "./format.js";
 
 /** A link of a note's body, and the note it resolves to (null: unresolved). */
@@ -38,6 +43,8 @@ export interface NoteRecord extends Note {
   duplicate: boolean;
   /** True when the check refused this version and kept it aside: this machine has no version of its own for the item, and the text shows under `Unsorted/<id>.md`. */
   refused: boolean;
+  /** True for a conflict copy the server would not take: it is kept as a note on this machine only, and is never pushed (section 9). */
+  kept?: true;
   links: ResolvedLink[];
 }
 
@@ -195,6 +202,19 @@ function bodyOffset(note: Note): number {
   return note.content.slice(0, note.content.length - note.body.length).split("\n").length - 1;
 }
 
+/** Opens a write that waits in the outbox with the account key and reads it as a note; null when it cannot be opened or is not text. */
+async function readWaitingEntry(entry: Pick<PendingChange, "id" | "blob" | "dek_wrapped">, account: UnlockedAccount): Promise<Note | null> {
+  try {
+    const container = decodeStrictBase64(entry.blob);
+    if (container === null) return null;
+    const opened = await openOwnerItem(container, b64urlDecode(entry.dek_wrapped), account);
+    if (opened.meta.kind !== "text") return null;
+    return parseNote(utf8Decode(opened.plaintext), entry.id);
+  } catch {
+    return null;
+  }
+}
+
 /** Opens one stored item with the account key and reads it as a note; null when it cannot be opened or is not text. */
 export async function readStoredItem(item: { id: string; blob: string; dek_wrapped: string }, account: UnlockedAccount): Promise<Note | null> {
   try {
@@ -234,6 +254,13 @@ export async function buildIndex(cache: VaultCache, account: UnlockedAccount): P
     if (note === null) unreadable += 1;
     // A version kept aside is marked: it is a refused version of an item this machine has no version of its own for.
     else notes.push({ ...record(item, note, ["refused-version"]), path: unsortedPath(id), title: note.titleIsSet ? note.title : id, unsorted: true, refused: true });
+  }
+  // A conflict copy the server would not take is kept as a note on this machine, marked. It is the sealed write in the outbox.
+  for (const entry of cache.state().outbox) {
+    if (entry.state !== "kept") continue;
+    const note = await readWaitingEntry(entry, account);
+    if (note === null) unreadable += 1;
+    else notes.push({ ...note, marks: [...note.marks, "kept-not-pushed"], id: entry.id, revision: 0, seq: -1, updatedAt: entry.sealed_at, duplicate: false, refused: false, kept: true, links: [] });
   }
   return VaultIndex.of(notes, unreadable);
 }

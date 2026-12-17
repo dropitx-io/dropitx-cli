@@ -438,7 +438,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
             const plan = await planSave(cache, index, account, notePath);
             const prepared = preparePutText(bytes.toString("utf8"), notePath, plan.saveCount);
             if ("mismatch" in prepared) return { kind: "mismatch", path: prepared.mismatch };
-            const entry = await stageWrite(cache, account, { id: plan.id, baseRevision: plan.baseRevision, content: prepared.content });
+            const entry = await stageWrite(cache, account, { id: plan.id, baseRevision: plan.baseRevision, content: prepared.content, ...(plan.replacesKept === undefined ? {} : { replacing: plan.replacesKept }) });
             // This save, and each push-back the check staged: each is sent once, in this command.
             return { kind: "saved", id: plan.id, result: await pushUnlocked(cache, { unlock: () => key.get(), keyAtHand: true }, [entry.id, ...checked.staged.map((back) => back.id)]) };
           }),

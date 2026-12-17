@@ -298,7 +298,7 @@ async function sealEntry(
 export async function stageWrite(
   cache: VaultCache,
   account: UnlockedAccount,
-  write: { id: string; baseRevision: number; content: string },
+  write: { id: string; baseRevision: number; content: string; replacing?: string },
   opts: SyncClock = {},
 ): Promise<PendingChange> {
   const held = cache.item(write.id);
@@ -324,7 +324,9 @@ export async function stageWrite(
     entry.base_dek_wrapped = accepted.dek_wrapped;
   }
   const state = cache.state();
-  cache.saveState({ ...state, outbox: withEntry(state.outbox, entry) });
+  // A save of a kept copy's path gives way to the copy it replaces: the copy is dropped with this write, in the same state.
+  const keptAside = write.replacing === undefined ? state.outbox : state.outbox.filter((other) => !(other.id === write.replacing && other.state === "kept"));
+  cache.saveState({ ...state, outbox: withEntry(keptAside, entry) });
   return entry;
 }
 

@@ -23,7 +23,7 @@ import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, PR
 import { type NoteRecord, type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, VaultChoiceError, findVaultId, openVault, planSave } from "./service.js";
-import { pullUnlocked, pushUnlocked, stageWrite, verifyUnlocked } from "./sync.js";
+import { pullUnlocked, pushUnlocked, type Repaired, stageWrite, verifyUnlocked } from "./sync.js";
 
 /** What the server hands the vault tools: how a tool answers, and the sentence every description ends with. */
 export interface VaultToolHelpers {
@@ -97,8 +97,8 @@ export function registerVaultTools(server: McpServer, options: VaultToolOptions)
 
   const syncError = (message: string | null): Record<string, string> => (message === null ? {} : { sync_error: message });
 
-  /** Pulls the vault and answers from its index. */
-  const opened = (vaultId: string): Promise<{ index: VaultIndex; syncError: string | null }> =>
+  /** Pulls the vault and answers from its index, with the push-backs the opening made: every result carries them. */
+  const opened = (vaultId: string): Promise<{ index: VaultIndex; syncError: string | null; repaired: Repaired[] }> =>
     oneAtATime(vaultId, async () => openVault(vaultId, await key.get(), options.process, indexes));
 
   /** The note of a path, or an error that names the path the caller passed. */
@@ -161,10 +161,12 @@ export function registerVaultTools(server: McpServer, options: VaultToolOptions)
     Returns:
         Dict with vault, results (one per note: path, title, tags, revision,
         updated_at, marked (a mark is on the note: see vault_read), and matches: a
-        list of {field, line?, text}), and truncated. With
-        sync_error when the pull failed on the network and the local copy was searched.
+        list of {field, line?, text}), truncated, and pushed_back (the versions
+        this call pushed back over a refused one on the server: a list of
+        {id, path, revision}, empty when there was none). With sync_error when the
+        pull failed on the network and the local copy was searched.
         When vault is left out and the account has more than one, the result is
-        {error, vaults}: pass one of them.
+        {error, vaults, pushed_back}: pass one of them.
 
 ${helpers.notice}
 `,
@@ -178,11 +180,13 @@ ${helpers.notice}
         const refused = a.tag === undefined ? null : tagFilterProblem(a.tag);
         if (refused !== null) throw new Error(refused);
         const vault = await which(a.vault);
-        if ("ask" in vault) return vault.ask;
-        const { index, syncError: sync } = await opened(vault.vaultId);
+        if ("ask" in vault) return { ...vault.ask, pushed_back: [] };
+        const { index, syncError: sync, repaired } = await opened(vault.vaultId);
         const { results, truncated } = index.search(a.query, { tag: a.tag, limit: a.limit });
         return {
           vault: vault.vaultId,
+          // A change to the vault is never only on the terminal: what this call pushed back is in the result.
+          pushed_back: repaired,
           results: results.map(({ note, matches }) => ({
             path: note.path,
             title: note.title,
@@ -214,10 +218,12 @@ ${helpers.notice}
         this note is a conflict copy of, by its dx-conflict-copy-of key, or null) and
         marks (what marks the note, in the names of the format: no-front-matter,
         front-matter-unreadable, path-invalid, path-rule7, duplicate-path,
-        meta-path-mismatch, save-count-invalid, refused-version). Pass revision to
-        vault_write as expected_revision, so a write that would overwrite a change made
-        elsewhere becomes a conflict copy instead. With sync_error when the pull failed
-        on the network and the local copy was read.
+        meta-path-mismatch, save-count-invalid, refused-version, kept-not-pushed), and
+        pushed_back (the versions this call pushed back over a refused one on the
+        server: a list of {id, path, revision}, empty when there was none). Pass
+        revision to vault_write as expected_revision, so a write that would overwrite a
+        change made elsewhere becomes a conflict copy instead. With sync_error when the
+        pull failed on the network and the local copy was read.
 
 ${helpers.notice}
 `,
@@ -228,10 +234,11 @@ ${helpers.notice}
         limited("vault", a.vault, TEXT_MAX);
         limited("path", a.path, TEXT_MAX);
         const vault = await which(a.vault);
-        if ("ask" in vault) return vault.ask;
-        const { index, syncError: sync } = await opened(vault.vaultId);
+        if ("ask" in vault) return { ...vault.ask, pushed_back: [] };
+        const { index, syncError: sync, repaired } = await opened(vault.vaultId);
         const note = noteAt(index, a.path);
         return {
+          pushed_back: repaired,
           path: note.path,
           title: note.title,
           tags: note.tags,
@@ -276,8 +283,11 @@ ${helpers.notice}
         why and holds a sentence: a conflict also has conflict true,
         conflict_copy_path (where this text is now) and current_revision (the server's);
         a note the server refused is kept on this machine for \`dropitx vault push\`.
+        Every result carries pushed_back: the versions this write pushed back over a
+        refused one on the server (a list of {id, path, revision}), empty when there
+        was none.
         When vault is left out and the account has more than one, the result is
-        {error, vaults}.
+        {error, vaults, pushed_back}.
 
 ${helpers.notice}
 `,
@@ -295,7 +305,7 @@ ${helpers.notice}
       helpers.json("vault_write", async () => {
         checkedWrite(a);
         const vault = await which(a.vault);
-        if ("ask" in vault) return vault.ask;
+        if ("ask" in vault) return { ...vault.ask, pushed_back: [] };
         const path = a.path.normalize("NFC");
         const tags = a.tags === undefined ? undefined : normalizeTags((a.tags as string[]).map((tag) => tag.normalize("NFC")));
         const properties = a.properties as Record<string, unknown> | undefined;
@@ -331,7 +341,7 @@ ${helpers.notice}
               },
               a.body,
             );
-            const entry = await stageWrite(cache, account, { id: plan.id, baseRevision, content });
+            const entry = await stageWrite(cache, account, { id: plan.id, baseRevision, content, ...(plan.replacesKept === undefined ? {} : { replacing: plan.replacesKept }) });
             // This write, and each push-back the check staged: each is sent once, in this call.
             const pushed = await pushUnlocked(cache, { unlock: () => key.get(), keyAtHand: true }, [entry.id, ...checked.staged.map((back) => back.id)]);
             // After the push the cache holds the server's item, when there is one under this id.
@@ -340,21 +350,22 @@ ${helpers.notice}
         );
         indexes.delete(vault.vaultId);
         const { plan, baseRevision, pushed, now } = outcome;
-        const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false };
+        // What this call pushed back over a refused version is in the result, whatever else the write did.
+        const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false, pushed_back: pushed.repaired };
         if (pushed.failure !== undefined) return { ...facts, error: pushed.failure };
         const copy = pushed.conflictCopies[0];
         if (copy) {
           const saved = `Nothing was overwritten: this text is saved as a conflict copy at "${copy.path}".`;
           // A copy is made over a live note only: the revision it is at now, or none when another note took the path.
           const changedTo = now?.kind === "live" ? now.item.revision : null;
-          const why = changedTo === null ? `Another note already has this path. ${saved}` : `The note changed on the server (now revision ${changedTo}). ${saved}`;
+          const why = copy.because === "path-taken" ? `A note with this path is already on the server (this machine had not pulled it). ${saved}` : changedTo === null ? `Another note already has this path. ${saved}` : `The note changed on the server (now revision ${changedTo}). ${saved}`;
           return { ...facts, conflict: true, conflict_copy_path: copy.path, current_revision: revisionOf(now), error: why };
         }
         if (pushed.sameText > 0) {
           return { ...facts, conflict: false, current_revision: revisionOf(now), error: "The server already has this text: nothing was sent." };
         }
         const revision = pushed.pushed[0]?.revision ?? baseRevision;
-        return { path, item_id: plan.id, revision, pushed: true, ...(pushed.restored.length > 0 ? { restored_after_delete: true } : {}), ...(pushed.merged.length > 0 ? { merged: true } : {}) };
+        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, ...(pushed.restored.length > 0 ? { restored_after_delete: true } : {}), ...(pushed.merged.length > 0 ? { merged: true } : {}) };
       }),
   );
 
@@ -368,7 +379,9 @@ ${helpers.notice}
         path: The note's path, like ideas/plan.md.
 
     Returns:
-        Dict with path and backlinks: at most 200 of {from_path, from_title, line, text},
+        Dict with path, pushed_back (the versions this call pushed back over a refused
+        one on the server: a list of {id, path, revision}, empty when there was none),
+        and backlinks: at most 200 of {from_path, from_title, line, text},
         one for each [[link]] in another note that resolves to this one. A link is
         unresolved, and so not listed, when no note matches it or when two do. With
         sync_error when the pull failed on the network and the local copy was read.
@@ -382,10 +395,11 @@ ${helpers.notice}
         limited("vault", a.vault, TEXT_MAX);
         limited("path", a.path, TEXT_MAX);
         const vault = await which(a.vault);
-        if ("ask" in vault) return vault.ask;
-        const { index, syncError: sync } = await opened(vault.vaultId);
+        if ("ask" in vault) return { ...vault.ask, pushed_back: [] };
+        const { index, syncError: sync, repaired } = await opened(vault.vaultId);
         const note = noteAt(index, a.path);
         return {
+          pushed_back: repaired,
           path: note.path,
           backlinks: index
             .backlinks(a.path)
