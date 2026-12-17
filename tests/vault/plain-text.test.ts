@@ -100,15 +100,33 @@ async function serverNoteWith(vaultId: string, needle: string): Promise<FakeVaul
   throw new Error(`no live note of vault ${vaultId} holds that text`);
 }
 
-/** The request log as one buffer per request, with every part of the request in it. */
+/**
+ * A URL as the server reads it: percent-encoding decoded. A path can travel in a request
+ * as `secret%2Fplan.md`, which none of the spellings below finds, so every path and query
+ * is searched decoded as well.
+ */
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** The request log as one buffer per request, with every part of the request in it: the URL as sent and as the server reads it, the headers, the body, and the header lines of each multipart part. */
 function requestParts(log: FakeLoggedRequest[]): { label: string; data: Buffer }[] {
   return log.flatMap((request) => {
     const text = (value: unknown): string => (typeof value === "string" ? value : Array.isArray(value) ? value.join("\n") : "");
     return [
       { label: `${request.method} ${request.path}`, data: Buffer.from(`${request.method}\n${request.path}\n${request.search}\n`) },
+      { label: `${request.method} ${request.path} (decoded)`, data: Buffer.from(`${decoded(request.path)}\n${decoded(request.search)}\n`) },
       ...Object.entries(request.headers).map(([name, value]) => ({ label: `header ${name}`, data: Buffer.from(`${name}: ${text(value)}\n`) })),
       { label: "body", data: request.body },
       ...request.parts.map((part) => ({ label: `part ${part.name}`, data: Buffer.concat([Buffer.from(`${part.name}\n${part.fileName ?? ""}\n${part.type ?? ""}\n${part.value ?? ""}\n`), part.bytes ?? Buffer.alloc(0)]) })),
+      ...request.parts.map((part) => ({
+        label: `part ${part.name} headers`,
+        data: Buffer.from(decoded(`Content-Disposition: form-data; name="${part.name}"${part.fileName === undefined ? "" : `; filename="${part.fileName}"`}\nContent-Type: ${part.type ?? ""}\n${part.value ?? ""}\n`)),
+      })),
     ];
   });
 }
