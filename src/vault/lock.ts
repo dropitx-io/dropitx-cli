@@ -16,7 +16,7 @@
  * and whether a pid is running), so a test can stand in for a live or a dead owner.
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const DIR_MODE = 0o700;
@@ -92,41 +92,45 @@ function takeStale(file: string, judged: string): boolean {
     throw error;
   }
   if (lockText(moved) === judged) {
-    try {
-      unlinkSync(moved);
-    } catch {
-      // already gone
-    }
+    removeIfThere(moved);
     return true;
   }
   putBack(moved, file);
   return false;
 }
 
+/** What a hard link answers where the file system does not give them. */
+const NO_HARD_LINKS: ReadonlySet<string> = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
 /**
  * Puts back a lock file that was moved by mistake: under its own name again, unless
  * another process made a lock in the meantime. Then that one stands and the moved file
- * is dropped: its owner still runs, and releases only a lock that is its own.
+ * is dropped: its owner still runs, and releases only a lock that is its own. The name
+ * is taken as a whole or not at all: a hard link fails when it is taken, where a rename
+ * would replace what is there without a word. A file system without hard links gets a
+ * look and a rename, the most it allows.
  */
 function putBack(moved: string, file: string): void {
-  if (existsSync(file)) {
-    try {
-      unlinkSync(moved);
-    } catch {
-      // already gone
-    }
-    return;
-  }
   try {
-    renameSync(moved, file);
+    linkSync(moved, file);
   } catch (error) {
-    // Made in the meantime after all: the same as above.
-    if (codeOf(error) !== "EEXIST" && codeOf(error) !== "ENOTEMPTY") throw error;
-    try {
-      unlinkSync(moved);
-    } catch {
-      // already gone
+    const code = codeOf(error) ?? "";
+    if (code !== "EEXIST" && !NO_HARD_LINKS.has(code)) throw error;
+    if (code === "EEXIST" || existsSync(file)) {
+      removeIfThere(moved);
+      return;
     }
+    renameSync(moved, file);
+  }
+  removeIfThere(moved);
+}
+
+/** Removes a file that may be gone already. Any other failure is not passed over. */
+function removeIfThere(file: string): void {
+  try {
+    unlinkSync(file);
+  } catch (error) {
+    if (codeOf(error) !== "ENOENT") throw error;
   }
 }
 
