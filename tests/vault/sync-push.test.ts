@@ -1,0 +1,589 @@
+/**
+ * Push (src/vault/sync.ts): every write is staged in the outbox as a sealed container
+ * before anything is sent; a write based on an old revision never overwrites the
+ * server's item, and the local text becomes a conflict copy. The six cases of the
+ * conflict path, the five limit answers, and the one retry after a 429.
+ */
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
+import { b64urlDecode, utf8Decode } from "../../src/crypto/index.js";
+import { type PendingChange, VaultCache, vaultDir } from "../../src/vault/cache.js";
+import { LockHeldError } from "../../src/vault/lock.js";
+import { buildIndex } from "../../src/vault/index.js";
+import { createVault, KEPT_NOTE_SENTENCE, type VaultClientError } from "../../src/vault/client.js";
+import { pullUnlocked, pushUnlocked, pushVault, stageWrite, type PushDependencies, type PushResult } from "../../src/vault/sync.js";
+import { type FakeApi, type FakeVaultItem, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
+import { useIsolatedHome } from "../helpers.js";
+
+useIsolatedHome();
+
+const NOW = new Date("2026-12-17T14:30:05Z");
+const STAMP = "2026-12-17 143005 UTC";
+
+let api: FakeApi;
+let account: UnlockedAccount;
+
+async function start(): Promise<void> {
+  api = await startFakeApi();
+  process.env.DROPITX_API_URL = api.stub.url;
+  process.env.DROPITX_API_KEY = "shk_test";
+  account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
+}
+async function stop(): Promise<void> {
+  account?.wipe();
+  await api?.close();
+}
+
+const note = (path: string, body = "Body.") => `---\npath: ${path}\n---\n${body}\n`;
+const cache = () => new VaultCache(VAULT_1);
+
+/** Stages a write of `content` for the item `id`, based on `baseRevision` (0 for a new note). */
+async function stage(content: string, id: string, baseRevision: number, at = "2026-12-17T14:00:00.000Z"): Promise<PendingChange> {
+  return stageWrite(cache(), account, { id, baseRevision, content }, { now: () => new Date(at) });
+}
+
+/** The deps of a push: the account is already unlocked, the clock is fixed, and the wait is recorded. */
+function deps(extra: Partial<PushDependencies> = {}): PushDependencies & { waits: number[] } {
+  const waits: number[] = [];
+  return { unlock: async () => account, now: () => NOW, wait: async (seconds) => void waits.push(seconds), ...extra, waits };
+}
+
+/** The text of an item the server holds, opened with the account key. */
+async function serverText(id: string): Promise<string | null> {
+  const item = api.state.vaults.get(VAULT_1)!.items.get(id);
+  if (!item || item.deleted) return null;
+  const opened = await openOwnerItem(new Uint8Array(item.container!), b64urlDecode(item.dekWrapped!), account);
+  return utf8Decode(opened.plaintext);
+}
+
+const serverItem = (id: string): FakeVaultItem | undefined => api.state.vaults.get(VAULT_1)!.items.get(id);
+const liveIds = () => [...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted).map((item) => item.id);
+
+/** Brings the vault into a fresh cache. */
+async function pulled(): Promise<VaultCache> {
+  const fresh = cache();
+  await pullUnlocked(fresh);
+  return fresh;
+}
+
+const summary = (result: PushResult) => ({ pushed: result.pushed, copies: result.conflictCopies, same: result.sameText, waiting: result.waiting, failure: result.failure });
+
+describe("staging", () => {
+  it("a write is sealed before anything is sent: the outbox holds a container, and the server saw nothing", async () => {
+    await start();
+    try {
+      const entry = await stage(note("ideas/plan.md", "My plan."), itemId(5), 0);
+      expect(Object.keys(entry)).toEqual(["id", "base_revision", "dek_wrapped", "blob", "sealed_at", "state"]);
+      expect(entry).toMatchObject({ id: itemId(5), base_revision: 0, sealed_at: "2026-12-17T14:00:00.000Z", state: "pending" });
+      expect(entry.dek_wrapped).toMatch(/^[A-Za-z0-9_-]{80}$/);
+      expect(Buffer.from(entry.blob, "base64").subarray(0, 4).toString("latin1")).toBe("DXE1");
+      expect(cache().state().outbox).toEqual([entry]);
+      expect(api.state.log).toEqual([]);
+      expect(JSON.stringify(cache().state())).not.toContain("ideas/plan.md");
+    } finally {
+      await stop();
+    }
+  });
+
+  it("staging the same item again replaces its entry, so two saves in a row never conflict with each other", async () => {
+    await start();
+    try {
+      await stage(note("a.md", "first"), itemId(5), 0);
+      const second = await stage(note("a.md", "second"), itemId(5), 0, "2026-12-17T14:05:00.000Z");
+      expect(cache().state().outbox).toEqual([second]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a note whose container would be over 10 MiB is refused before it is sealed", async () => {
+    await start();
+    try {
+      const error = await stage(note("big.md", "x".repeat(10 * 1024 * 1024)), itemId(5), 0).catch((e: unknown) => e);
+      expect((error as Error).message).toMatch(/over the limit of 10485760 bytes/);
+      expect(cache().state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("push", () => {
+  it("sends a pending entry with the revision it is based on, then the cache holds the item the server accepted and the entry is gone", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      const result = await pushUnlocked(local, deps());
+      expect(summary(result)).toEqual({ pushed: [{ id: itemId(1), revision: 2 }], copies: [], same: 0, waiting: 0, failure: undefined });
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here."));
+      expect(local.state().outbox).toEqual([]);
+      const cached = local.item(itemId(1));
+      expect(cached).toMatchObject({ kind: "live", item: { revision: 2 } });
+      if (cached?.kind !== "live") throw new Error("live");
+      const opened = await openOwnerItem(new Uint8Array(Buffer.from(cached.item.blob, "base64")), b64urlDecode(cached.item.dek_wrapped), account);
+      expect(utf8Decode(opened.plaintext)).toBe(note("a.md", "Edited here."));
+      // Pull first, then one PUT: nothing else.
+      expect(api.state.log.slice(-2).map((r) => `${r.method} ${r.path}`)).toEqual([`GET /api/vaults/${VAULT_1}/changes`, `PUT /api/vaults/${VAULT_1}/items/${itemId(1)}`]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("pushes the outbox oldest first, and stops at the first failure keeping that entry and the ones after it", async () => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0, "2026-12-17T14:00:00.000Z");
+      await stage(note("two.md"), itemId(2), 0, "2026-12-17T14:01:00.000Z");
+      await stage(note("three.md"), itemId(3), 0, "2026-12-17T14:02:00.000Z");
+      // The second create is refused by the item limit.
+      api.state.limits.itemLimit = 1;
+      const result = await pushUnlocked(cache(), deps());
+      expect(result.pushed.map((p) => p.id)).toEqual([itemId(1)]);
+      expect(result.failure).toContain("1 of 1 items");
+      expect(cache().state().outbox.map((e) => e.id)).toEqual([itemId(2), itemId(3)]);
+      expect(api.state.log.filter((r) => r.method === "PUT").map((r) => r.path.slice(-12))).toEqual([itemId(1).slice(-12), itemId(2).slice(-12)]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("with only one entry asked for, the others wait", async () => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0);
+      await stage(note("two.md"), itemId(2), 0);
+      const result = await pushUnlocked(cache(), deps(), itemId(2));
+      expect(result.pushed.map((p) => p.id)).toEqual([itemId(2)]);
+      expect(cache().state().outbox.map((e) => e.id)).toEqual([itemId(1)]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("pushVault runs under the lock of the vault folder", async () => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0);
+      const me = { pid: process.pid, alive: () => true };
+      const result = await pushVault(VAULT_1, me, deps());
+      expect(result.pushed).toHaveLength(1);
+      expect(existsSync(join(vaultDir(VAULT_1), "lock"))).toBe(false);
+      await stage(note("two.md"), itemId(2), 0);
+      mkdirSync(vaultDir(VAULT_1), { recursive: true });
+      writeFileSync(join(vaultDir(VAULT_1), "lock"), JSON.stringify({ pid: 4242, started_at: "2026-12-17T10:00:00Z" }));
+      await expect(pushVault(VAULT_1, { pid: process.pid, alive: (pid) => pid === 4242 }, deps())).rejects.toBeInstanceOf(LockHeldError);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a pull that fails on the network stops the push and the entry stays", async () => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0);
+      api.setOverride((req) => (req.path.endsWith("/changes") ? { status: 502, json: { detail: "Bad gateway" } } : undefined));
+      const result = await pushUnlocked(cache(), deps()).catch((error: unknown) => error);
+      expect(result).toMatchObject({ kind: "other", status: 502 });
+      expect(cache().state().outbox.map((e) => e.id)).toEqual([itemId(1)]);
+      expect(api.state.log.some((r) => r.method === "PUT")).toBe(false);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a push with nothing to send asks for no key and sends one request: the pull", async () => {
+    await start();
+    try {
+      let unlocks = 0;
+      const result = await pushUnlocked(cache(), deps({ unlock: async () => (unlocks++, account) }));
+      expect(summary(result)).toEqual({ pushed: [], copies: [], same: 0, waiting: 0, failure: undefined });
+      expect(unlocks).toBe(0);
+      expect(api.state.log.map((r) => r.method)).toEqual(["GET"]);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("the conflict path", () => {
+  it("(a) a live 409: the server kept the other version, the local text becomes a conflict copy, and the server's item is not touched", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      // Another device saves between our pull and our push.
+      let raced = false;
+      api.setOverride(async (req) => {
+        if (req.method !== "PUT" || raced) return undefined;
+        raced = true;
+        await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
+        return undefined;
+      });
+      const result = await pushUnlocked(local, deps());
+      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.stringMatching(/^[0-9a-f-]{36}$/), path: `a (conflict copy ${STAMP}).md` }], same: 0, waiting: 0, failure: undefined });
+      const copy = result.conflictCopies[0];
+      expect(copy!.id).not.toBe(itemId(1));
+      expect(liveIds().sort()).toEqual([itemId(1), copy!.id].sort());
+      // The server's item is the other device's version, at its own revision: we wrote nothing to it.
+      expect(serverItem(itemId(1))).toMatchObject({ revision: 2 });
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited there."));
+      // The local text is in the conflict copy.
+      expect(await serverText(copy!.id)).toBe(`---\npath: a (conflict copy ${STAMP}).md\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(1)}\n---\nEdited here.\n`);
+      expect(local.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(b) the same divergence seen first at pull: the entry is marked a conflict and becomes a copy", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
+      const result = await pushUnlocked(local, deps());
+      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.any(String), path: `a (conflict copy ${STAMP}).md` }], same: 0, waiting: 0, failure: undefined });
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited there."));
+      expect(await serverText(result.conflictCopies[0]!.id)).toContain("Edited here.");
+      // No PUT was ever sent for the original item.
+      expect(api.state.log.filter((r) => r.method === "PUT").map((r) => r.path)).toEqual([`/api/vaults/${VAULT_1}/items/${result.conflictCopies[0]!.id}`]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(c) the same text on both sides: the entry is dropped and no copy is made", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      const same = note("a.md", "Edited the same way.");
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: same });
+      await api.replace(VAULT_1, itemId(1), same);
+      const result = await pushUnlocked(local, deps());
+      expect(summary(result)).toEqual({ pushed: [], copies: [], same: 1, waiting: 0, failure: undefined });
+      expect(liveIds()).toEqual([itemId(1)]);
+      expect(await serverText(itemId(1))).toBe(same);
+      expect(local.state().outbox).toEqual([]);
+      expect(api.state.log.some((r) => r.method === "PUT")).toBe(false);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(d) the copy's own push fails: the entry stays in the outbox as the copy, the push stops, and a later push sends it", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
+      // Storage fills up before the push: only the copy's create is refused (the original is never sent).
+      api.state.limits.storageUsedBytes = 1000;
+      const used = 1000 + 512 + containerLength(itemId(1));
+      api.state.limits.storageLimitBytes = used;
+      const failed = await pushUnlocked(local, deps());
+      expect(failed.failure).toBe(`Storage is full: ${used} of ${used} bytes used. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
+      expect(failed.conflictCopies).toEqual([]);
+      expect(failed.waiting).toBe(1);
+      // The entry that stays is the copy itself: a new id, a create, still sealed.
+      const left = local.state().outbox;
+      expect(left).toHaveLength(1);
+      expect(left[0]).toMatchObject({ base_revision: 0, state: "pending", sealed_at: NOW.toISOString() });
+      expect(left[0]!.id).not.toBe(itemId(1));
+      expect(liveIds()).toEqual([itemId(1)]);
+      expect(api.state.log.filter((r) => r.method === "PUT")).toHaveLength(1);
+
+      // Later: storage is free, and the push sends the copy it already made.
+      api.state.limits.storageLimitBytes = 1024 * 1024 * 1024;
+      const later = await pushUnlocked(local, deps({ now: () => new Date("2026-12-17T18:00:00Z") }));
+      expect(summary(later)).toEqual({ pushed: [{ id: left[0]!.id, revision: 1 }], copies: [], same: 0, waiting: 0, failure: undefined });
+      expect(liveIds().sort()).toEqual([itemId(1), left[0]!.id].sort());
+      expect(await serverText(left[0]!.id)).toBe(`---\npath: a (conflict copy ${STAMP}).md\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(1)}\n---\nEdited here.\n`);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(e) the server has a tombstone for the note: the local edit is a conflict copy and the item stays deleted", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      api.tombstone(VAULT_1, itemId(1));
+      const result = await pushUnlocked(local, deps());
+      expect(result.conflictCopies).toEqual([{ id: expect.any(String), path: `a (conflict copy ${STAMP}).md` }]);
+      expect(serverItem(itemId(1))).toMatchObject({ deleted: true, revision: 2 });
+      expect(await serverText(result.conflictCopies[0]!.id)).toContain("Edited here.");
+      expect(local.item(itemId(1))).toMatchObject({ kind: "deleted" });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(f) another item took the path of a pending create: the local text is a conflict copy and that item is not touched", async () => {
+    await start();
+    try {
+      const local = cache();
+      await stageWrite(local, account, { id: itemId(5), baseRevision: 0, content: note("ideas/new.md", "Written offline.") }, { now: () => new Date("2026-12-17T14:00:00.000Z") });
+      // Another device created the same path meanwhile.
+      await api.seal(VAULT_1, note("ideas/new.md", "Created elsewhere."), { id: itemId(6) });
+      const result = await pushUnlocked(local, deps());
+      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.any(String), path: "ideas/new (conflict copy " + STAMP + ").md" }], same: 0, waiting: 0, failure: undefined });
+      expect(serverItem(itemId(5))).toBeUndefined();
+      expect(await serverText(itemId(6))).toBe(note("ideas/new.md", "Created elsewhere."));
+      const copyText = await serverText(result.conflictCopies[0]!.id);
+      expect(copyText).toBe(`---\npath: ideas/new (conflict copy ${STAMP}).md\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(5)}\n---\nWritten offline.\n`);
+      expect(local.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(f, same text) a pending create whose path now holds the same text is dropped", async () => {
+    await start();
+    try {
+      const local = cache();
+      const same = note("ideas/new.md", "Same words.");
+      await stageWrite(local, account, { id: itemId(5), baseRevision: 0, content: same });
+      await api.seal(VAULT_1, same, { id: itemId(6) });
+      const result = await pushUnlocked(local, deps());
+      expect(summary(result)).toEqual({ pushed: [], copies: [], same: 1, waiting: 0, failure: undefined });
+      expect(liveIds()).toEqual([itemId(6)]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("the same path in another case or Unicode form is the same path", async () => {
+    await start();
+    try {
+      const local = cache();
+      await stageWrite(local, account, { id: itemId(5), baseRevision: 0, content: note("ideas/Plan.md", "Written offline.") });
+      await api.seal(VAULT_1, note("ideas/plan.md", "Created elsewhere."), { id: itemId(6) });
+      const result = await pushUnlocked(local, deps());
+      expect(result.conflictCopies.map((copy) => copy.path)).toEqual([`ideas/Plan (conflict copy ${STAMP}).md`]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a pending create whose path no live note has is sent as a create: the key is asked for to tell", async () => {
+    await start();
+    try {
+      let unlocks = 0;
+      await stage(note("fresh.md"), itemId(5), 0);
+      const result = await pushUnlocked(cache(), deps({ unlock: async () => (unlocks++, account) }));
+      expect(result.pushed).toEqual([{ id: itemId(5), revision: 1 }]);
+      expect(unlocks).toBe(1);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("two entries that both become copies of notes with one name get different paths", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a/plan.md", "one"), { id: itemId(1) });
+      await api.seal(VAULT_1, note("b/plan.md", "two"), { id: itemId(2) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a/plan.md", "edited one") });
+      await stageWrite(local, account, { id: itemId(2), baseRevision: 1, content: note("b/plan.md", "edited two") });
+      await api.replace(VAULT_1, itemId(1), note("a/plan.md", "other one"));
+      await api.replace(VAULT_1, itemId(2), note("b/plan.md", "other two"));
+      const result = await pushUnlocked(local, deps());
+      expect(result.conflictCopies.map((copy) => copy.path)).toEqual([`a/plan (conflict copy ${STAMP}).md`, `b/plan (conflict copy ${STAMP}).md`]);
+      // Both original items hold the other device's text.
+      expect(await serverText(itemId(1))).toBe(note("a/plan.md", "other one"));
+      expect(await serverText(itemId(2))).toBe(note("b/plan.md", "other two"));
+      await api.replace(VAULT_1, itemId(1), note("a/plan.md", "third one"));
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 2, content: note("a/plan.md", "edited again") });
+      await api.replace(VAULT_1, itemId(1), note("a/plan.md", "fourth one"));
+      const again = await pushUnlocked(local, deps());
+      // The first copy is live now, so the second copy of the same note in the same second takes ` 2`.
+      expect(again.conflictCopies.map((copy) => copy.path)).toEqual([`a/plan (conflict copy ${STAMP}) 2.md`]);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("the limit answers", () => {
+  const cases: { name: string; turn: () => void; sentence: RegExp }[] = [
+    {
+      name: "storage_limit",
+      turn: () => {
+        api.state.limits.storageUsedBytes = 1000;
+        api.state.limits.storageLimitBytes = 1200;
+      },
+      sentence: /^Storage is full: 1000 of 1200 bytes used\. Nothing was sent\. /,
+    },
+    {
+      name: "item_too_large",
+      turn: () => {
+        api.state.limits.itemMaxBytes = 100;
+      },
+      sentence: /^The note is over the limit of 100 bytes for one item\. Nothing was sent\. /,
+    },
+    {
+      name: "item_limit",
+      turn: () => {
+        api.state.limits.itemLimit = 0;
+      },
+      sentence: /^The vault is full: 0 of 0 items\. Nothing was sent\. /,
+    },
+  ];
+
+  it.each(cases)("$name: the push stops with the sentence and its numbers, the entry stays, and no other request is sent", async ({ turn, sentence }) => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0);
+      turn();
+      const putCount = api.state.log.filter((r) => r.method === "PUT").length;
+      const result = await pushUnlocked(cache(), deps());
+      expect(result.pushed).toEqual([]);
+      expect(result.failure).toMatch(sentence);
+      expect(result.failure).toContain(KEPT_NOTE_SENTENCE);
+      expect(cache().state().outbox.map((e) => e.id)).toEqual([itemId(1)]);
+      // The PUT that was refused is the last request the API saw.
+      expect(api.state.log.filter((r) => r.method === "PUT")).toHaveLength(putCount + 1);
+      expect(api.state.log.at(-1)).toMatchObject({ method: "PUT", path: `/api/vaults/${VAULT_1}/items/${itemId(1)}` });
+      expect(liveIds()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("429: waits the seconds Retry-After names and retries once; a retry that succeeds pushes the entry", async () => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0);
+      let puts = 0;
+      api.setOverride((req) => {
+        if (req.method !== "PUT") return undefined;
+        puts += 1;
+        return puts === 1 ? { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "3" } } : undefined;
+      });
+      const d = deps();
+      const result = await pushUnlocked(cache(), d);
+      expect(result.pushed).toEqual([{ id: itemId(1), revision: 1 }]);
+      expect(result.failure).toBeUndefined();
+      expect(d.waits).toEqual([3]);
+      expect(puts).toBe(2);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("the wait is at most 60 seconds", async () => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0);
+      let puts = 0;
+      api.setOverride((req) => {
+        if (req.method !== "PUT") return undefined;
+        puts += 1;
+        return puts === 1 ? { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "600" } } : undefined;
+      });
+      const d = deps();
+      await pushUnlocked(cache(), d);
+      expect(d.waits).toEqual([60]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("still limited after the retry: the push stops with the seconds to wait, the entry stays, and no other request is sent", async () => {
+    await start();
+    try {
+      await stage(note("one.md"), itemId(1), 0);
+      api.state.limits.writesLeft = 0;
+      api.state.limits.retryAfter = 7;
+      const d = deps();
+      const result = await pushUnlocked(cache(), d);
+      expect(result.pushed).toEqual([]);
+      expect(result.failure).toBe(`The server still limits writes: wait 7 seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
+      expect(d.waits).toEqual([7]);
+      expect(cache().state().outbox.map((e) => e.id)).toEqual([itemId(1)]);
+      expect(api.state.log.map((r) => r.method)).toEqual(["GET", "PUT", "PUT"]);
+      expect(liveIds()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("the vault limit is answered on create only, with both numbers, and creates nothing", async () => {
+    await start();
+    try {
+      const error = (await createVault(null).catch((e: unknown) => e)) as VaultClientError;
+      expect(error.kind).toBe("vault_limit");
+      expect(error.message).toBe("The account has 1 of 1 vaults, so no new vault was created.");
+      expect(api.state.vaults.size).toBe(1);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("the index push reads", () => {
+  it("holds the live notes the account key opens, the one with the higher seq as the note of a path, and counts what it could not open", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "A one"), { id: itemId(1) });
+      await api.seal(VAULT_1, note("b.md", "B"), { id: itemId(2) });
+      await api.seal(VAULT_1, note("A.md", "A two, same path in capitals"), { id: itemId(3) });
+      await api.seal(VAULT_1, "# No front matter\n", { id: itemId(4), metaName: "Unsorted/x.md" });
+      const local = await pulled();
+      // One item is damaged: its wrapped key does not open.
+      const damaged = local.item(itemId(2));
+      if (damaged?.kind !== "live") throw new Error("live");
+      local.saveItem({ ...damaged.item, dek_wrapped: "A".repeat(80) });
+      const index = await buildIndex(local, account);
+      expect(index.notes.map((n) => [n.id, n.path, n.title, n.body, n.revision])).toEqual([
+        [itemId(1), "a.md", "a", "A one\n", 1],
+        [itemId(3), "A.md", "A", "A two, same path in capitals\n", 1],
+        [itemId(4), `Unsorted/${itemId(4)}.md`, itemId(4), "# No front matter\n", 1],
+      ]);
+      expect(index.unreadable).toBe(1);
+      // `A.md` is the same path as `a.md` (section 5), and the item with the higher seq is its note.
+      expect(index.noteAt("a.md")!.id).toBe(itemId(3));
+      expect(index.noteAt("A.MD")!.id).toBe(itemId(3));
+      expect(index.noteAt(`unsorted/${itemId(4)}.md`.toUpperCase())!.id).toBe(itemId(4));
+      expect(index.noteAt("missing.md")).toBeNull();
+      expect(index.hasPath("a.md")).toBe(true);
+      expect(index.hasPath("missing.md")).toBe(false);
+      expect(index.duplicates().map((n) => n.id)).toEqual([itemId(1)]);
+      expect(index.byId.get(itemId(1))!.duplicate).toBe(true);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("two live items with one path: the one with the higher seq is the note and the other is a duplicate", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "older"), { id: itemId(1) });
+      await api.seal(VAULT_1, note("a.md", "newer"), { id: itemId(2) });
+      const index = await buildIndex(await pulled(), account);
+      expect(index.noteAt("a.md")).toMatchObject({ id: itemId(2), title: "a" });
+      expect(index.duplicates().map((n) => n.id)).toEqual([itemId(1)]);
+      expect(index.notes.filter((n) => n.duplicate).map((n) => n.id)).toEqual([itemId(1)]);
+      expect(index.byId.get(itemId(1))!.duplicate).toBe(true);
+      expect(index.byId.get(itemId(2))!.duplicate).toBe(false);
+      expect(index.byId.get(itemId(2))!.title).toBe("a");
+    } finally {
+      await stop();
+    }
+  });
+});
+
+function containerLength(id: string): number {
+  return api.state.vaults.get(VAULT_1)!.items.get(id)!.container!.length;
+}
