@@ -18,6 +18,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to one; `trash` lists the deleted notes, whose last version is kept for 30 days; `restore
   <vault> <id>` brings one of them back as a new version of the same note. `<vault>` is a
   vault's id or its exact name, and is left out when the account has one.
+- `vault pull`, `vault status` and `vault trash` never ask for the passphrase: a `<vault>`
+  named by its name needs the passphrase given with `--key-stdin` or `DROPITX_PASSPHRASE`,
+  and without it the command exits 2 and says how to name a vault.
 - Merges and conflict copies. A save is sealed and staged on the machine first, then sent
   with the revision it is based on. A write based on an old revision never overwrites the
   server's note: when the two changed different lines, they are merged line by line into

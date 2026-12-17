@@ -137,6 +137,23 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     }
   };
 
+  /**
+   * The id of the vault the caller named, for a command that never asks for the passphrase.
+   * A vault's name is sealed: only the key can read it. So a vault named by its name needs
+   * the passphrase given without a prompt (`--key-stdin`, `DROPITX_PASSPHRASE`); without one
+   * the command is a usage error that says how to name a vault. `given` says whether one
+   * was, as the command started: the environment is read once, and not after that.
+   */
+  const resolveVaultWithoutAsking = async (wanted: string | undefined, given: boolean, key: KeySource | null, command: "pull" | "status" | "trash", usage: string): Promise<string> => {
+    if (wanted !== undefined && !isItemId(wanted) && !given) {
+      return ctx.failUsage(
+        `Error: To name a vault by its name, pass the passphrase with --key-stdin or DROPITX_PASSPHRASE: \`dropitx vault ${command}\` never asks for it. Or name the vault by its id, as \`dropitx vault list\` shows it.`,
+        usage,
+      );
+    }
+    return resolveVault(wanted, key);
+  };
+
   /** Says what each push-back did: the server had a bad or an older version, and this machine's version is back over it. */
   const reportRepaired = (repaired: readonly Repaired[]): void => {
     for (const back of repaired) line(`The server had an older version of ${back.path === null ? `note ${back.id}` : safe(back.path)}; your version was saved again as revision ${back.revision}.`);
@@ -258,12 +275,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
   vault
     .command("pull")
     .description("Fetch a vault's changes to this machine. Never asks for the passphrase.")
-    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .argument("[vault]", "A vault id, or its exact name with the passphrase given with --key-stdin or DROPITX_PASSPHRASE (this command never asks); left out when the account has one vault")
     .option("--key-stdin", KEY_STDIN)
     .action(async (wanted: string | undefined, flags: KeyFlags) => {
       ctx.refuseKeyStdinOnTerminal(flags);
       await withKey(flags, async (key) => {
-        const target = await resolveVault(wanted, key);
+        const target = await resolveVaultWithoutAsking(wanted, keyGiven(flags), key, "pull", "Usage: dropitx vault pull [vault]");
         // With a passphrase given without a prompt, what the pull brought is checked, and a refused version is pushed back over.
         const result = await orFail(() => pullVault(target, proc, keyGiven(flags) ? { keyAtHand: () => key.get() } : {}));
         line(`Vault ${target}: ${result.added} new, ${result.changed} changed, ${result.deleted} deleted (cursor ${result.cursor}).`);
@@ -312,11 +329,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
   vault
     .command("status")
     .description("Say where a vault stands: cursor, last pull, notes, waiting writes and storage. Never asks for the passphrase.")
-    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .argument("[vault]", "A vault id, or its exact name with the passphrase given with --key-stdin or DROPITX_PASSPHRASE (this command never asks); left out when the account has one vault")
     .option("--key-stdin", KEY_STDIN)
     .action(async (wanted: string | undefined, flags: KeyFlags) =>
       withGivenKey(flags, async (key) => {
-        const target = await resolveVault(wanted, key);
+        const target = await resolveVaultWithoutAsking(wanted, key !== null, key, "status", "Usage: dropitx vault status [vault]");
         const state = await orFail(async () => {
           const cache = new VaultCache(target);
           return withLock(cache.dir, proc, async () => {
@@ -527,11 +544,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
   vault
     .command("trash")
     .description("List the notes in the trash: the last version of each deleted note, kept for 30 days. Paths are shown when the passphrase is given with --key-stdin or DROPITX_PASSPHRASE; this command never asks.")
-    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .argument("[vault]", "A vault id, or its exact name with the passphrase given with --key-stdin or DROPITX_PASSPHRASE (this command never asks); left out when the account has one vault")
     .option("--key-stdin", KEY_STDIN)
     .action(async (wanted: string | undefined, flags: KeyFlags) =>
       withGivenKey(flags, async (key) => {
-        const target = await resolveVault(wanted, key);
+        const target = await resolveVaultWithoutAsking(wanted, key !== null, key, "trash", "Usage: dropitx vault trash [vault]");
         const entries = await orFail(async () => {
           const cache = new VaultCache(target);
           return withLock(cache.dir, proc, async () => {

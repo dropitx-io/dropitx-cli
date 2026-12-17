@@ -99,7 +99,7 @@ export async function findVaultId(wanted: string | undefined, key: KeySource | n
     throw new VaultChoiceError(`Which vault? The account has ${vaults.length} vaults: name the one you mean, by its id or its exact name.`, listed);
   }
   // A name is sealed: only the key can read it.
-  if (key === null) throw new VaultUsageError("To name a vault by its name, pass the passphrase: this command does not ask for it.");
+  if (key === null) throw new VaultUsageError("To name a vault by its name, pass the passphrase with --key-stdin or DROPITX_PASSPHRASE: this command does not ask for it. Or name the vault by its id.");
   const account = await key.get();
   for (const vault of vaults) if ((await vaultName(vault, account)) === wanted) return vault.id;
   throw new VaultUsageError(`No vault has the name "${wanted}".`);

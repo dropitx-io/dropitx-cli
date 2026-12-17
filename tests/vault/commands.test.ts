@@ -237,12 +237,12 @@ describe("vault pull", () => {
     expect(err).toContain(VAULT_2);
   });
 
-  it("a vault may be named by its exact name, which asks for the passphrase to read", async () => {
+  it("a vault may be named by its exact name when the passphrase is given without a prompt; the prompt is never used", async () => {
     await api.addVault({ id: VAULT_2, name: "Work notes" });
-    const { code, out, io } = await vault(["pull", "Work notes"], { hidden: [PASSPHRASE] });
+    const { code, out, io } = await vault(["pull", "Work notes", "--key-stdin"], { stdin: `${PASSPHRASE}\n` });
     expect(code).toBe(0);
     expect(out).toContain(`Vault ${VAULT_2}:`);
-    expect(io.hiddenQuestions).toEqual(["Account passphrase: "]);
+    expect(io.hiddenQuestions).toEqual([]);
   });
 
   it("a lock held by a live process stops it with exit 1, the pid and where the lock file is", async () => {
@@ -567,6 +567,38 @@ describe("vault status", () => {
     expect(pullFails.code).toBe(1);
     expect(errors(pullFails.io)).toEqual([expect.stringMatching(/^Error: Network error: .+ The note is kept on this machine, and `dropitx vault push` will send it later\.$/)]);
     expect(outLines((await vault(["status"])).io)).toContain("Local changes: 1 waiting, 0 in conflict, 0 to restore");
+  });
+
+  it("pull and status never ask for the passphrase: a vault named by its name is a usage error without a passphrase given, and is resolved with one", async () => {
+    await api.addVault({ id: VAULT_2, name: "Second vault" });
+    api.state.limits.vaultLimit = 2;
+    const pulled = await vault(["pull", "Second vault"]);
+    expect([pulled.code, errors(pulled.io)[0]]).toEqual([
+      2,
+      "Error: To name a vault by its name, pass the passphrase with --key-stdin or DROPITX_PASSPHRASE: `dropitx vault pull` never asks for it. Or name the vault by its id, as `dropitx vault list` shows it.",
+    ]);
+    expect(pulled.io.hiddenQuestions).toEqual([]);
+    const stated = await vault(["status", "Second vault"]);
+    expect([stated.code, errors(stated.io)[0]]).toEqual([
+      2,
+      "Error: To name a vault by its name, pass the passphrase with --key-stdin or DROPITX_PASSPHRASE: `dropitx vault status` never asks for it. Or name the vault by its id, as `dropitx vault list` shows it.",
+    ]);
+    expect(stated.io.hiddenQuestions).toEqual([]);
+    expect(existsSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"))).toBe(false);
+    // With the passphrase given without a prompt, the name is resolved: from stdin, and from the environment.
+    const byStdin = await vault(["pull", "Second vault", "--key-stdin"], { stdin: `${PASSPHRASE}\n` });
+    expect([byStdin.code, byStdin.io.hiddenQuestions]).toEqual([0, []]);
+    expect(byStdin.out).toContain(`Vault ${VAULT_2}: 0 new, 0 changed, 0 deleted (cursor 0).`);
+    const byEnv = await withKey(["status", "Second vault"]);
+    expect([byEnv.code, byEnv.out.split("\n")[0]]).toEqual([0, `Vault ${VAULT_2}`]);
+    // By its id, no passphrase is needed at all.
+    const byId = await vault(["status", VAULT_2]);
+    expect([byId.code, byId.out.split("\n")[0]]).toEqual([0, `Vault ${VAULT_2}`]);
+    // The help of all three says the same (its lines are wrapped at the terminal's width, so they are read as one text).
+    for (const command of ["pull", "status", "trash"]) {
+      const help = await vault([command, "--help"]);
+      expect(help.out.replace(/\s+/g, " "), command).toContain("A vault id, or its exact name with the passphrase given with --key-stdin or DROPITX_PASSPHRASE (this command never asks); left out when the account has one vault");
+    }
   });
 
   it("counts the local edits that wait to put a deleted note back, among the local changes", async () => {
