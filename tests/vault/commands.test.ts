@@ -979,6 +979,15 @@ describe("vault restore", () => {
     expect(pushes()).toEqual([]);
   });
 
+  it("with one argument, or none, it is a usage error in this package's words: restore needs the vault and the id", async () => {
+    for (const args of [[itemId(1)], []]) {
+      const short = await withKey(["restore", ...args]);
+      expect([short.code, errLines(short.io), outLines(short.io)], JSON.stringify(args)).toEqual([2, ["Error: restore needs the vault and the id: `dropitx vault restore <vault> <id>`."], []]);
+      expect(short.io.hiddenQuestions).toEqual([]);
+    }
+    expect(pushes()).toEqual([]);
+  });
+
   it("asks for the passphrase, hidden, when no other source gives it", async () => {
     await trashed();
     const { code, io } = await vault(["restore", VAULT_1, itemId(1)], { hidden: [PASSPHRASE] });

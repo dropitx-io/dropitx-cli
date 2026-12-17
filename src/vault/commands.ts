@@ -575,12 +575,14 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     .command("restore")
     .description("Bring a deleted note back from the trash: it is saved again as a new version of the same item, on the revision of its tombstone.")
     .usage("<vault> <id>")
-    .argument("<vault>", "A vault id or its exact name")
-    .argument("<id>", "The item id, as `dropitx vault trash` lists it")
+    // Both are required (the usage line says so), but the parser takes them as optional: a missing one is then this command's usage error, in its own words.
+    .argument("[vault]", "A vault id or its exact name")
+    .argument("[id]", "The item id, as `dropitx vault trash` lists it")
     .option("--key-stdin", KEY_STDIN)
-    .action(async (wanted: string, id: string, flags: KeyFlags) => {
+    .action(async (wanted: string | undefined, id: string | undefined, flags: KeyFlags) => {
       ctx.refuseKeyStdinOnTerminal(flags);
       const usage = "Usage: dropitx vault restore <vault> <id>";
+      if (wanted === undefined || id === undefined) return ctx.failUsage("Error: restore needs the vault and the id: `dropitx vault restore <vault> <id>`.");
       if (!isItemId(id)) return ctx.failUsage(`Error: "${safe(id)}" is not an item id.`, usage);
       await withKey(flags, async (key) => {
         const target = await resolveVault(wanted, key);
