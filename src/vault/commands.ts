@@ -36,7 +36,7 @@ import type { CliIO } from "../program.js";
 import { terminalSafe } from "../terminal.js";
 import { VaultCache } from "./cache.js";
 import { createVault, getAccount, listVaults } from "./client.js";
-import { VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, vaultNameProblem } from "./format.js";
+import { VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, vaultNameProblem, visibleEscapes } from "./format.js";
 import { buildIndex, type NoteRecord, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
@@ -57,7 +57,8 @@ export interface VaultCommandContext {
 }
 
 const KEY_STDIN = "Read the account passphrase from stdin (one line)";
-const safe = terminalSafe;
+/** A string the CLI shows: without control characters, and with a format character as a visible escape. */
+const safe = (text: string): string => visibleEscapes(terminalSafe(text));
 const describe = (error: unknown): string => safe(error instanceof Error ? error.message : String(error));
 const count = (value: string): number => {
   const n = Number(value);
@@ -70,11 +71,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
   const line = (text = ""): void => io.out(`${text}\n`);
   const proc: ProcessView = { pid: io.pid, alive: io.alive };
 
-  /** Runs one step and turns its failure into the command's error. */
+  /** Runs one step and turns its failure into the command's error. What the caller passed wrongly is left to `sayIt`. */
   const orFail = async <T>(step: () => Promise<T>): Promise<T> => {
     try {
       return await step();
     } catch (error) {
+      if (error instanceof VaultUsageError) throw error;
       return ctx.fail(`Error: ${describe(error)}`);
     }
   };
@@ -341,7 +343,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
             const entry = await stageWrite(cache, account, { id: plan.id, baseRevision: plan.baseRevision, content: prepared.content });
             return { kind: "saved", result: await pushUnlocked(cache, { unlock: () => key.get() }, entry.id) };
           }),
-        );
+        ).catch((error: unknown) => {
+          // A path that cannot exist beside a live note is the caller's mistake, not a failure.
+          if (error instanceof VaultUsageError) return sayIt(error);
+          throw error;
+        });
         if (outcome.kind === "mismatch") {
           return ctx.failUsage(`Error: The file's front matter names another path: "${safe(outcome.path)}". Pass that path, or remove the path line from the file.`, usage);
         }

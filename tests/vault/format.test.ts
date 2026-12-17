@@ -21,6 +21,7 @@ import {
   noteMeta,
   notePathProblem,
   parseNote,
+  pathCollision,
   pathKey,
   preparePutText,
   resolveLink,
@@ -31,6 +32,7 @@ import {
   VAULT_NAME_CONTAINER_MAX_BYTES,
   VAULT_NAME_META,
   vaultNameProblem,
+  visibleEscapes,
 } from "../../src/vault/format.js";
 import { itemId } from "../fake-api.js";
 
@@ -137,7 +139,9 @@ describe("section 5: the path", () => {
 
   it("a device name is refused in any mix of cases, and only as the whole name", () => {
     for (const name of ["con", "PRN", "Aux", "nul", "com1", "COM9", "lpt1", "LPT9"]) expect(isNotePath(`${name}.md`), name).toBe(false);
-    for (const fine of ["conclusion.md", "auxiliary.md", "con/plan.md", "aux/plan.md", "com10.md", "con.1.md", "console.md", "lpt.md", "com.md"]) expect(notePathProblem(fine), fine).toBeNull();
+    for (const fine of ["conclusion.md", "auxiliary.md", "con/plan.md", "aux/plan.md", "com10.md", "console.md", "lpt.md", "com.md", "nulex.md", "conx.1.md"]) expect(notePathProblem(fine), fine).toBeNull();
+    // The name before its first dot counts too (round 2), and so do the superscript digits.
+    for (const bad of ["nul.x.md", "con.1.md", "com¹.md", "LPT³.md", "aux..md".replace("..md", ".a.md")]) expect(notePathProblem(bad), bad).not.toBeNull();
   });
 
   it("two paths are the same path when they are equal after NFC and lower-casing", () => {
@@ -305,12 +309,13 @@ describe("section 8: reading a note that breaks a rule", () => {
     }
   });
 
-  it("path missing, not a string, or not valid: the same as no front matter", () => {
-    unsorted(withFrontMatter("title: No path\n"), "Body.\n");
-    unsorted(withFrontMatter("path: [a, b]\n"), "Body.\n");
-    unsorted(withFrontMatter("path: 7\n"), "Body.\n");
-    unsorted(withFrontMatter("path: /leading-slash.md\n"), "Body.\n");
-    unsorted(withFrontMatter("path: notes/plan.MD\n"), "Body.\n");
+  it("path missing, not a string, or not valid: the note is filed under Unsorted, and its other keys stay properties", () => {
+    for (const path of ["", "path: [a, b]\n", "path: 7\n", "path: /leading-slash.md\n", "path: notes/plan.MD\n"]) {
+      const note = parseNote(withFrontMatter(`${path}title: Kept\ntags: [work]\nowner: Dana\n`, "Body. #here\n"), ID);
+      expect(note, path).toMatchObject({ path: `Unsorted/${ID}.md`, title: "Kept", titleIsSet: true, tags: ["work", "here"], properties: { owner: "Dana" }, body: "Body. #here\n", unsorted: true });
+    }
+    // With no title either, it is the name of the Unsorted path.
+    expect(parseNote(withFrontMatter("owner: Dana\n"), ID)).toMatchObject({ title: ID, titleIsSet: false, properties: { owner: "Dana" }, unsorted: true });
   });
 
   it("title missing, empty, not a string, over 255 code points or on two lines: the last segment without .md", () => {
@@ -538,6 +543,92 @@ describe("the same text, for a conflict", () => {
     expect(sameNoteText(left, right)).toBe(false);
   });
 });
+
+describe("the document's second round (7acdeb3)", () => {
+  it("no control, format, separator or lone surrogate character, and no noncharacter, in a path", () => {
+    for (const bad of ["a\u200Eb.md", "a\u202Eb.md", "a\u200Bb.md", "a\u2028b.md", "a\u2029b.md", "a\uD800b.md", "a\u0001b.md", "a\uFDD0b.md", "a\uFFFEb.md", "a\u{1FFFE}b.md", "a\u{10FFFF}b.md", "a\u{FDEF}b.md"]) {
+      expect(isNotePath(bad), JSON.stringify(bad)).toBe(false);
+    }
+    for (const fine of ["a\u00A0b.md", "a\uFEFFb.md".replace("\uFEFF", "\uFF01"), "ti\u1ebfng.md", "a\u2764b.md"]) expect(notePathProblem(fine), JSON.stringify(fine)).toBeNull();
+  });
+
+  it("two paths are the same path after full case folding: stra\u00dfe.md and strasse.md, fi.md and the ligature", () => {
+    expect(samePath("stra\u00dfe.md", "strasse.md")).toBe(true);
+    expect(samePath("fi.md", "\uFB01.md")).toBe(true);
+    expect(samePath("\uFB00aml.md", "ffaml.md")).toBe(true);
+    expect(samePath("o\uFB03ce.md", "office.md")).toBe(true);
+    expect(samePath("STRASSE.md", "stra\u00dfe.MD")).toBe(true);
+    expect(samePath("plan.md", "plans.md")).toBe(false);
+    expect(tagMatches("ProjeKT/Alpha", "projekt")).toBe(true);
+  });
+
+  it("a title has no whitespace at its ends and no unsafe character or noncharacter; else it is the file name", () => {
+    for (const title of ['title: " padded "\n', 'title: "a\u200Eb"\n', 'title: "a\u202Eb"\n', 'title: "a\uFDD0b"\n', 'title: "a\tb"\n']) {
+      expect(parseNote(withFrontMatter(`path: plan.md\n${title}`), ID).title, title).toBe("plan");
+    }
+    expect(validTitleExport("Kept \u00A0 title")).toBe("Kept \u00A0 title");
+  });
+
+  it("a vault name holds no format character either", () => {
+    expect(vaultNameProblem("a\u200Eb")).not.toBeNull();
+    expect(vaultNameProblem("a\u200Bb")).not.toBeNull();
+    expect(vaultNameProblem("a\uFDD0b")).not.toBeNull();
+  });
+
+  it("an odd number of backslashes turns a link off and an even number leaves it on; a target over 1,024 code points is text", () => {
+    // One turns the link off, two leave it on, three turn it off, four leave it on.
+    const link = (backslashes: number, target: string): string => `${"\\".repeat(backslashes)}[[${target}]]`;
+    expect(linksIn([link(0, "on0"), link(1, "off1"), link(2, "on2"), link(3, "off3"), link(4, "on4")].join(" ")).map((found) => found.target)).toEqual(["on0", "on2", "on4"]);
+    expect(linksIn(`[[${"a".repeat(1024)}]] [[${"a".repeat(1025)}]]`).map((link) => link.target)).toEqual(["a".repeat(1024)]);
+  });
+
+  it("at most 1,000 links and 1,000 body tags of one note are read", () => {
+    const links = linksIn(Array.from({ length: 1500 }, (_, i) => `[[n${i}]]`).join(" "));
+    expect(links).toHaveLength(1000);
+    expect(links.at(-1)!.target).toBe("n999");
+    expect(bodyTags(Array.from({ length: 1200 }, (_, i) => `#t${i}`).join(" "))).toHaveLength(1000);
+  });
+
+  it("the path of the container's meta and the front matter's path differ: the front matter wins and the note is marked", () => {
+    const note = parseNote(withFrontMatter("path: real.md\n"), ID, "other.md");
+    expect(note).toMatchObject({ path: "real.md", metaDiffers: true, unsorted: false });
+    expect(parseNote(withFrontMatter("path: real.md\n"), ID, "real.md").metaDiffers).toBe(false);
+    expect(parseNote(withFrontMatter("path: real.md\n"), ID).metaDiffers).toBe(false);
+  });
+
+  it("a value nested deeper than 32 levels makes the block one that could not be read", () => {
+    const nest = (depth: number): string => `a: ${"{b: ".repeat(depth)}1${"}".repeat(depth)}\n`;
+    expect(parseNote(withFrontMatter(`path: a.md\n${nest(31)}`), ID).unsorted).toBe(false);
+    expect(parseNote(withFrontMatter(`path: a.md\n${nest(32)}`), ID).unsorted).toBe(true);
+  });
+
+  it("a block with no end: the whole text is the body", () => {
+    const text = "---\npath: a.md\ntitle: No end\n";
+    const note = parseNote(text, ID);
+    expect(note).toMatchObject({ path: `Unsorted/${ID}.md`, body: text, unsorted: true, properties: {} });
+  });
+
+  it("a path cannot be both a file and a folder: a.md and a.md/b.md cannot both exist", () => {
+    expect(pathCollision("a.md/b.md", ["a.md"])).toBe("a.md");
+    expect(pathCollision("a.md", ["a.md/b.md"])).toBe("a.md/b.md");
+    // The same path in another case is the same folder.
+    expect(pathCollision("A/b.md/c.md", ["x.md", "a/B.md"])).toBe("a/B.md");
+    expect(pathCollision("a/b/c.md", ["A/B.md"])).toBeNull();
+    // The note at the path itself is the one a save replaces, not a collision.
+    expect(pathCollision("a.md", ["a.md"])).toBeNull();
+    expect(pathCollision("ab.md", ["a.md", "a.md/c.md"])).toBeNull();
+    expect(pathCollision("ideas/new.md", [])).toBeNull();
+  });
+
+  it("a format character is shown as a visible escape where a string is shown", () => {
+    expect(visibleEscapes("a\u200Eb\u202Ec\u200B")).toBe("a\\u{200E}b\\u{202E}c\\u{200B}");
+    expect(visibleEscapes("plain \u00e9 text")).toBe("plain \u00e9 text");
+  });
+});
+
+function validTitleExport(value: string): string | null {
+  return parseNote(withFrontMatter(`path: plan.md\ntitle: ${JSON.stringify(value)}\n`), ID).titleIsSet ? value : null;
+}
 
 describe("section 7: links and backlinks", () => {
   it.each([

@@ -11,7 +11,7 @@ import { b64urlDecode, utf8Decode } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { VaultCache, vaultsRoot } from "./cache.js";
 import { type VaultSummary, VaultClientError, listVaults } from "./client.js";
-import { isItemId, newItemId, samePath } from "./format.js";
+import { isItemId, newItemId, pathCollision, samePath } from "./format.js";
 import { type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { openEntry, pullUnlocked } from "./sync.js";
@@ -156,6 +156,11 @@ export interface SavePlan {
  * path is never made), or a new note staged earlier and not sent yet, or a new item.
  */
 export async function planSave(cache: VaultCache, index: VaultIndex, account: UnlockedAccount, path: string): Promise<SavePlan> {
+  // A note is a file: it cannot sit where a live note is a folder, nor be a folder of one.
+  const clash = pathCollision(path, index.notes.map((note) => note.path));
+  if (clash !== null) {
+    throw new VaultUsageError(`"${path}" cannot be a note while "${clash}" is one: a path cannot be both a file and a folder.`);
+  }
   const live = index.noteAt(path);
   if (live) return { id: live.id, baseRevision: live.revision, saveCount: live.saveCount === null ? 1 : live.saveCount + 1 };
   for (const entry of cache.state().outbox) {

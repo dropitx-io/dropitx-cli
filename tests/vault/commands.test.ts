@@ -222,6 +222,8 @@ describe("vault push", () => {
     expect(put.code).toBe(1);
     expect(put.err).toContain("The vault is full: 0 of 0 items. Nothing was sent.");
     expect(put.err).toContain("dropitx vault push");
+    // One error, said once.
+    expect(errors(put.io)).toHaveLength(1);
     const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_1, "state.json"), "utf8")) as { outbox: unknown[] };
     expect(state.outbox).toHaveLength(1);
     api.state.limits.itemLimit = 50_000;
@@ -389,6 +391,22 @@ describe("vault put", () => {
     expect([...api.state.vaults.get(VAULT_1)!.items.values()].map((item) => [item.revision, item.deleted])).toEqual([[2, false]]);
   });
 
+  it("a path cannot be both a file and a folder: not beside a live note that is one or the other", async () => {
+    expect((await withKey(["put", "a.md", "-"], note("a.md"))).code).toBe(0);
+    const under = await withKey(["put", "a.md/b.md", "-"], note("a.md/b.md"));
+    expect(under.code).toBe(2);
+    expect(errors(under.io)[0]).toContain("both a file and a folder");
+    expect((await withKey(["put", "folder/note.md", "-"], note("folder/note.md"))).code).toBe(0);
+    // The other way round: a note cannot be a folder of a live note either.
+    expect((await withKey(["put", "x.md/y.md", "-"], note("x.md/y.md"))).code).toBe(0);
+    const over = await withKey(["put", "X.md", "-"], note("x.md", "a file where a folder is"));
+    expect(over.code).toBe(2);
+    expect(errors(over.io)[0]).toContain("x.md/y.md");
+    // Replacing the note itself is not a collision.
+    expect((await withKey(["put", "a.md", "-"], note("a.md", "again"))).code).toBe(0);
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(3);
+  });
+
   it("a file that is not UTF-8 is refused", async () => {
     const file = join(env.home(), "binary.md");
     writeFileSync(file, Buffer.from([0xff, 0xfe, 0x00, 0x41]));
@@ -430,6 +448,7 @@ describe("vault search", () => {
     await api.seal(VAULT_1, PLAN, { id: itemId(1) });
     await api.seal(VAULT_1, RISKS, { id: itemId(2) });
     await api.seal(VAULT_1, "---\npath: loose.md\ntitle: NUL\u0000here\n---\nloose body\n", { id: itemId(3) });
+    await api.seal(VAULT_1, "---\npath: swerved.md\ntitle: Left\u200Eright\u202E\n---\nswerved body\n", { id: itemId(4) });
     await vault(["pull"]);
   });
 
@@ -444,19 +463,26 @@ describe("vault search", () => {
     ]);
   });
 
-  it("an empty query lists every note, and control characters never reach the terminal", async () => {
+  it("an empty query lists every note: a control character never reaches the terminal, and a format character is a visible escape", async () => {
     const { code, out } = await withKey(["search", ""]);
     expect(code).toBe(0);
+    // A title with a control or a format character is not a valid title: the file name is shown.
     const lines = out.split("\n").filter((line) => line !== "");
-    expect(lines).toEqual(["loose.md  NULhere", "projects/plan.md  Alpha plan", "risks.md  Risks"]);
+    expect(lines).toEqual(["loose.md  loose", "projects/plan.md  Alpha plan", "risks.md  Risks", "swerved.md  swerved"]);
     expect(out).not.toContain("\u0000");
+    // In a line of the body, where the text is the user's, a format character is shown as an escape.
+    await api.seal(VAULT_1, "---\npath: hidden.md\n---\nBuy now\u202E: hidden\u200B ad\n", { id: itemId(5) });
+    const found = await withKey(["search", "buy now"]);
+    expect(outLines(found.io)).toEqual(["hidden.md  hidden  4: Buy now\\u{202E}: hidden\\u{200B} ad"]);
+    expect(found.out).not.toContain("\u202E");
+    expect(found.out).not.toContain("\u200B");
   });
 
   it("a tag filter and a limit", async () => {
     const tagged = await withKey(["search", "", "--tag", "work"]);
     expect(outLines(tagged.io)).toEqual(["projects/plan.md  Alpha plan"]);
     const limited = await withKey(["search", "", "--limit", "2"]);
-    expect(outLines(limited.io)).toEqual(["loose.md  NULhere", "projects/plan.md  Alpha plan"]);
+    expect(outLines(limited.io)).toEqual(["loose.md  loose", "projects/plan.md  Alpha plan"]);
     const none = await withKey(["search", "", "--tag", "nope"]);
     expect(none.code).toBe(0);
     expect(outLines(none.io)).toEqual([]);

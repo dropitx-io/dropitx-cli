@@ -343,6 +343,21 @@ describe("vault_write", () => {
     expect(new VaultCache(VAULT_1).state().outbox).toEqual([]);
   });
 
+  it("a path that cannot exist beside a live note is refused before anything is staged", async () => {
+    await call("vault_write", { path: "a.md", body: "A file." });
+    const under = await call("vault_write", { path: "a.md/b.md", body: "A folder?" });
+    expect(under.isError).toBe(true);
+    expect(text(under)).toContain("both a file and a folder");
+    expect(parsed(await call("vault_write", { path: "folder/note.md", body: "A file in a folder." })).pushed).toBe(true);
+    // The other way round: a note cannot be a folder of a live note either.
+    expect(parsed(await call("vault_write", { path: "x.md/y.md", body: "A note in a folder." })).pushed).toBe(true);
+    const over = await call("vault_write", { path: "X.md", body: "A file where a folder is?" });
+    expect(over.isError).toBe(true);
+    expect(text(over)).toContain("x.md/y.md");
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()]).toHaveLength(3);
+    expect(new VaultCache(VAULT_1).state().outbox).toEqual([]);
+  });
+
   it("a path that differs only in case from a live note's path is that note: no second note with the same path is ever made", async () => {
     await call("vault_write", { path: "Plan.md", body: "one" });
     const again = parsed(await call("vault_write", { path: "plan.md", body: "two" }));

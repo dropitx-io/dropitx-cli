@@ -183,7 +183,7 @@ export async function readStoredItem(item: { id: string; blob: string; dek_wrapp
     if (container === null) return null;
     const opened = await openOwnerItem(container, b64urlDecode(item.dek_wrapped), account);
     if (opened.meta.kind !== "text") return null;
-    return parseNote(utf8Decode(opened.plaintext), item.id);
+    return parseNote(utf8Decode(opened.plaintext), item.id, opened.meta.name);
   } catch {
     // A container this key does not open, or text that is not UTF-8: skipped and counted by the caller.
     return null;

@@ -14,6 +14,7 @@
 import { randomUUID } from "node:crypto";
 import YAML from "yaml";
 import { type ItemMeta, validateItemMeta } from "../crypto/index.js";
+import { CASE_FOLDS } from "./casefold.generated.js";
 
 type Document = YAML.Document;
 type ParsedDocument = YAML.Document.Parsed;
@@ -23,6 +24,24 @@ const { Document: YamlDocument, Scalar, isMap, isSeq, parseDocument, visit } = Y
 const UTF8 = new TextEncoder();
 const utf8Length = (text: string): number => UTF8.encode(text).length;
 const codePointCount = (text: string): number => Array.from(text).length;
+
+/** Full case folding (CaseFolding.txt, statuses C and F): how the format decides "the same path" and "the same tag". */
+export function foldCase(text: string): string {
+  return Array.from(text, (point) => CASE_FOLDS[point] ?? point.toLowerCase()).join("");
+}
+
+/** The characters no path, title or vault name may hold: control, format (zero-width, bidirectional), a lone surrogate, a line or paragraph separator. */
+const UNSAFE_CHARACTER = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+
+/** A noncharacter: U+FDD0 to U+FDEF, and U+FFFE or U+FFFF of any plane. */
+const isNoncharacter = (point: number): boolean => (point >= 0xfdd0 && point <= 0xfdef) || (point & 0xfffe) === 0xfffe;
+
+/** Why a string cannot be a path, a title or a vault name, for its characters alone; null when it can. */
+function unsafeCharacterProblem(text: string): string | null {
+  if (UNSAFE_CHARACTER.test(text)) return "a control, format or separator character";
+  for (const point of text) if (isNoncharacter(point.codePointAt(0) ?? 0)) return "a noncharacter";
+  return null;
+}
 
 // --- Ids (document, section 2)
 
@@ -76,7 +95,8 @@ export function vaultNameProblem(name: string): string | null {
   if (count === 0) return "The name is empty.";
   if (count > VAULT_NAME_MAX_CODE_POINTS) return `The name is over ${VAULT_NAME_MAX_CODE_POINTS} characters (${count}).`;
   if (name.normalize("NFC") !== name) return "The name is not in Unicode form C.";
-  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(name)) return "The name has a line break or a control character in it.";
+  const unsafe = unsafeCharacterProblem(name);
+  if (unsafe !== null) return `The name has ${unsafe} in it.`;
   if (/^\s|\s$/u.test(name)) return "The name has whitespace at one of its ends.";
   return null;
 }
@@ -88,6 +108,7 @@ const MAX_SEGMENT_BYTES = 255;
 /** Control characters, and the characters that break a link, Markdown or a file name on Windows. */
 const PATH_FORBIDDEN = /[\u0000-\u001F\u007F\\:*?"<>|#\[\]^]/;
 const END_WHITESPACE = /^\s|\s$/u;
+/** Windows cannot create a file with one of these names, nor with one of them before the first dot (`nul.x.md`). */
 const WINDOWS_DEVICE_NAMES = new Set([
   "con",
   "prn",
@@ -95,6 +116,12 @@ const WINDOWS_DEVICE_NAMES = new Set([
   "nul",
   ...Array.from({ length: 9 }, (_, i) => `com${i + 1}`),
   ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`),
+  "com¹",
+  "com²",
+  "com³",
+  "lpt¹",
+  "lpt²",
+  "lpt³",
 ]);
 
 /** Why a path is not a valid note path, in a sentence, or null when it is valid. */
@@ -109,11 +136,36 @@ export function notePathProblem(path: string): string | null {
     if (utf8Length(segment) > MAX_SEGMENT_BYTES) return `A part of the path is over ${MAX_SEGMENT_BYTES} bytes.`;
     if (END_WHITESPACE.test(segment)) return "A part of the path has whitespace at one of its ends.";
     if (segment.startsWith(".")) return "A part of the path starts with a dot.";
-    if (PATH_FORBIDDEN.test(segment)) return `A part of the path has a character that is not allowed in a path.`;
+    if (PATH_FORBIDDEN.test(segment)) return "A part of the path has a character that is not allowed in a path.";
+    const unsafe = unsafeCharacterProblem(segment);
+    if (unsafe !== null) return `A part of the path has ${unsafe} in it.`;
   }
-  const name = segments.at(-1)!.slice(0, -3);
-  if (!segments.at(-1)!.endsWith(".md") || name === "") return "The path does not end in .md after a name.";
-  if (WINDOWS_DEVICE_NAMES.has(name.toLowerCase())) return "The name of the note is one Windows cannot create as a file.";
+  const last = segments.at(-1)!;
+  const name = last.slice(0, -3);
+  if (!last.endsWith(".md") || name === "") return "The path does not end in .md after a name.";
+  if (WINDOWS_DEVICE_NAMES.has(name.toLowerCase()) || WINDOWS_DEVICE_NAMES.has(name.split(".", 1)[0]!.toLowerCase())) {
+    return "The name of the note is one Windows cannot create as a file.";
+  }
+  return null;
+}
+
+/**
+ * The live note that makes `path` impossible (document, section 5, rule 7), or null: a
+ * note is a file, so `a.md` and `a.md/b.md` cannot both exist. A note at the path
+ * itself is not a collision: that is the note a save replaces.
+ */
+export function pathCollision(path: string, livePaths: readonly string[]): string | null {
+  const key = pathKey(path);
+  const folders = new Set<string>();
+  let folder = "";
+  for (const segment of path.split("/").slice(0, -1)) {
+    folder = folder === "" ? segment : `${folder}/${segment}`;
+    folders.add(pathKey(folder));
+  }
+  for (const live of livePaths) {
+    const liveKey = pathKey(live);
+    if (folders.has(liveKey) || liveKey.startsWith(`${key}/`)) return live;
+  }
   return null;
 }
 
@@ -121,12 +173,12 @@ export function isNotePath(path: string): boolean {
   return notePathProblem(path) === null;
 }
 
-/** The key two paths share when they are the same path: NFC, then lower-cased. */
+/** The key two paths share when they are the same path: NFC, then full case folding. */
 export function pathKey(path: string): string {
-  return path.normalize("NFC").toLowerCase();
+  return foldCase(path.normalize("NFC"));
 }
 
-/** True when the two paths are the same path: equal after NFC and after lower-casing. */
+/** True when the two paths are the same path: equal after NFC and after full case folding. */
 export function samePath(left: string, right: string): boolean {
   return pathKey(left) === pathKey(right);
 }
@@ -152,12 +204,16 @@ const MAX_TITLE_CODE_POINTS = 255;
 /** Line breaks of any kind: the title is on one line. */
 const LINE_BREAK = /[\r\n\u0085\u2028\u2029]/u;
 
-/** The title when the front matter `title` is a valid one, else null: a string of at most 255 code points on one line. */
+/**
+ * The title when the front matter `title` is a valid one, else null: a string of at most
+ * 255 code points, on one line, no whitespace at its ends, and no control, format,
+ * separator or noncharacter in it.
+ */
 export function validTitle(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const count = codePointCount(value);
-  if (count === 0 || count > MAX_TITLE_CODE_POINTS || LINE_BREAK.test(value)) return null;
-  return value;
+  if (count === 0 || count > MAX_TITLE_CODE_POINTS || LINE_BREAK.test(value) || END_WHITESPACE.test(value)) return null;
+  return unsafeCharacterProblem(value) === null ? value : null;
 }
 
 const TAG_CHARACTERS = /^[\p{L}\p{M}\p{Nd}_/-]+$/u;
@@ -173,7 +229,7 @@ export function isTag(tag: string): boolean {
   return !(tag.startsWith("/") || tag.endsWith("/") || tag.includes("//"));
 }
 
-const tagKey = (tag: string): string => tag.normalize("NFC").toLowerCase();
+const tagKey = (tag: string): string => foldCase(tag.normalize("NFC"));
 
 /** The valid tags of a list, each once after NFC and lower-casing, in the order they first appear, at most MAX_TAGS of them. */
 export function normalizeTags(tags: readonly unknown[]): string[] {
@@ -265,19 +321,26 @@ function blankInlineCode(line: string): string {
   return out;
 }
 
-/** The `[[links]]` of a body, each with its line. An embed `![[...]]` counts as a link. */
+/** The most code points a link target may have; a longer one is text. */
+export const LINK_TARGET_MAX = 1024;
+
+/**
+ * The `[[links]]` of a body, each with its line. An embed `![[...]]` counts as a link.
+ * A link ends at the first `]]`. An odd number of backslashes right before `[[` turns
+ * the link off, as in CommonMark; an even number leaves it on. At most BODY_INDEX_MAX
+ * links are read.
+ */
 export function linksIn(body: string): Link[] {
   const links: Link[] = [];
-  blankCode(body)
-    .split("\n")
-    .forEach((line, index) => {
-      for (const match of line.matchAll(/\[\[([^\]\n]*?)\]\]/g)) {
-        // A backslash right before `[[` turns the link off.
-        if (match.index > 0 && line[match.index - 1] === "\\") continue;
-        const target = match[1].split(/[|#]/, 1)[0].trim();
-        if (target !== "") links.push({ target, line: index + 1 });
-      }
-    });
+  const lines = blankCode(body).split("\n");
+  for (let index = 0; index < lines.length && links.length < BODY_INDEX_MAX; index++) {
+    for (const match of lines[index]!.matchAll(/(\\*)\[\[([^\]\n]*?)\]\]/g)) {
+      if (match[1]!.length % 2 === 1) continue;
+      const target = match[2]!.split(/[|#]/, 1)[0]!.trim();
+      if (target !== "" && codePointCount(target) <= LINK_TARGET_MAX) links.push({ target, line: index + 1 });
+      if (links.length === BODY_INDEX_MAX) break;
+    }
+  }
   return links;
 }
 
@@ -304,25 +367,36 @@ export function resolveLink(target: string, live: ReadonlyArray<{ id: string; pa
   return null;
 }
 
-/** The `#tags` of a body: a `#` at the start of a line or right after whitespace, and only outside code. Only valid tags are read. */
+/** The most body tags, and the most links, the index reads from one note. The rest stay text. */
+export const BODY_INDEX_MAX = 1000;
+
+/** The `#tags` of a body: a `#` at the start of a line or right after whitespace, and only outside code. Only valid tags are read, at most BODY_INDEX_MAX of them. */
 export function bodyTags(body: string): string[] {
   const tags: string[] = [];
   const run = /^[\p{L}\p{M}\p{Nd}_/-]+/u;
-  blankCode(body)
-    .split("\n")
-    .forEach((line) => {
-      for (const match of line.matchAll(/(^|\s)#/g)) {
-        const found = run.exec(line.slice(match.index! + match[1].length + 1))?.[0];
-        if (found && isTag(found)) tags.push(found);
-      }
-    });
+  for (const line of blankCode(body).split("\n")) {
+    for (const match of line.matchAll(/(^|\s)#/g)) {
+      const found = run.exec(line.slice(match.index! + match[1].length + 1))?.[0];
+      if (found && isTag(found)) tags.push(found);
+      if (tags.length === BODY_INDEX_MAX) return tags;
+    }
+  }
   return tags;
 }
 
 // --- The front matter (document, sections 4 and 8)
 
-/** The front matter block is at most this many bytes. */
+/** The front matter block is at most this many bytes: its end is looked for within them, and the parser is handed no more. */
 export const FRONT_MATTER_MAX_BYTES = 65536;
+/** A value nested deeper than this many levels makes the block one that could not be read. */
+const MAX_NESTING = 32;
+
+/** How deep the collections of a document nest: the top level is 0. */
+function nestingDepth(node: unknown, soFar: number): number {
+  if (isSeq(node)) return node.items.reduce<number>((deepest, item) => Math.max(deepest, nestingDepth(item, soFar + 1)), soFar);
+  if (isMap(node)) return node.items.reduce<number>((deepest, pair) => Math.max(deepest, nestingDepth(pair.value, soFar + 1)), soFar);
+  return soFar;
+}
 
 /** The format's keys. `dx-` keys belong to the format; the other keys are the user's properties. */
 export const SAVE_COUNT_KEY = "dx-save-count";
@@ -382,8 +456,10 @@ function readFrontMatter(text: string): FrontMatter {
   const isFence = (line: string): boolean => line === "---" || line === "---\r";
   if (!isFence(lines[0] ?? "")) return { kind: "none", body: text };
   const closing = lines.findIndex((line, index) => index > 0 && isFence(line));
+  // No end: the whole text is the body.
   if (closing < 0) return { kind: "unreadable", body: text };
   const body = lines.slice(closing + 1).join("\n");
+  // Over its size: nothing of it reaches the parser, and the body alone is read.
   if (utf8Length(lines.slice(0, closing + 1).join("\n")) > FRONT_MATTER_MAX_BYTES) return { kind: "unreadable", body };
   let doc: ParsedDocument;
   try {
@@ -391,7 +467,7 @@ function readFrontMatter(text: string): FrontMatter {
   } catch {
     return { kind: "unreadable", body };
   }
-  if (doc.errors.length > 0 || doc.warnings.length > 0 || !isMap(doc.contents) || breaksSchema(doc.contents)) {
+  if (doc.errors.length > 0 || doc.warnings.length > 0 || !isMap(doc.contents) || breaksSchema(doc.contents) || nestingDepth(doc.contents, 0) > MAX_NESTING) {
     return { kind: "unreadable", body };
   }
   return { kind: "mapping", doc, data: doc.toJS() as Record<string, unknown>, body };
@@ -498,6 +574,8 @@ export interface Note {
   conflictCopyOf: string | null;
   /** True when the note has no front matter it can use, or no valid path: it is filed under `Unsorted/`. */
   unsorted: boolean;
+  /** True when the path in the container's meta is not the front matter's path. The front matter wins; the note is marked. */
+  metaDiffers: boolean;
 }
 
 function validSaveCount(value: unknown): number | null {
@@ -510,9 +588,9 @@ function validSaveCount(value: unknown): number | null {
  * no title, tags or properties; a missing or invalid title falls back to the file name;
  * a tag that is not valid is left out.
  */
-export function parseNote(content: string, id: string): Note {
+export function parseNote(content: string, id: string, metaName?: string): Note {
   const front = readFrontMatter(content);
-  if (front.kind !== "mapping" || typeof front.data.path !== "string" || !isNotePath(front.data.path)) {
+  if (front.kind !== "mapping") {
     const body = front.body;
     const path = unsortedPath(id);
     return {
@@ -527,9 +605,12 @@ export function parseNote(content: string, id: string): Note {
       saveCount: null,
       conflictCopyOf: null,
       unsorted: true,
+      metaDiffers: false,
     };
   }
-  const path = front.data.path;
+  // A path that is missing or not valid files the note under Unsorted; its other keys stay.
+  const pathOk = typeof front.data.path === "string" && isNotePath(front.data.path);
+  const path = pathOk ? (front.data.path as string) : unsortedPath(id);
   const title = validTitle(front.data.title);
   const frontTags = normalizeTags(typeof front.data.tags === "string" ? [front.data.tags] : Array.isArray(front.data.tags) ? front.data.tags : []);
   const properties = Object.fromEntries(Object.entries(front.data).filter(([key]) => key !== "path" && key !== "title" && key !== "tags" && !isDxKey(key)));
@@ -544,7 +625,8 @@ export function parseNote(content: string, id: string): Note {
     content,
     saveCount: validSaveCount(front.data[SAVE_COUNT_KEY]),
     conflictCopyOf: typeof front.data[CONFLICT_COPY_OF_KEY] === "string" ? front.data[CONFLICT_COPY_OF_KEY] : null,
-    unsorted: false,
+    unsorted: !pathOk,
+    metaDiffers: pathOk && metaName !== undefined && metaName !== path,
   };
 }
 
@@ -650,4 +732,9 @@ export function conflictCopy(note: Note, originId: string, now: Date, isTaken: (
   setValue(front.doc, CONFLICT_COPY_OF_KEY, originId);
   writeOrder(front.doc);
   return { path, content: writeFrontMatter(front.doc, front.body) };
+}
+
+/** A format character (zero-width, bidirectional) as a visible escape, so a title, a tag or a line cannot hide one where it is shown. */
+export function visibleEscapes(text: string): string {
+  return text.replace(/\p{Cf}/gu, (character) => `\\u{${(character.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`);
 }
