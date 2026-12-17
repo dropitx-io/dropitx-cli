@@ -10,6 +10,8 @@
  *   machine pushed and the server accepted. Only these are shown, searched and merged.
  * - `refused/<id>.json`: a version the check refused, kept aside for an item this machine
  *   has no version of its own for.
+ * - `trash/<id>.json`: the last version this machine synced of a deleted item, kept for 30
+ *   days, with the time of its tombstone.
  * - `state.json`: the cursor, the time of the last pull, the outbox (the writes this
  *   machine made that the server has not accepted yet, each sealed), the highest save count
  *   synced for each item, and the refused containers this machine answered already.
@@ -32,6 +34,7 @@ const STATE_FILE = "state.json";
 const ITEMS = "items";
 const ACCEPTED = "accepted";
 const REFUSED = "refused";
+const TRASH = "trash";
 const WRAPPED_KEY = /^[A-Za-z0-9_-]{80}$/;
 const STANDARD_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -82,6 +85,12 @@ export interface VaultState {
   counts: Record<string, number>;
   /** For each item id, the SHA-256 of every refused container this machine answered with a push of its own version. */
   repaired: Record<string, string[]>;
+}
+
+/** A deleted note as the trash keeps it: the last version this machine synced for the item, and when the server deleted it. Ciphertext only. */
+export interface TrashEntry {
+  item: VaultItem;
+  deletedAt: string;
 }
 
 /** An item as the cache holds it: a live one in full, or a tombstone's record. */
@@ -186,7 +195,7 @@ export class VaultCache {
     this.dir = join(root, vaultId);
   }
 
-  /** The file of an item in one of the three folders. Nothing but an item id becomes a file name. */
+  /** The file of an item in one of the folders. Nothing but an item id becomes a file name. */
   private file(folder: string, id: string): string {
     if (!isItemId(id)) throw new CacheError("That is not an item id.");
     return join(this.dir, folder, `${id}.json`);
@@ -286,6 +295,28 @@ export class VaultCache {
 
   refusedIds(): string[] {
     return this.ids(REFUSED);
+  }
+
+  /** The last version of a deleted item, as the trash keeps it; null when there is none. */
+  trash(id: string): TrashEntry | null {
+    return readJson(this.file(TRASH, id), (raw) => {
+      if (!isObject(raw) || !isText(raw.deleted_at) || Number.isNaN(Date.parse(raw.deleted_at))) throw new Error("shape");
+      return { item: toVersion(raw.item), deletedAt: raw.deleted_at };
+    }, `The trash entry for item ${id} cannot be read`);
+  }
+
+  /** Keeps a deleted item's last version. An entry for the same item is replaced: the trash keeps the last container. */
+  saveTrash(entry: TrashEntry): void {
+    mkdirSync(join(this.dir, TRASH), { recursive: true, mode: DIR_MODE });
+    writeFileAtomic(this.file(TRASH, entry.item.id), JSON.stringify({ item: entry.item, deleted_at: entry.deletedAt }));
+  }
+
+  removeTrash(id: string): void {
+    this.remove(TRASH, id);
+  }
+
+  trashIds(): string[] {
+    return this.ids(TRASH);
   }
 
   private writeVersion(folder: string, item: VaultItem): void {

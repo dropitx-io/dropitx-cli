@@ -193,6 +193,23 @@ describe("accepted and refused versions", () => {
     writeFileSync(join(vaultDir(VAULT_1), "accepted", `${itemId(7)}.json`), JSON.stringify({ id: itemId(7) }));
     expect(() => cache.accepted(itemId(7))).toThrow(CacheError);
   });
+
+  it("trash/<id>.json holds a version and the time of its tombstone, an entry for the same item replaces the last, and a file without a time cannot be read", () => {
+    const blobOf = (text: string): string => Buffer.from(text).toString("base64");
+    cache.saveTrash({ item: stored(itemId(1), blobOf("first")), deletedAt: "2026-12-17T14:30:05.000Z" });
+    cache.saveTrash({ item: stored(itemId(1), blobOf("second"), 3), deletedAt: "2026-12-18T14:30:05.000Z" });
+    expect(cache.trashIds()).toEqual([itemId(1)]);
+    expect(cache.trash(itemId(1))).toEqual({ item: stored(itemId(1), blobOf("second"), 3), deletedAt: "2026-12-18T14:30:05.000Z" });
+    const file = join(vaultDir(VAULT_1), "trash", `${itemId(1)}.json`);
+    expect(Object.keys(JSON.parse(readFileSync(file, "utf8")))).toEqual(["item", "deleted_at"]);
+    expect(mode(file)).toBe(0o600);
+    expect(cache.accepted(itemId(1))).toBeNull();
+    cache.removeTrash(itemId(1));
+    expect(cache.trash(itemId(1))).toBeNull();
+    expect(cache.trashIds()).toEqual([]);
+    writeFileSync(file, JSON.stringify({ item: stored(itemId(1)), deleted_at: "yesterday" }));
+    expect(() => cache.trash(itemId(1))).toThrow(CacheError);
+  });
 });
 
 describe("the hash of a container", () => {

@@ -20,6 +20,10 @@
  * version goes back over the refused one, once per refused container; with none, the
  * refused one is kept aside. A pull needs no key, so the check runs after it, in every
  * command that has the key, and on the item in a 409 body.
+ *
+ * The trash (section 9, "Deletes"): a tombstone carries no proof, so the last version this
+ * machine synced of the item is kept, as ciphertext, for 30 days, and only the user brings
+ * the note back from there.
  */
 import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
@@ -84,7 +88,7 @@ export async function pullVault(vaultId: string, proc: ProcessView, opts: SyncCl
   });
 }
 
-/** Pulls into a cache whose folder the caller has locked. Needs no account key. */
+/** Pulls into a cache whose folder the caller has locked. Needs no account key. At each pull, a trash entry older than 30 days is deleted. */
 export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Promise<PullResult> {
   const now = opts.now ?? (() => new Date());
   const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0, restores: 0, repaired: [] };
@@ -99,6 +103,7 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
     if (!page.has_more) break;
     since = page.cursor;
   }
+  purgeTrash(cache, now());
 
   // A staged write is based on a revision. When the server has moved its item on, the two
   // diverged while this machine was not looking, and the entry is marked from the item the cache holds.
@@ -122,15 +127,34 @@ function applyChange(cache: VaultCache, change: VaultChange, result: PullResult)
   if (cached !== null && cachedSeq(cached) >= change.seq) return;
   cache.saveItem(change);
   if (change.deleted) {
-    onTombstone(cache, change.id);
+    onTombstone(cache, change.id, change.updated_at);
     if (cached?.kind === "live") result.deleted += 1;
   } else if (cached === null) result.added += 1;
   else result.changed += 1;
 }
 
-/** What a tombstone leaves of an item: the server holds a flag, and the last version this machine synced is no longer a live note. */
-function onTombstone(cache: VaultCache, id: string): void {
+/** How long the trash keeps the last version of a deleted note. */
+export const TRASH_DAYS = 30;
+const TRASH_MS = TRASH_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * What a tombstone leaves of an item: the last version this machine synced goes to the
+ * trash, with the tombstone's time, and nothing of the item is a live note. A version kept
+ * aside goes too: the server dropped the item.
+ */
+function onTombstone(cache: VaultCache, id: string, deletedAt: string): void {
+  const accepted = cache.accepted(id);
+  if (accepted !== null) cache.saveTrash({ item: accepted, deletedAt });
   cache.removeAccepted(id);
+  cache.removeRefused(id);
+}
+
+/** At each pull: a trash entry more than 30 days old is deleted. */
+function purgeTrash(cache: VaultCache, now: Date): void {
+  for (const id of cache.trashIds()) {
+    const entry = cache.trash(id);
+    if (entry !== null && now.getTime() - Date.parse(entry.deletedAt) > TRASH_MS) cache.removeTrash(id);
+  }
 }
 
 /**
@@ -280,19 +304,23 @@ export interface VerifyResult {
   staged: { id: string; path: string }[];
   /** Of those, the ones met with nothing to send: the refused container was answered already, or the server reports no revision to replace. */
   unanswered: string[];
+  /** Of those, the ones ignored because the note's last synced state is a tombstone: the trash copy stays, and nothing is sent. */
+  ignored: string[];
 }
 
 /** What the check decided on one item. */
-type Verdict = { kind: "nothing" } | { kind: "accepted" } | { kind: "aside" } | { kind: "unanswered" } | { kind: "pushing"; path: string };
+type Verdict = { kind: "nothing" } | { kind: "accepted" } | { kind: "aside" } | { kind: "ignored" } | { kind: "unanswered" } | { kind: "pushing"; path: string };
 
 /**
  * The check on one item, with the key (the format document, section 9). Nothing to do for
  * an item the cache does not hold live, or that is the version already accepted. A version
  * is taken when it opens as a note, its save count has the document's form, and the count
  * is over the highest one synced for the item, or equals it in the very container that has
- * it. It then becomes the accepted version. Otherwise it is refused: kept aside when this
- * machine has no version of its own for the item; pushed back over, once per refused
- * container, when it has one.
+ * it. It then becomes the accepted version. Otherwise it is refused. A version of this
+ * machine's own for the item is the accepted one, or an edit of it waiting in the outbox:
+ * that goes back over the refused one, once per refused container. An item whose last
+ * synced state is a tombstone has its copy in the trash and is never pushed over: the
+ * refused version is ignored. With neither, the refused version is kept aside.
  */
 async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string, now: () => Date): Promise<Verdict> {
   const held = cache.item(id);
@@ -305,7 +333,10 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
   const state = cache.state();
   const highest = state.counts[id] ?? 0;
   const hash = containerSha256(item);
-  if (accepted !== null && hash !== null && (state.repaired[id] ?? []).includes(hash)) return { kind: "unanswered" };
+  // An edit of the item that waits in the outbox is a version of this machine's own too: it is not dropped.
+  const waiting = state.outbox.find((entry) => entry.id === id && entry.answers === undefined && (entry.state === "restore" || entry.base_revision > 0));
+  const own = accepted !== null || waiting !== undefined;
+  if (own && hash !== null && (state.repaired[id] ?? []).includes(hash)) return { kind: "unanswered" };
 
   const note = await readStoredItem(item, account);
   const count = note?.saveCount ?? null;
@@ -313,19 +344,22 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
   if (takes) {
     cache.saveAccepted(item);
     cache.removeRefused(id);
+    cache.removeTrash(id);
     // An entry that waited to push this machine's version back is no longer the check's: the server's version is good now.
     const outbox = state.outbox.map((entry) => (entry.id === id && entry.answers !== undefined ? withoutAnswers({ ...entry, state: "conflict" }) : entry));
     cache.saveState({ ...state, counts: { ...state.counts, [id]: count }, outbox });
     return { kind: "accepted" };
   }
 
-  if (accepted === null) {
+  if (!own) {
+    // An item whose last synced state is a tombstone is never pushed over by this rule: the trash copy stays.
+    if (cache.trash(id) !== null) return { kind: "ignored" };
     cache.saveRefused(item);
     return { kind: "aside" };
   }
   // A push-back is a replace: it goes out only from a revision of 1 or more.
   if (hash === null || item.revision < 1) return { kind: "unanswered" };
-  const ours = await readStoredItem(accepted, account);
+  const ours = waiting === undefined ? await readStoredItem(accepted as VaultItem, account) : await openEntry(waiting, account);
   if (ours === null) return { kind: "unanswered" };
   const answers = [...new Set([...(state.outbox.find((entry) => entry.id === id)?.answers ?? []), hash])];
   const existing = state.outbox.find((entry) => entry.id === id);
@@ -336,7 +370,7 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     // The entry's count is already one over the highest seen: it goes back as it is.
     entry = { ...existing, state: "restore", base_revision: item.revision, answers };
   } else {
-    entry = await sealEntry(cache, account, { id, baseRevision: item.revision, state: "restore", answers, content: (await openEntry(existing, account)).content, sealedAt: existing.sealed_at }, now);
+    entry = await sealEntry(cache, account, { id, baseRevision: item.revision, state: "restore", answers, content: ours.content, sealedAt: existing.sealed_at }, now);
   }
   cache.saveState({ ...cache.state(), outbox: withEntry(cache.state().outbox, entry) });
   return { kind: "pushing", path: ours.path };
@@ -355,13 +389,14 @@ function withoutAnswers(entry: PendingChange): PendingChange {
  */
 export async function verifyUnlocked(cache: VaultCache, account: UnlockedAccount, opts: SyncClock = {}): Promise<VerifyResult> {
   const now = opts.now ?? (() => new Date());
-  const result: VerifyResult = { refused: [], aside: [], staged: [], unanswered: [] };
+  const result: VerifyResult = { refused: [], aside: [], staged: [], unanswered: [], ignored: [] };
   for (const id of cache.itemIds()) {
     const verdict = await checkItem(cache, account, id, now);
     if (verdict.kind === "nothing" || verdict.kind === "accepted") continue;
     result.refused.push(id);
     if (verdict.kind === "aside") result.aside.push(id);
     else if (verdict.kind === "unanswered") result.unanswered.push(id);
+    else if (verdict.kind === "ignored") result.ignored.push(id);
     else result.staged.push({ id, path: verdict.path });
   }
   return result;
@@ -440,6 +475,8 @@ function recordTaken(cache: VaultCache, entry: PendingChange, meta: VaultItemMet
   cache.saveItem(item);
   cache.saveAccepted(item);
   cache.removeRefused(entry.id);
+  // The item is live on the server again: whatever the trash kept for it is done with.
+  cache.removeTrash(entry.id);
   const state = cache.state();
   const counts = { ...state.counts };
   if (entry.save_count !== null && entry.save_count > (counts[entry.id] ?? 0)) counts[entry.id] = entry.save_count;
@@ -566,7 +603,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         // refused live version gets this machine's version back over it, anything else is a conflict.
         if (answered.current) {
           cache.saveItem(answered.current);
-          if (answered.current.deleted) onTombstone(cache, entry.id);
+          if (answered.current.deleted) onTombstone(cache, entry.id, answered.current.updated_at);
           else {
             const verdict = await checkItem(cache, await key(), entry.id, now);
             if (verdict.kind === "pushing") {
@@ -656,4 +693,54 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   }
   result.waiting = state.outbox.length;
   return result;
+}
+
+/** How bringing a deleted note back from the trash ended. */
+export type RestoreOutcome =
+  /** The note is back, under its own id: its path, and the revision the server gave it. */
+  | { kind: "back"; path: string; revision: number }
+  /** The trash holds nothing for the id. */
+  | { kind: "missing" }
+  /** The item changed on the server after its tombstone, so it is live there, at this revision when the answer said it. The entry stays. */
+  | { kind: "changed"; revision: number | null }
+  /** The server reports the tombstone without a revision to bring the note back from. Nothing was sent, and the entry stays. */
+  | { kind: "no-revision" }
+  /** Nothing was written, and the entry stays: the sentence says why. */
+  | { kind: "failed"; message: string };
+
+/** Said of a restore the server did not take: the note is in the trash, not in the outbox. */
+const STAYS_IN_TRASH = "The note stays in the trash: run `dropitx vault restore` again later.";
+
+/**
+ * Brings a deleted note back from the trash (the format document, section 9, "Deletes").
+ * The vault is pulled first, so the item is as the server holds it now. Its last version is
+ * sealed again with the next save count and pushed once, on the revision of its tombstone:
+ * the API restores the item. When the server did not take it, the entry stays in the trash
+ * and nothing else is made: no copy, and no entry in the outbox.
+ */
+export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount, id: string, deps: PushDependencies = {}): Promise<RestoreOutcome> {
+  const now = deps.now ?? (() => new Date());
+  const wait = deps.wait ?? ((seconds: number) => new Promise<void>((resolve) => setTimeout(resolve, seconds * 1000)));
+  await pullUnlocked(cache, { now });
+  const trashed = cache.trash(id);
+  if (trashed === null) return { kind: "missing" };
+  const held = cache.item(id);
+  if (held === null || (held.kind === "deleted" && held.revision < 1)) return { kind: "no-revision" };
+  if (held.kind !== "deleted") return { kind: "changed", revision: held.item.revision };
+  const note = await readStoredItem(trashed.item, account);
+  if (note === null) return { kind: "failed", message: `The trashed copy of the note cannot be opened, so it was not brought back. ${STAYS_IN_TRASH}` };
+  const entry = await sealEntry(cache, account, { id, baseRevision: held.revision, state: "restore", content: note.content }, now);
+  const sent = await sendEntry(cache, entry, wait);
+  if (sent.outcome === "conflict") {
+    // The item is not at its tombstone's revision any more: the cache holds what it is now.
+    if (sent.current) cache.saveItem(sent.current);
+    return { kind: "changed", revision: sent.current?.revision ?? null };
+  }
+  if (sent.outcome === "stopped") {
+    const said = sent.message.replaceAll("`dropitx vault push`", "`dropitx vault restore`").replace(KEPT_NOTE_SENTENCE, "").trimEnd();
+    return { kind: "failed", message: `${said} ${STAYS_IN_TRASH}` };
+  }
+  recordTaken(cache, entry, sent.meta);
+  cache.removeTrash(id);
+  return { kind: "back", path: note.path, revision: sent.meta.revision };
 }

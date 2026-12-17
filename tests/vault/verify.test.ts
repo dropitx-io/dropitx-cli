@@ -70,7 +70,7 @@ describe("what the check accepts", () => {
     try {
       await api.seal(VAULT_1, note("a.md", "First.", 3), { id: itemId(1) });
       const { cache, found } = await opened();
-      expect(found).toEqual({ refused: [], aside: [], staged: [], unanswered: [] });
+      expect(found).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 1, blob: serverItem(itemId(1)).container!.toString("base64") });
       expect(cache.refusedIds()).toEqual([]);
       expect(state(cache).counts).toEqual({ [itemId(1)]: 3 });
@@ -87,7 +87,7 @@ describe("what the check accepts", () => {
       const { cache } = await opened();
       api.handBack(VAULT_1, itemId(1));
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
       expect(state(cache).counts).toEqual({ [itemId(1)]: 3 });
     } finally {
@@ -102,7 +102,7 @@ describe("what the check accepts", () => {
       const { cache } = await opened();
       await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 5), { saveCount: 5 });
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
       expect(state(cache).counts).toEqual({ [itemId(1)]: 5 });
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Second.\n");
@@ -156,7 +156,7 @@ describe("what the check refuses", () => {
       const badHash = hashOfServer(itemId(1));
       await pullUnlocked(cache);
       const found = await verifyUnlocked(cache, account);
-      expect(found).toEqual({ refused: [itemId(1)], aside: [], staged: [{ id: itemId(1), path: "a.md" }], unanswered: [] });
+      expect(found).toEqual({ refused: [itemId(1)], aside: [], staged: [{ id: itemId(1), path: "a.md" }], unanswered: [], ignored: [] });
       // Our version is what the index shows; nothing of the refused one.
       const index = await buildIndex(cache, account);
       expect(index.notes.map((entry) => [entry.id, entry.path, entry.body, entry.revision])).toEqual([[itemId(1), "a.md", "Second.\n", 2]]);
@@ -176,7 +176,7 @@ describe("what the check refuses", () => {
       // The server hands the same refused container back once more: it was answered, so nothing is sent again.
       api.handBack(VAULT_1, itemId(1), bad);
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toHaveLength(2);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n" });
@@ -192,7 +192,7 @@ describe("what the check refuses", () => {
       await api.seal(VAULT_1, note("a.md", "Good."), { id: itemId(1) });
       await api.seal(VAULT_1, note("b.md", "No count.", null), { id: itemId(2), saveCount: null });
       const { cache, found } = await opened();
-      expect(found).toEqual({ refused: [itemId(2)], aside: [itemId(2)], staged: [], unanswered: [] });
+      expect(found).toEqual({ refused: [itemId(2)], aside: [itemId(2)], staged: [], unanswered: [], ignored: [] });
       expect(cache.acceptedIds()).toEqual([itemId(1)]);
       expect(cache.refusedIds()).toEqual([itemId(2)]);
       expect(cache.refused(itemId(2))).toMatchObject({ revision: 1 });
@@ -219,7 +219,7 @@ describe("what the check refuses", () => {
       expect(cache.refusedIds()).toEqual([itemId(1)]);
       await api.replace(VAULT_1, itemId(1), note("a.md", "Fixed.", 1), { saveCount: 1 });
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
       expect(cache.refusedIds()).toEqual([]);
       expect(cache.acceptedIds()).toEqual([itemId(1)]);
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Fixed.\n");
@@ -237,7 +237,7 @@ describe("what the check refuses", () => {
       // An answer outside the contract: a live item at revision 0.
       serverItem(itemId(1)).revision = 0;
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toEqual([]);
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("First.\n");

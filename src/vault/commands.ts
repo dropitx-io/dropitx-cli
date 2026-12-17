@@ -1,5 +1,6 @@
 /**
- * `dropitx vault …`: list, create, pull, push, status, put, get, search and backlinks.
+ * `dropitx vault …`: list, create, pull, push, status, put, get, search, backlinks, trash
+ * and restore.
  *
  * The key and the plain text never leave the machine: a push sends sealed containers,
  * and the cache on disk holds ciphertext only. A write is staged in the outbox before it
@@ -38,11 +39,11 @@ import type { CliIO } from "../program.js";
 import { terminalSafe } from "../terminal.js";
 import { VaultCache } from "./cache.js";
 import { createVault, getAccount, listVaults } from "./client.js";
-import { VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, vaultNameProblem, visibleEscapes } from "./format.js";
-import { buildIndex, type NoteRecord, type VaultIndex } from "./index.js";
+import { isItemId, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, vaultNameProblem, visibleEscapes } from "./format.js";
+import { buildIndex, type NoteRecord, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
-import { type PushResult, type Repaired, pullVault, pushPulled, pushUnlocked, pushVault, stageWrite, verifyUnlocked } from "./sync.js";
+import { type PushResult, type Repaired, pullVault, pushPulled, pushUnlocked, pushVault, restoreTrashed, stageWrite, verifyUnlocked } from "./sync.js";
 
 /** What `program.ts` hands the vault commands, so this module never touches `process`. */
 export interface VaultCommandContext {
@@ -308,16 +309,21 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
             }
             // With a passphrase given without a prompt, what the cache holds is checked, and a refused version is pushed back over.
             let repaired: Repaired[] = [];
+            let refusedNow: string[] = [];
             if (key !== null) {
               const account = await key.get();
-              const staged = (await verifyUnlocked(cache, account)).staged.map((back) => back.id);
+              const found = await verifyUnlocked(cache, account);
+              refusedNow = found.refused;
+              const staged = found.staged.map((back) => back.id);
               if (staged.length > 0) repaired = (await pushPulled(cache, { unlock: async () => account, keyAtHand: true }, staged)).repaired;
             }
             const held = cache.state();
             const aside = cache.refusedIds();
+            const trashed = cache.trashIds().length;
             const pushingBack = held.outbox.filter((entry) => entry.answers !== undefined).map((entry) => entry.id);
-            const bad = new Set([...Object.keys(held.repaired), ...aside, ...pushingBack]);
-            return { state: held, live, deleted, cache, bad, aside, repaired };
+            // A refused version met now counts too, as one ignored for a deleted note does: its copy is in the trash.
+            const bad = new Set([...Object.keys(held.repaired), ...aside, ...pushingBack, ...refusedNow]);
+            return { state: held, live, deleted, trashed, cache, bad, aside, repaired };
           });
         });
         const conflicts = state.state.outbox.filter((entry) => entry.state === "conflict").length;
@@ -325,7 +331,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         line(`Vault ${target}`);
         line(`Cursor: ${state.state.cursor}`);
         line(`Last pull: ${state.state.pulled_at ?? "never"}`);
-        line(`Notes: ${state.live} live, ${state.deleted} deleted`);
+        line(`Notes: ${state.live} live, ${state.deleted} deleted, ${state.trashed} in the trash`);
         line(`Local changes: ${state.state.outbox.length - conflicts - restores} waiting, ${conflicts} in conflict, ${restores} to restore`);
         if (state.bad.size > 0) {
           const back = Object.values(state.state.repaired).filter((hashes) => hashes.length > 0).length;
@@ -482,6 +488,63 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const links = index.backlinks(path);
         if (links.length === 0) line(`No notes link to ${safe(path)}.`);
         for (const link of links) line(`${safe(link.from.path)}  ${safe(link.from.title)}  ${link.line}: ${safe(link.text)}`);
+      });
+    });
+
+  vault
+    .command("trash")
+    .description("List the notes in the trash: the last version of each deleted note, kept for 30 days. Paths are shown when the passphrase is given with --key-stdin or DROPITX_PASSPHRASE; this command never asks.")
+    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .option("--key-stdin", KEY_STDIN)
+    .action(async (wanted: string | undefined, flags: KeyFlags) =>
+      withGivenKey(flags, async (key) => {
+        const target = await resolveVault(wanted, key);
+        const entries = await orFail(async () => {
+          const cache = new VaultCache(target);
+          return withLock(cache.dir, proc, async () => {
+            const rows: { id: string; deletedAt: string; path: string | null }[] = [];
+            const account = key === null ? null : await key.get();
+            for (const id of cache.trashIds()) {
+              const entry = cache.trash(id);
+              if (entry === null) continue;
+              // Without the key the path stays unknown; with it, a copy that does not open says so.
+              const path = account === null ? null : ((await readStoredItem(entry.item, account))?.path ?? "(cannot be opened)");
+              rows.push({ id, deletedAt: entry.deletedAt, path });
+            }
+            // Oldest first: what expires soonest comes first.
+            return rows.sort((left, right) => left.deletedAt.localeCompare(right.deletedAt));
+          });
+        });
+        for (const entry of entries) {
+          line(entry.path === null ? `${entry.id}  ${entry.deletedAt}` : `${entry.id}  ${entry.deletedAt}  ${safe(entry.path)}`);
+        }
+        if (key === null && entries.length > 0) line("Paths are locked: pass the passphrase with --key-stdin, or set DROPITX_PASSPHRASE, to show them.");
+      }),
+    );
+
+  vault
+    .command("restore")
+    .description("Bring a deleted note back from the trash: it is saved again as a new version of the same item, on the revision of its tombstone.")
+    .usage("<vault> <id>")
+    .argument("<vault>", "A vault id or its exact name")
+    .argument("<id>", "The item id, as `dropitx vault trash` lists it")
+    .option("--key-stdin", KEY_STDIN)
+    .action(async (wanted: string, id: string, flags: KeyFlags) => {
+      ctx.refuseKeyStdinOnTerminal(flags);
+      const usage = "Usage: dropitx vault restore <vault> <id>";
+      if (!isItemId(id)) return ctx.failUsage(`Error: "${safe(id)}" is not an item id.`, usage);
+      await withKey(flags, async (key) => {
+        const target = await resolveVault(wanted, key);
+        const account = await key.get();
+        const cache = new VaultCache(target);
+        const outcome = await orFail(() => withLock(cache.dir, proc, () => restoreTrashed(cache, account, id)));
+        if (outcome.kind === "back") return line(`The note is back: ${safe(outcome.path)} (item ${id}, revision ${outcome.revision}).`);
+        if (outcome.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the notes in the trash.");
+        if (outcome.kind === "changed") {
+          return ctx.fail(`Error: The note changed on the server after it was deleted${outcome.revision === null ? "" : ` (now revision ${outcome.revision})`}, so it was not brought back. It stays in the trash.`);
+        }
+        if (outcome.kind === "no-revision") return ctx.fail("Error: The server says the note was deleted but gives no revision to bring it back from. It stays in the trash.");
+        return ctx.fail(`Error: ${safe(outcome.message)}`);
       });
     });
 }

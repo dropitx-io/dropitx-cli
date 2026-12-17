@@ -56,11 +56,11 @@ async function stageOffline(id: string, baseRevision: number, content: string): 
 }
 
 describe("help", () => {
-  it("the root help lists vault, and the vault help lists its nine commands", async () => {
+  it("the root help lists vault, and the vault help lists its eleven commands", async () => {
     const root = await vault(["--help"]);
     expect(root.out).toMatch(/\bvault\b/);
     const help = await vault(["--help"]);
-    for (const name of ["list", "create", "pull", "push", "status", "put", "get", "search", "backlinks"]) {
+    for (const name of ["list", "create", "pull", "push", "status", "put", "get", "search", "backlinks", "trash", "restore"]) {
       expect(help.out, name).toMatch(new RegExp(`^  ${name} `, "m"));
     }
     expect(help.code).toBe(0);
@@ -403,7 +403,7 @@ describe("vault status", () => {
       `Vault ${VAULT_1}`,
       "Cursor: 3",
       expect.stringMatching(/^Last pull: \d{4}-\d{2}-\d{2}T/),
-      "Notes: 1 live, 1 deleted",
+      "Notes: 1 live, 1 deleted, 0 in the trash",
       "Local changes: 0 waiting, 0 in conflict, 0 to restore",
       "Duplicate paths: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
       "Unsorted notes: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
@@ -563,6 +563,100 @@ describe("vault put", () => {
     const result = await withKey(["put", "bin.md", file]);
     expect(result.code).toBe(1);
     expect(errors(result.io)[0]).toContain("UTF-8");
+  });
+});
+
+describe("vault trash", () => {
+  /** Puts one note in the trash: it is read here, then deleted on another device, and that is pulled. */
+  async function trashed(): Promise<string> {
+    await api.seal(VAULT_1, note("a.md", "Gone."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    api.tombstone(VAULT_1, itemId(1));
+    await vault(["pull"]);
+    return api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.updatedAt;
+  }
+  const lockedPaths = "Paths are locked: pass the passphrase with --key-stdin, or set DROPITX_PASSPHRASE, to show them.";
+
+  it("lists each entry with its id and the time of its delete, and its path when a passphrase is given; without one it says the paths are locked", async () => {
+    const deletedAt = await trashed();
+    const locked = await vault(["trash"]);
+    expect(locked.code).toBe(0);
+    expect(outLines(locked.io)).toEqual([`${itemId(1)}  ${deletedAt}`, lockedPaths]);
+    const open = await withKey(["trash"]);
+    expect(outLines(open.io)).toEqual([`${itemId(1)}  ${deletedAt}  a.md`]);
+  });
+
+  it("a refused version of a deleted note is ignored: nothing is sent, the entry stays, and status counts the bad version on the server", async () => {
+    await trashed();
+    // The server holds a live version of the item again, one whose count fell behind.
+    await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 1), { saveCount: 1 });
+    await vault(["pull"]);
+    const { out } = await withKey(["status"]);
+    expect(out).toContain("1 note has a bad or older version on the server; none pushed back.");
+    expect(pushes()).toEqual([]);
+    expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
+  });
+
+  it("an empty trash prints nothing, with or without a passphrase, and never asks", async () => {
+    for (const io of [(await vault(["trash"])).io, (await withKey(["trash"])).io]) {
+      expect(outLines(io)).toEqual([]);
+      expect(io.hiddenQuestions).toEqual([]);
+    }
+  });
+
+  it("status shows how many notes are in the trash", async () => {
+    await trashed();
+    const { out } = await vault(["status"]);
+    expect(out).toContain("Notes: 0 live, 1 deleted, 1 in the trash");
+  });
+});
+
+describe("vault restore", () => {
+  /** Puts one note in the trash, as `vault trash` tests do. */
+  async function trashed(): Promise<void> {
+    await api.seal(VAULT_1, note("a.md", "Gone."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    api.tombstone(VAULT_1, itemId(1));
+    await vault(["pull"]);
+  }
+
+  it("brings the note back under its own id and path and says so; the trash is empty after", async () => {
+    await trashed();
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect(restored.code).toBe(0);
+    expect(outLines(restored.io)).toEqual([`The note is back: a.md (item ${itemId(1)}, revision 3).`]);
+    expect(pushes()).toEqual(["2"]);
+    expect(outLines((await vault(["trash"])).io)).toEqual([]);
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Gone.", 2));
+  });
+
+  it("the note changed on the server after its delete: it is not brought back, the entry stays, and the command says so with the revision", async () => {
+    await trashed();
+    // Another device puts the note back before this command's push arrives.
+    api.setOverride(async (request) => {
+      if (request.method === "PUT") await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
+      return undefined;
+    });
+    const restore = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect(restore.code).toBe(1);
+    expect(errors(restore.io)).toEqual(["Error: The note changed on the server after it was deleted (now revision 3), so it was not brought back. It stays in the trash."]);
+    expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
+  });
+
+  it("an id that is not in the trash is exit 1; one that is not an item id is a usage error; nothing is sent either way", async () => {
+    const missing = await withKey(["restore", VAULT_1, itemId(9)]);
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain(`Item ${itemId(9)} is not in the trash`);
+    const bad = await withKey(["restore", VAULT_1, "not-an-id"]);
+    expect(bad.code).toBe(2);
+    expect(pushes()).toEqual([]);
+  });
+
+  it("asks for the passphrase, hidden, when no other source gives it", async () => {
+    await trashed();
+    const { code, io } = await vault(["restore", VAULT_1, itemId(1)], { hidden: [PASSPHRASE] });
+    expect(code).toBe(0);
+    expect(io.hiddenQuestions).toEqual(["Account passphrase: "]);
   });
 });
 

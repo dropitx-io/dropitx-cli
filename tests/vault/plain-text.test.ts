@@ -157,12 +157,18 @@ describe("no plain text on disk", () => {
     await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: 1 });
     const repaired = await cli(["search", VAULT_NAME, "quixotic"]);
     expect(repaired.stdout()).toContain(`The server had an older version of ${PATH}; your version was saved again`);
+    // A note deleted on another device: its last version moves to the trash.
+    const linkItem = await serverNoteWith(VAULT_2, "See [[secret/plan]]");
+    api.tombstone(VAULT_2, linkItem.id);
+    const after = await cli(["pull", VAULT_NAME]);
+    expect(after.stdout()).toContain("1 deleted");
 
     // Every byte of ~/.dropitx: the cache folder, and nothing else it might have written.
     const files = filesUnder(join(env.home(), ".dropitx"));
-    // The server's last answers, the accepted versions, the one kept aside, and the state.
+    // The server's last answers, the accepted versions, the one kept aside, the one in the trash, and the state.
     expect(files.filter((path) => path.includes("/items/")).length).toBeGreaterThanOrEqual(4);
-    expect(files.filter((path) => path.includes("/accepted/"))).toHaveLength(3);
+    expect(files.filter((path) => path.includes("/accepted/"))).toHaveLength(2);
+    expect(files.filter((path) => path.includes("/trash/"))).toEqual([join(env.home(), ".dropitx", "vaults", VAULT_2, "trash", `${linkItem.id}.json`)]);
     expect(files.filter((path) => path.includes("/refused/"))).toEqual([join(env.home(), ".dropitx", "vaults", VAULT_2, "refused", `${aside.id}.json`)]);
     for (const path of files) {
       // A file is named by an id or by its role, never by a note.
