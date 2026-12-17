@@ -564,7 +564,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           });
         });
         for (const entry of entries) {
-          line(entry.path === null ? `${entry.id}  ${entry.deletedAt}` : `${entry.id}  ${entry.deletedAt}  ${safe(entry.path)}`);
+          // The time is the server's text too: it reaches the terminal by the same road as a path.
+          line(entry.path === null ? `${entry.id}  ${safe(entry.deletedAt)}` : `${entry.id}  ${safe(entry.deletedAt)}  ${safe(entry.path)}`);
         }
         if (key === null && entries.length > 0) line("Paths are locked: pass the passphrase with --key-stdin, or set DROPITX_PASSPHRASE, to show them.");
       }),

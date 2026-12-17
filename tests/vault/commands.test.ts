@@ -882,6 +882,18 @@ describe("vault trash", () => {
     expect(pushes()).toEqual([]);
   });
 
+  it("a time of delete from the server that holds a control character is shown without it: nothing that can steer the terminal reaches stdout", async () => {
+    await api.seal(VAULT_1, note("a.md", "Gone."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    api.tombstone(VAULT_1, itemId(1));
+    // A server's time that V8's date parser accepts, with a vertical tab at its end.
+    api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.updatedAt = "Dec 17 2026\u000b";
+    await vault(["pull"]);
+    const listed = await withKey(["trash"]);
+    expect(outLines(listed.io)).toEqual([`${itemId(1)}  Dec 17 2026  a.md`]);
+    expect(listed.out).not.toContain("\u000b");
+  });
+
   it("a refused version of a deleted note is ignored: nothing is sent, the entry stays, and status counts the bad version on the server", async () => {
     await trashed();
     // The server holds a live version of the item again, one whose count fell behind.
