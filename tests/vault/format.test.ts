@@ -149,7 +149,7 @@ describe("section 5: the path", () => {
   it("a device name is refused in any mix of cases, and only as the whole name", () => {
     for (const name of ["con", "PRN", "Aux", "nul", "com1", "COM9", "lpt1", "LPT9"]) expect(isNotePath(`${name}.md`), name).toBe(false);
     for (const fine of ["conclusion.md", "auxiliary.md", "con/plan.md", "aux/plan.md", "com10.md", "console.md", "lpt.md", "com.md", "nulex.md", "conx.1.md"]) expect(notePathProblem(fine), fine).toBeNull();
-    // The name before its first dot counts too (round 2), and so do the superscript digits.
+    // The name before its first dot counts too, and so do the superscript digits.
     for (const bad of ["nul.x.md", "con.1.md", "com¹.md", "LPT³.md", "aux..md".replace("..md", ".a.md")]) expect(notePathProblem(bad), bad).not.toBeNull();
   });
 
