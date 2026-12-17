@@ -326,13 +326,27 @@ export function nextFreePath(path: string, taken: readonly string[]): string {
 
 // Title and tags: document, section 6.
 
+const MAX_TITLE_CODE_POINTS = 255;
+
+/**
+ * Why a string cannot be a note's title, in a sentence, or null when it can be one
+ * (document, section 6): at most 255 code points, on one line, no whitespace at its ends,
+ * and no character that rule 3 of section 5 forbids in a path.
+ */
+export function titleProblem(title: string): string | null {
+  if (title.includes("\n") || title.includes("\r")) return "The title has a line break in it: a title is one line.";
+  const count = codePointCount(title);
+  if (count > MAX_TITLE_CODE_POINTS) return `The title is over ${MAX_TITLE_CODE_POINTS} characters (${count}).`;
+  if (hasWhitespaceEnds(title)) return "The title has whitespace at one of its ends.";
+  for (const character of title) {
+    if (isForbiddenPathChar(character)) return "The title has a character that is not allowed in it (a control, format or invisible one).";
+  }
+  return null;
+}
+
 /** `title`: a string of at most 255 code points, on one line, no whitespace at its ends, and no character that rule 3 of section 5 forbids in a path. */
 export function isValidTitle(title: string): boolean {
-  if (typeof title !== "string" || title.length === 0) return false;
-  if (title.includes("\n") || title.includes("\r")) return false;
-  if (codePointCount(title) > 255) return false;
-  if (hasWhitespaceEnds(title)) return false;
-  return !hasForbiddenPathChar(title);
+  return typeof title === "string" && title.length > 0 && titleProblem(title) === null;
 }
 
 /** The title when the front matter `title` is a valid one, else null. */
@@ -368,6 +382,9 @@ export function isTag(tag: string): boolean {
 }
 
 const sameTag = (left: string, right: string): boolean => pathKey(left) === pathKey(right);
+
+/** The most code points a property key may have (document, section 6: "A key is at most 200 code points"). */
+export const PROPERTY_KEY_MAX_CODE_POINTS = 200;
 
 /** The valid tags of a list, each once after NFC and full case folding, in the order they first appear, at most MAX_TAGS of them. */
 export function normalizeTags(tags: readonly unknown[]): string[] {

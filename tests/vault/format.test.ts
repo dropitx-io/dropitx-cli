@@ -31,6 +31,7 @@ import {
   samePath,
   serializeNote,
   tagMatches,
+  titleProblem,
   VAULT_NAME_CONTAINER_MAX_BYTES,
   VAULT_NAME_META,
   vaultNameProblem,
@@ -331,6 +332,19 @@ describe("section 8: reading a note that breaks a rule", () => {
     const set = parseNote(withFrontMatter(`path: projects/alpha/plan.md\ntitle: "${"t".repeat(255)}"\n`), ID);
     expect(set.title).toBe("t".repeat(255));
     expect(set.titleIsSet).toBe(true);
+  });
+
+  it("a title is refused with the rule it breaks: a line break, more than 255 code points, whitespace at an end, or a character rule 3 of section 5 forbids", () => {
+    expect(titleProblem("Plan")).toBeNull();
+    // 255 code points, whatever their UTF-16 length.
+    expect(titleProblem("\u{1D11E}".repeat(255))).toBeNull();
+    expect(titleProblem("One\nTwo")).toBe("The title has a line break in it: a title is one line.");
+    expect(titleProblem("One\rTwo")).toBe("The title has a line break in it: a title is one line.");
+    expect(titleProblem("x".repeat(256))).toBe("The title is over 255 characters (256).");
+    expect(titleProblem("Padded ")).toBe("The title has whitespace at one of its ends.");
+    for (const bad of ["Plan\u001b[31m", "Plan\u202E", "Plan\u200B", "Plan\uFEFF", "Plan\u00AD", "Plan\u3164"]) {
+      expect(titleProblem(bad), JSON.stringify(bad)).toBe("The title has a character that is not allowed in it (a control, format or invisible one).");
+    }
   });
 
   it("dx-save-count missing or not a whole number of 1 or more: the note opens without one", () => {

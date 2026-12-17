@@ -19,7 +19,7 @@ import { z } from "zod";
 import { type UnlockedAccount } from "../account-key.js";
 import { utf8Encode } from "../crypto/index.js";
 import { VaultCache } from "./cache.js";
-import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, serializeNote } from "./format.js";
+import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, PROPERTY_KEY_MAX_CODE_POINTS, serializeNote, titleProblem } from "./format.js";
 import { type NoteRecord, type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, VaultChoiceError, findVaultId, openVault, planSave } from "./service.js";
@@ -109,11 +109,16 @@ export function registerVaultTools(server: McpServer, options: VaultToolOptions)
   };
 
   /** Checks what `vault_write` was given against the limits, before any request is made. */
-  const checkedWrite = (a: { vault?: string; path: string; body: string; tags?: unknown; properties?: unknown; expected_revision?: number }): void => {
+  const checkedWrite = (a: { vault?: string; path: string; body: string; title?: string; tags?: unknown; properties?: unknown; expected_revision?: number }): void => {
     limited("vault", a.vault, TEXT_MAX);
     limited("path", a.path, TEXT_MAX);
     const problem = notePathProblem(a.path.normalize("NFC"));
     if (problem !== null) throw new Error(`"${a.path}" is not a valid note path: ${problem}`);
+    // A title is stored as it was given or not at all (the format document, section 6): one that document refuses is never written, and never replaced.
+    if (a.title !== undefined && a.title !== "") {
+      const refused = titleProblem(a.title);
+      if (refused !== null) throw new Error(refused);
+    }
     const bodyBytes = utf8Encode(a.body).length;
     if (bodyBytes > BODY_MAX_BYTES) throw new Error(`body is over 8 MiB of UTF-8 (${count(bodyBytes)} bytes).`);
     if (a.tags !== undefined) {
@@ -128,6 +133,7 @@ export function registerVaultTools(server: McpServer, options: VaultToolOptions)
       const properties = a.properties;
       if (typeof properties !== "object" || properties === null || Array.isArray(properties)) throw new Error("properties must be an object.");
       for (const key of Object.keys(properties)) {
+        if (Array.from(key).length > PROPERTY_KEY_MAX_CODE_POINTS) throw new Error(`A property key is at most ${PROPERTY_KEY_MAX_CODE_POINTS} characters.`);
         if (key === "path" || key === "title" || key === "tags") throw new Error("properties cannot hold path, title or tags: they are the note's own.");
         if (isDxKey(key)) throw new Error("properties cannot hold a key that starts with dx-: those belong to the format.");
       }
@@ -237,10 +243,13 @@ ${helpers.notice}
         vault: Optional vault id or exact name. Left out when the account has one vault.
         path: The note's path, like ideas/plan.md (a relative path that ends in .md).
         body: The note's body, as Markdown (at most 8 MiB).
-        title: Optional title. Omitted, a note that already has one keeps it.
+        title: Optional title: at most 255 characters, on one line, with no
+            whitespace at its ends. Omitted, a note that already has one keeps it;
+            an empty string leaves the note with no title.
         tags: Optional list of tags (at most 100). Omitted, the note keeps its own.
-        properties: Optional object of other front matter keys (at most 64 KiB as
-            YAML). It cannot hold path, title or tags. Omitted, the note keeps its own.
+        properties: Optional object of other front matter keys (each key at most
+            200 characters; at most 64 KiB as YAML). It cannot hold path, title or
+            tags. Omitted, the note keeps its own.
         expected_revision: Optional revision this write is based on, as vault_read
             answered it. Omitted, the revision of the note on this machine is sent.
 

@@ -358,8 +358,15 @@ describe("vault_write", () => {
       { args: { path: "a.md", body: "x", properties: { title: "T" } }, why: "title" },
       { args: { path: "a.md", body: "x", properties: { tags: [1] } }, why: "tags" },
       { args: { path: "a.md", body: "x", properties: { "dx-later": 1 } }, why: "dx-" },
+      { args: { path: "a.md", body: "x", properties: { ["k".repeat(201)]: 1 } }, why: "200" },
       { args: { path: "a.md", body: "x", expected_revision: -1 }, why: "revision" },
       { args: { path: "a.md" }, why: "body" },
+      // A title the format document refuses (section 6): more than 255 code points, on more than one line (YAML that would read as more keys), whitespace at an end, a control or format character.
+      { args: { path: "a.md", body: "x", title: "t".repeat(256) }, why: "over 255 characters (256)" },
+      { args: { path: "a.md", body: "x", title: "Plan\nowner: someone else" }, why: "line break" },
+      { args: { path: "a.md", body: "x", title: " Padded " }, why: "whitespace at one of its ends" },
+      { args: { path: "a.md", body: "x", title: "Plan \u001b[31m" }, why: "not allowed in it" },
+      { args: { path: "a.md", body: "x", title: "Plan \u202Ereversed" }, why: "not allowed in it" },
     ];
     for (const { args, why } of cases) {
       const before = api.state.log.length;
@@ -369,6 +376,23 @@ describe("vault_write", () => {
       expect(api.state.log.length, JSON.stringify(args).slice(0, 60)).toBe(before);
     }
     expect(new VaultCache(VAULT_1).state().outbox).toEqual([]);
+  });
+
+  it("a title the format document refuses is refused before any request, and the note is never stored with it or with another in its place", async () => {
+    const first = parsed(await call("vault_write", { path: "a.md", body: "First.", title: "Kept" }));
+    const refused = await call("vault_write", { path: "a.md", body: "Second.", title: "t".repeat(300) });
+    expect(refused.isError).toBe(true);
+    expect(text(refused)).toContain("The title is over 255 characters (300).");
+    expect(api.state.log.filter((request) => request.method === "PUT")).toHaveLength(1);
+    expect(await liveText(String(first.item_id))).toBe("---\npath: a.md\ntitle: Kept\ndx-save-count: 1\n---\nFirst.");
+    // 255 code points count as 255, whatever their UTF-16 length: a title of astral characters is valid.
+    const edge = parsed(await call("vault_write", { path: "a.md", body: "Third.", title: "\u{1D11E}".repeat(255) }));
+    expect(edge.pushed).toBe(true);
+    expect((await liveText(String(first.item_id)))!.startsWith(`---\npath: a.md\ntitle: ${"\u{1D11E}".repeat(255)}\n`)).toBe(true);
+    // An empty title is no title: the note has none afterwards, and its name is its title.
+    const cleared = parsed(await call("vault_write", { path: "a.md", body: "Fourth.", title: "" }));
+    expect(cleared.pushed).toBe(true);
+    expect((await liveText(String(first.item_id)))!.startsWith("---\npath: a.md\ndx-save-count: 3\n")).toBe(true);
   });
 
   it("a path that cannot exist beside a live note is refused before anything is staged", async () => {
