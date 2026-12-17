@@ -533,6 +533,42 @@ describe("vault status", () => {
     expect(existsSync(join(env.home(), ".dropitx", "vaults", VAULT_1, "state.json"))).toBe(true);
   });
 
+  it("a push that sends a conflict copy says so: in the push that makes it, and in a later push that sends a copy left waiting", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
+    // Storage is exactly full: only the copy's create is refused, and the copy waits in the outbox.
+    api.state.limits.storageLimitBytes = api.state.limits.storageUsedBytes + 512 + api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.container!.length;
+    const failed = await withKey(["push", VAULT_1]);
+    expect([failed.code, outLines(failed.io)]).toEqual([1, ["Still waiting: 1."]]);
+    expect(errors(failed.io)[0]).toMatch(/^Error: Storage is full: \d+ of \d+ bytes used\. Nothing was sent\. The note is kept on this machine, and `dropitx vault push` will send it later\.$/);
+    api.state.limits.storageLimitBytes = 1024 * 1024 * 1024;
+    const later = await withKey(["push", VAULT_1]);
+    expect([later.code, outLines(later.io)]).toEqual([0, [expect.stringMatching(/^Pushed the conflict copy \(item [0-9a-f-]{36}, revision 1\)\.$/), "Still waiting: 0."]]);
+
+    // A push that makes the copy and sends it in the same push names the copy once: that line says it is one.
+    await stageOffline(itemId(1), 2, note("a.md", "Edited once more."));
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere again.", 3));
+    const made = await withKey(["push", VAULT_1]);
+    expect([made.code, outLines(made.io)]).toEqual([0, [expect.stringMatching(/^Conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC( 2)?\)\.md \(item [0-9a-f-]{36}\)\.$/), "Still waiting: 0."]]);
+  });
+
+  it("a push that fails on the network ends with the kept sentence, whether its pull or its send fails", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    api.setOverride((req) => (req.method === "PUT" ? { status: 0, drop: true } : undefined));
+    const sendFails = await withKey(["push", VAULT_1]);
+    expect(sendFails.code).toBe(1);
+    expect(errors(sendFails.io)).toEqual([expect.stringMatching(/^Error: Network error: .+ The note is kept on this machine, and `dropitx vault push` will send it later\.$/)]);
+    api.setOverride((req) => (req.path.endsWith("/changes") ? { status: 0, drop: true } : undefined));
+    const pullFails = await withKey(["push", VAULT_1]);
+    expect(pullFails.code).toBe(1);
+    expect(errors(pullFails.io)).toEqual([expect.stringMatching(/^Error: Network error: .+ The note is kept on this machine, and `dropitx vault push` will send it later\.$/)]);
+    expect(outLines((await vault(["status"])).io)).toContain("Local changes: 1 waiting, 0 in conflict, 0 to restore");
+  });
+
   it("counts the local edits that wait to put a deleted note back, among the local changes", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await vault(["pull"]);
@@ -608,6 +644,31 @@ describe("vault put", () => {
     const refused = await withKey(["put", VAULT_1, "ideas/what?.md", file]);
     expect([refused.code, errors(refused.io)[0]]).toEqual([2, 'Error: "ideas/what?.md" is not a valid note path: A part of the path has a character that is not allowed in a path.']);
     expect(api.state.vaults.get(VAULT_1)!.items.size).toBe(0);
+  });
+
+  it("a first put on a machine that never pulled, for a path the server has: the sentence says that, not that the note changed", async () => {
+    await api.seal(VAULT_1, note("ideas/plan.md", "From the server."), { id: itemId(1) });
+    const file = join(env.home(), "plan.md");
+    writeFileSync(file, note("ideas/plan.md", "Written here."));
+    const put = await withKey(["put", VAULT_1, "ideas/plan.md", file]);
+    expect(put.code).toBe(0);
+    expect(outLines(put.io)).toEqual([
+      expect.stringMatching(
+        new RegExp("^A note with this path is already on the server \\(this machine had not pulled it\\)\\. Your text is saved as a conflict copy: ideas/plan \\(conflict copy \\d{4}-\\d{2}-\\d{2} \\d{6} UTC\\)\\.md \\(item " + ITEM_ANY + "\\)\\.$"),
+      ),
+    ]);
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(2);
+  });
+
+  it("an edit that meets a change on the server is still said that way", async () => {
+    await api.seal(VAULT_1, note("ideas/plan.md", "From the server."), { id: itemId(1) });
+    await vault(["pull"]);
+    await api.replace(VAULT_1, itemId(1), note("ideas/plan.md", "Edited elsewhere.", 2));
+    const file = join(env.home(), "plan.md");
+    writeFileSync(file, note("ideas/plan.md", "Written here.", 2));
+    const put = await withKey(["put", VAULT_1, "ideas/plan.md", file]);
+    expect(put.code).toBe(0);
+    expect(outLines(put.io)[0]).toMatch(/^The note changed on the server\. Your text is saved as a conflict copy: ideas\/plan \(conflict copy /);
   });
 
   it("reads the note from stdin with -, and with --key-stdin it needs a file", async () => {

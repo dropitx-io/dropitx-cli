@@ -244,7 +244,7 @@ describe("the conflict path", () => {
         return undefined;
       });
       const result = await pushUnlocked(local, deps());
-      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.stringMatching(/^[0-9a-f-]{36}$/), path: `a (conflict copy ${STAMP}).md` }], same: 0, waiting: 0, failure: undefined });
+      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.stringMatching(/^[0-9a-f-]{36}$/), path: `a (conflict copy ${STAMP}).md`, because: "changed" }], same: 0, waiting: 0, failure: undefined });
       const copy = result.conflictCopies[0];
       expect(copy!.id).not.toBe(itemId(1));
       expect(liveIds().sort()).toEqual([itemId(1), copy!.id].sort());
@@ -265,7 +265,7 @@ describe("the conflict path", () => {
       await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
       await api.replace(VAULT_1, itemId(1), note("a.md", "Edited there."));
       const result = await pushUnlocked(local, deps());
-      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.any(String), path: `a (conflict copy ${STAMP}).md` }], same: 0, waiting: 0, failure: undefined });
+      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.any(String), path: `a (conflict copy ${STAMP}).md`, because: "changed" }], same: 0, waiting: 0, failure: undefined });
       expect(await serverText(itemId(1))).toBe(note("a.md", "Edited there.", 2));
       expect(await serverText(result.conflictCopies[0]!.id)).toContain("Edited here.");
       // No PUT was ever sent for the original item.
@@ -319,6 +319,8 @@ describe("the conflict path", () => {
       api.state.limits.storageLimitBytes = 1024 * 1024 * 1024;
       const later = await pushUnlocked(local, deps({ now: () => new Date("2026-12-17T18:00:00Z") }));
       expect(summary(later)).toEqual({ pushed: [{ id: left[0]!.id, revision: 1 }], copies: [], same: 0, waiting: 0, failure: undefined });
+      // The entry carries the flag of a copy, and the result of the push that sends it says so.
+      expect([left[0]!.is_copy, later.pushedCopies]).toEqual([true, [left[0]!.id]]);
       expect(liveIds().sort()).toEqual([itemId(1), left[0]!.id].sort());
       expect(await serverText(left[0]!.id)).toBe(`---\npath: a (conflict copy ${STAMP}).md\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(1)}\n---\nEdited here.\n`);
     } finally {
@@ -415,7 +417,7 @@ describe("the conflict path", () => {
       });
       const result = await pushUnlocked(local, deps());
       const copy = result.conflictCopies[0]!;
-      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: copy.id, path: `a (conflict copy ${STAMP}).md` }], same: 0, waiting: 0, failure: undefined });
+      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: copy.id, path: `a (conflict copy ${STAMP}).md`, because: "changed" }], same: 0, waiting: 0, failure: undefined });
       expect(result.restored).toEqual([]);
       expect(await serverText(itemId(1))).toBe(note("a.md", "Back elsewhere.", 2));
       expect(serverItem(itemId(1))).toMatchObject({ deleted: false, revision: 3 });
@@ -521,7 +523,7 @@ describe("the conflict path", () => {
       // Another device created the same path meanwhile.
       await api.seal(VAULT_1, note("ideas/new.md", "Created elsewhere."), { id: itemId(6) });
       const result = await pushUnlocked(local, deps());
-      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.any(String), path: "ideas/new (conflict copy " + STAMP + ").md" }], same: 0, waiting: 0, failure: undefined });
+      expect(summary(result)).toEqual({ pushed: [], copies: [{ id: expect.any(String), path: "ideas/new (conflict copy " + STAMP + ").md", because: "path-taken" }], same: 0, waiting: 0, failure: undefined });
       expect(serverItem(itemId(5))).toBeUndefined();
       expect(await serverText(itemId(6))).toBe(note("ideas/new.md", "Created elsewhere."));
       const copyText = await serverText(result.conflictCopies[0]!.id);

@@ -183,7 +183,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
   const reportSave = (result: PushResult, path: string): void => {
     const copy = result.conflictCopies[0];
     if (copy) {
-      line(`The note changed on the server. Your text is saved as a conflict copy: ${safe(copy.path)} (item ${copy.id}).`);
+      // Why the local text became a copy: the note changed on the server, or a note with this path was already there and this machine had not pulled it.
+      line(
+        copy.because === "path-taken"
+          ? `A note with this path is already on the server (this machine had not pulled it). Your text is saved as a conflict copy: ${safe(copy.path)} (item ${copy.id}).`
+          : `The note changed on the server. Your text is saved as a conflict copy: ${safe(copy.path)} (item ${copy.id}).`,
+      );
       return;
     }
     const back = result.restored[0];
@@ -286,11 +291,15 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         // A push-back is said once, by its sentence below, and a merge by its line above.
         for (const pushed of result.pushed) {
           if (result.repaired.some((back) => back.id === pushed.id) || result.merged.some((merged) => merged.id === pushed.id)) continue;
-          line(
-            result.restored.some((back) => back.id === pushed.id)
-              ? `Restored item ${pushed.id} (revision ${pushed.revision}): it was deleted on another device, and an edit made here brings it back.`
-              : `Pushed item ${pushed.id} (revision ${pushed.revision}).`,
-          );
+          // A conflict copy is said to be one, by the flag its outbox entry carries: never by its name.
+          if (result.pushedCopies.includes(pushed.id)) line(`Pushed the conflict copy (item ${pushed.id}, revision ${pushed.revision}).`);
+          else {
+            line(
+              result.restored.some((back) => back.id === pushed.id)
+                ? `Restored item ${pushed.id} (revision ${pushed.revision}): it was deleted on another device, and an edit made here brings it back.`
+                : `Pushed item ${pushed.id} (revision ${pushed.revision}).`,
+            );
+          }
         }
         if (result.sameText > 0) line(`Same text already on the server: ${result.sameText} (nothing copied).`);
         if (result.pushed.length === 0 && result.conflictCopies.length === 0 && result.sameText === 0 && result.waiting === 0) line("Nothing to push.");

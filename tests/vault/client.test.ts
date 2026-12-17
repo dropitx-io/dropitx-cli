@@ -74,6 +74,16 @@ describe("listVaults", () => {
   });
 });
 
+describe("a key that can read but not write", () => {
+  it("is refused on a write in words: the sentence never shows the server's raw detail", async () => {
+    process.env.DROPITX_API_KEY = "shk_readonly";
+    expect((await listVaults()).vaults).toHaveLength(1);
+    const refused = await putItem(VAULT_1, itemId(1), { container: container(3), dekWrapped: WRAP, expectedRevision: 0 }).catch((error: unknown) => error);
+    expect(kind(refused)).toBe("scope");
+    expect((refused as Error).message).toBe("This API key can read but not write: a key with write access is needed for that.");
+  });
+});
+
 describe("createVault", () => {
   it("posts the sealed name and answers the vault", async () => {
     api.state.limits.vaultLimit = 2;

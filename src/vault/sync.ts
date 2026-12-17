@@ -478,6 +478,8 @@ export interface PushDependencies {
 export interface PushResult {
   /** The entries the server accepted, with the revision it gave each. */
   pushed: { id: string; revision: number }[];
+  /** Of `pushed`, the ones that were conflict copies: made in this push, or left waiting by an earlier one. */
+  pushedCopies: string[];
   /** Of `pushed`, the ones that put a deleted note back: it was deleted on another device, and an edit made here brings it back. */
   restored: { id: string; revision: number }[];
   /** Of `pushed`, the ones that put this machine's version back over a refused one on the server. */
@@ -485,9 +487,9 @@ export interface PushResult {
   /** Of `pushed`, the ones that merged a local edit with a change made on another device: both are in the note. */
   merged: { id: string; path: string | null; revision: number }[];
   /** Conflict copies the server would not take, kept on this machine and never pushed. */
-  kept: { id: string; path: string }[];
-  /** The conflict copies made and accepted. */
-  conflictCopies: { id: string; path: string }[];
+  kept: { id: string; path: string; because: "changed" | "path-taken" }[];
+  /** The conflict copies made and accepted. `because` says why the local text became a copy: the note changed on the server, or a note with the same path was already there and this machine had not pulled it. */
+  conflictCopies: { id: string; path: string; because: "changed" | "path-taken" }[];
   /** The entries dropped because the server's text and the local text were the same. */
   sameText: number;
   /** The entries still in the outbox when the push stopped, to be sent by a later push. A kept copy is not among them. */
@@ -515,6 +517,22 @@ const COPY_KEPT = "The conflict copy was not saved: the server already holds ano
 /** Why a push stops at a conflict copy that cannot be synced: its container would be over the limit for one item (rule 5). */
 const TOO_LARGE_COPY = (size: number): string => `The conflict copy is too large to sync: once sealed it would be ${size} bytes, over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes for one item. It is kept on this machine and is not pushed.`;
 
+/**
+ * A failure of the network that stops a push, with the kept sentence at its end: what
+ * waits in the outbox still waits, and `push` sends it when the server can be reached.
+ */
+function networkStopped(error: VaultClientError): VaultClientError {
+  if (error.message.includes(KEPT_NOTE_SENTENCE)) return error;
+  return new VaultClientError(`${error.message.replace(/[.?!]?$/, ".")} ${KEPT_NOTE_SENTENCE}`, error.kind, {
+    status: error.status,
+    code: error.code,
+    numbers: error.numbers,
+    current: error.current,
+    currentRevision: error.currentRevision,
+    retryAfterSeconds: error.retryAfterSeconds,
+  });
+}
+
 /** Sends one entry with the revision it is based on. A 429 is waited for and tried once more. */
 async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds: number) => Promise<void>): Promise<Sent> {
   const send = async (): Promise<Attempt> => {
@@ -524,7 +542,7 @@ async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds
     } catch (error) {
       if (!(error instanceof VaultClientError)) throw error;
       if (error.kind === "conflict") return { outcome: "conflict", current: error.current, message: error.message };
-      if (error.kind !== "rate_limited") return { outcome: "stopped", message: error.message };
+      if (error.kind !== "rate_limited") return { outcome: "stopped", message: (error.kind === "network" ? networkStopped(error) : error).message };
       return { outcome: "limited", seconds: error.retryAfterSeconds };
     }
   };
@@ -569,7 +587,13 @@ export async function pushVault(vaultId: string, proc: ProcessView, deps: PushDe
  * and leaves the rest. The check on what the pull brought is the push's, when a key is at hand.
  */
 export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {}, only?: readonly string[]): Promise<PushResult> {
-  await pullUnlocked(cache, { now: deps.now });
+  try {
+    await pullUnlocked(cache, { now: deps.now });
+  } catch (error) {
+    // The pull of a push that fails on the network stops the push: nothing was sent, and everything in the outbox stays.
+    if (error instanceof VaultClientError && error.kind === "network") throw networkStopped(error);
+    throw error;
+  }
   return pushPulled(cache, deps, only);
 }
 
@@ -592,7 +616,9 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   };
 
   let state: VaultState = cache.state();
-  const result: PushResult = { pushed: [], restored: [], repaired: [], merged: [], kept: [], conflictCopies: [], sameText: 0, waiting: 0 };
+  const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], merged: [], kept: [], conflictCopies: [], sameText: 0, waiting: 0 };
+  /** The entries that are new notes whose path a live note already has: their copy is not about a change on the server. */
+  const pathTaken = new Set<string>();
   /** The paths of the copies this push made, so two of one note never share a path. */
   const taken = new Set<string>();
   /** The path of this machine's version for each push-back, as the check read it, so the result can name it. */
@@ -637,6 +663,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       const local = await openEntry(entry, account);
       const holder = (await buildIndex(cache, account)).noteAt(local.path);
       if (holder !== null && holder.id !== entry.id) {
+        pathTaken.add(entry.id);
         entry = { ...entry, state: "conflict" };
         state = { ...state, outbox: withEntry(state.outbox, entry) };
         cache.saveState(state);
@@ -672,6 +699,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         if (answered.outcome === "pushed") {
           state = recordTaken(cache, entry, answered.meta);
           result.pushed.push({ id: entry.id, revision: answered.meta.revision });
+          if (entry.is_copy === true) result.pushedCopies.push(entry.id);
           if (restoring) result.restored.push({ id: entry.id, revision: answered.meta.revision });
           if (entry.answers !== undefined) result.repaired.push({ id: entry.id, path: paths.get(entry.id) ?? null, revision: answered.meta.revision });
           if (merging.delete(entry.id)) result.merged.push({ id: entry.id, path: mergedPaths.get(entry.id) ?? null, revision: answered.meta.revision });
@@ -781,6 +809,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           sealed_at: now().toISOString(),
           state: tooLarge ? "kept" : "pending",
           save_count: 1,
+          is_copy: true,
           ...(tooLarge ? { kept_because: "too-large" as const } : {}),
         };
       } finally {
@@ -790,7 +819,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       state = { ...state, outbox: withEntry(withoutEntry(state.outbox, entry.id), copyEntry) };
       cache.saveState(state);
       if (tooLarge) {
-        result.kept.push({ id: copyEntry.id, path: copy.path });
+        result.kept.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
         failure = TOO_LARGE_COPY(size);
         break;
       }
@@ -798,7 +827,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       if (created.outcome === "pushed") {
         state = recordTaken(cache, copyEntry, created.meta);
         taken.add(pathKey(copy.path));
-        result.conflictCopies.push({ id: copyEntry.id, path: copy.path });
+        result.conflictCopies.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
         break;
       }
       // A conflict copy is made once. A 409 means the id exists on the server: with the copy's text, the
@@ -809,13 +838,13 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         if (theirs !== null && sameNoteText(theirs.content, copy.content)) {
           state = recordTaken(cache, copyEntry, created.current);
           taken.add(pathKey(copy.path));
-          result.conflictCopies.push({ id: copyEntry.id, path: copy.path });
+          result.conflictCopies.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
           break;
         }
         cache.saveItem(created.current);
         state = { ...cache.state(), outbox: withEntry(cache.state().outbox, { ...copyEntry, state: "kept" }) };
         cache.saveState(state);
-        result.kept.push({ id: copyEntry.id, path: copy.path });
+        result.kept.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
         failure = COPY_KEPT;
         break;
       }
