@@ -166,22 +166,22 @@ If you installed with `npm install -g dropitx`:
 
 ### Vault tools
 
-Four tools read and write notes of an encrypted vault. The notes are sealed and opened on the machine that runs the server, with the account key; the server stores ciphertext only. It needs an account key (`dropitx key init`) and the account passphrase, as the encrypted pages do (see [Encrypted pages](#encrypted-pages)). The search index lives in memory and is never written to disk. Each version the server hands back is opened and checked before a tool shows it, so a server that repeats an old version of a note cannot pass it for the current one; a note the server has a bad version of is saved again from this machine's copy. The trash of deleted notes has no tool: it is `dropitx vault trash` and `dropitx vault restore` on the command line.
+Four tools read and write notes of an encrypted vault. The notes are sealed and opened on the machine that runs the server, with the account key; the server stores ciphertext only. It needs an account key (`dropitx key init`) and the account passphrase, as the encrypted pages do (see [Encrypted pages](#encrypted-pages)). The search index lives in memory and is never written to disk. Each version the server hands back is opened and checked before a tool shows it, so a server that repeats an old version of a note cannot pass it for the current one; a note the server has a bad version of is saved again from this machine's copy, and the result of the call says so in `pushed_back`. The trash of deleted notes has no tool: it is `dropitx vault trash` and `dropitx vault restore` on the command line.
 
 **`vault_search`** - Find text in the notes of a vault
 - **Parameters:**
   - `vault` (optional): A vault id or its exact name. Left out when the account has one vault
   - `query` (required): Text to find, case-insensitively, in the title, the path, the tags and the body (at most 1,024 characters). An empty query lists every note
-  - `tag` (optional): Only the notes with this tag, or one nested under it (`project` finds `project/alpha`)
+  - `tag` (optional): Only the notes with this tag, or one nested under it (`project` finds `project/alpha`). It must be a valid tag, at most 100 characters; anything else is an error and no request is made
   - `limit` (optional, default 20, max 100): Number of notes to return
-- **Returns:** `{vault, results: [{path, title, tags, revision, updated_at, matches: [{field, line?, text}]}], truncated}`. A line number counts the stored text, so it is the same line in `content`. `sync_error` is present when the pull failed on the network and the local copy was searched.
+- **Returns:** `{vault, results: [{path, title, tags, revision, updated_at, marked, matches: [{field, line?, text}]}], truncated, pushed_back}`. `marked` is true when a mark is on the note (`marks` of `vault_read`). A line number counts the stored text, so it is the same line in `content`. `sync_error` is present when the pull failed on the network and the local copy was searched.
 - **Use case:** Find a note by what it says, before reading it in full
 
 **`vault_read`** - Read one note
 - **Parameters:**
   - `vault` (optional): As above
   - `path` (required): The note's path, like `ideas/plan.md`
-- **Returns:** `{path, title, tags, properties, body, content, revision, updated_at}`. `content` is the stored text (the front matter and the body). Pass `revision` to `vault_write` as `expected_revision`.
+- **Returns:** `{path, title, tags, properties, body, content, revision, updated_at, conflict_copy_of, marks, pushed_back}`. `content` is the stored text (the front matter and the body). Pass `revision` to `vault_write` as `expected_revision`. `conflict_copy_of` is the item id this note is a conflict copy of (by its `dx-conflict-copy-of` key alone, never by its name), or null. `marks` lists what marks the note, in the names of the format: `no-front-matter`, `front-matter-unreadable`, `path-invalid` (the note is under `Unsorted/<id>.md`), `path-rule7`, `duplicate-path`, `meta-path-mismatch`, `save-count-invalid`, `refused-version` (the server held a refused version of it), `kept-not-pushed` (a conflict copy the server would not take: it is on this machine only, with `revision` 0). A note with marks is one to look at before it is trusted.
 - **Use case:** Read a note, then update it without overwriting a change made elsewhere
 
 **`vault_write`** - Write one note, without ever overwriting another change
@@ -189,11 +189,11 @@ Four tools read and write notes of an encrypted vault. The notes are sealed and 
   - `vault` (optional): As above
   - `path` (required): The note's path (a relative path that ends in `.md`, at most 1,024 characters)
   - `body` (required): The note's body, as Markdown (at most 8 MiB)
-  - `title` (optional): Omitted, a note that has a title keeps it
+  - `title` (optional): At most 255 characters, on one line, with no whitespace at its ends and no control or invisible character. Omitted, a note that has a title keeps it; an empty string leaves the note with no title. A title the format refuses is an error: nothing is written, and it is never replaced in silence
   - `tags` (optional): A list of at most 100 tags. Omitted, the note keeps its own
-  - `properties` (optional): An object of other front matter keys (at most 64 KiB as YAML). It cannot hold `path`, `title`, `tags` or a key that starts with `dx-`. Omitted, the note keeps its own
+  - `properties` (optional): An object of other front matter keys (each key at most 200 characters; at most 64 KiB as YAML). It cannot hold `path`, `title`, `tags` or a key that starts with `dx-`. Omitted, the note keeps its own
   - `expected_revision` (optional): The revision this write is based on, as `vault_read` answered it. Omitted, the revision of the note on this machine is sent
-- **Returns:** `{path, item_id, revision, pushed}`. With `pushed: true`:
+- **Returns:** `{path, item_id, revision, pushed, pushed_back}`. Every result of the four vault tools carries `pushed_back`, the versions the call pushed back over a refused one on the server (`[{id, path, revision}]`, empty when there was none): a change to the vault is never only on the terminal. With `pushed: true`:
   - `merged: true` when the note had changed on another device on other lines: both changes are now one note, at `revision`
   - `restored_after_delete: true` when the note had been deleted on another device: this write put it back under its own id
   With `pushed: false`, `error` says why, and:
@@ -207,10 +207,10 @@ Four tools read and write notes of an encrypted vault. The notes are sealed and 
 - **Parameters:**
   - `vault` (optional): As above
   - `path` (required): The note's path
-- **Returns:** `{path, backlinks: [{from_path, from_title, line, text}]}`, at most 200, one for each `[[link]]` in another note that resolves to this one. A link is unresolved, and not listed, when no note matches it or when two do.
+- **Returns:** `{path, pushed_back, backlinks: [{from_path, from_title, line, text}]}`, at most 200, one for each `[[link]]` in another note that resolves to this one. A link is unresolved, and not listed, when no note matches it or when two do.
 - **Use case:** See what depends on a note before changing it
 
-**Choosing the vault.** When `vault` is left out and the account has more than one, each of the four answers `{error, vaults: [{id, name}]}` instead: pass one of them as `vault`. A name is read only when the account key is already unlocked.
+**Choosing the vault.** When `vault` is left out and the account has more than one, each of the four answers `{error, vaults: [{id, name}], pushed_back: []}` instead: pass one of them as `vault`. A name is read only when the account key is already unlocked.
 
 **Against the command line.** `dropitx vault` does the same work for a person: `pull`, `push`, `status`, `put`, `get`, `search` and `backlinks` share one code path with the tools.
 

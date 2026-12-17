@@ -44,7 +44,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `vault_write` always sends an `expected_revision` and names the conflict copy it made. It
   answers `merged: true` when it merged a change made on another device, and
   `restored_after_delete: true` when it put a deleted note back. There is no tool for the
-  trash.
+  trash. `vault_read` answers `conflict_copy_of` and `marks`, `vault_search` answers
+  `marked`, and every result of the four carries `pushed_back`: the versions the call
+  pushed back over a refused one on the server, so a change to the vault is never only on
+  the terminal.
+- Marks. A note that breaks a rule of the format, a note the server had a refused version
+  of, and a conflict copy kept on this machine are marked, in the names of the format.
+  `vault search` shows a marked note's marks in words on its first line and `vault status`
+  counts each one. A note is a conflict copy by `dx-conflict-copy-of` alone, never by its
+  name.
+- A conflict copy the server would not take is kept as a note on this machine: `search`
+  lists it with the mark `kept on this machine, not pushed`, `get` prints it, and saving
+  its path again makes a new note on the server.
 - `src/vault/format.ts`, the web app's vault item format in one module, built on the copy
   in `src/vault/web/`: the `yaml` package for the front matter, and `mergeNotes`, the line
   merge of two edits.
@@ -64,13 +75,34 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its save count, so a server that repeats an old version, or loses one, cannot pass it for
   the note. A refused version of a deleted note is ignored: nothing is ever sent over it.
 - One process syncs a vault at a time: a lock file made with `O_EXCL` names its owner, a
-  dead owner's lock is taken over, and the lock is released after a failure too.
+  dead owner's lock is taken over by an atomic rename (so two processes can never both
+  take the same stale lock), a process releases only the lock it made itself, and the lock
+  is released after a failure too. A run that made the vault's folder for the lock alone
+  removes it again, so an unknown vault id leaves nothing behind.
+- A `state.json` that is there but cannot be read is never taken for an empty one: the
+  commands stop and say so, and nothing is written over the staged writes in it.
+- A pull is bounded: it stops when a page says there is more but the cursor does not move,
+  and after 10,000 pages.
+- The size of every sealed text is computed before it is sealed: a save, a conflict copy,
+  a merge, a push-back and a restore over the limit for one item are never sent. A conflict
+  copy over the limit is kept on this machine and is not pushed.
+- `vault_write` refuses a title the format refuses (over 255 characters, on more than one
+  line, with whitespace at an end, or with a control or invisible character) and a property
+  key over 200 characters, before any request; nothing is written and nothing is replaced
+  in silence. The `tag` of `vault_search` and the `--tag` of `vault search` must be a valid
+  tag of at most 100 characters, so a long one is refused at once and never echoed.
 - A path, title, tag or line that `vault search`, `backlinks`, `list`, `pull`, `push`,
   `trash` and `restore` print goes through `terminalSafe`, and a zero-width or bidirectional character in it is
-  shown as a visible escape.
-- A front matter with a key twice, a tag outside the YAML core schema, an anchor, an alias,
-  a value more than 32 levels deep, or a block over 64 KiB is not read, and none of it
-  reaches a parser's values. The YAML library is silenced, so it cannot print a tag (which
+  shown as a visible escape. So is the sentence of a network error in the warning that the
+  server could not be reached. A key that can read but not write is refused in words, and
+  the server's detail is never shown as raw JSON.
+- `vault put` writes the path of the command line into the note when the file's own `path`
+  is missing, is not valid, or is spelled in another case or Unicode form, so the note is
+  never filed under `Unsorted/` for that.
+- A front matter with a key twice, a `%YAML` or `%TAG` directive, a tag outside the YAML
+  core schema, an anchor, an alias, a value more than 32 levels deep, or a block over 64
+  KiB is not read, and none of it reaches a parser's values. A save count in quotes has
+  another form than the format's, and the version is refused. The YAML library is silenced, so it cannot print a tag (which
   is the user's text).
 - A vault id or an item id is accepted only in the shape of a UUID, so nothing else becomes
   a file name in the cache or a path on the server.
