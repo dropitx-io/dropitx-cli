@@ -150,7 +150,6 @@ describe("search", () => {
       expect(index.find("", { tag: "PROJECT" }).map((found) => found.note.path)).toEqual([PLAN_PATH]);
       expect(index.find("", { tag: "work" }).map((found) => found.note.path)).toEqual([PLAN_PATH]);
       expect(index.find("", { tag: "pro" })).toEqual([]);
-      // Both conditions.
       expect(index.find("risk", { tag: "project" }).map((found) => found.note.path)).toEqual([PLAN_PATH]);
       expect(index.find("standup notes")).toEqual([expect.objectContaining({ note: expect.objectContaining({ path: "Standup.md" }) })]);
       expect(index.find("standup notes", { tag: "project" })).toEqual([]);
@@ -208,7 +207,6 @@ describe("backlinks", () => {
         [RISKS_PATH, "Risks", 12, "[[Projects/Alpha/Plan]]"],
       ]);
       expect(index.backlinks("Standup.md").map((link) => [link.from.path, link.line, link.text])).toEqual([[PLAN_PATH, 8, "See [[projects/alpha/risks|the risks]] and [[Standup#Monday]]."]]);
-      // The same path in another case.
       expect(index.backlinks("PROJECTS/ALPHA/PLAN.MD")).toHaveLength(7);
     } finally {
       await stop();

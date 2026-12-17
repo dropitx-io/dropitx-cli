@@ -387,7 +387,6 @@ describe("vault put", () => {
     expect(second.code).toBe(0);
     expect(outLines(second.io)).toHaveLength(1);
     expect(outLines(second.io)[0]).toMatch(new RegExp(`^Saved fresh\\.md \\(item ${ITEM_ANY}, revision 2\\)\\.$`));
-    // One item, at revision 2.
     expect([...api.state.vaults.get(VAULT_1)!.items.values()].map((item) => [item.revision, item.deleted])).toEqual([[2, false]]);
   });
 

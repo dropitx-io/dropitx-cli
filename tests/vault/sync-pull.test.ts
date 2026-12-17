@@ -52,7 +52,6 @@ describe("pullUnlocked", () => {
     api.tombstone(VAULT_1, itemId(9));
     expect(counts(await pullUnlocked(new VaultCache(VAULT_1)))).toEqual([2, 0, 0, 4, 0]);
 
-    // Another device edits a.md and deletes b.md.
     await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere."));
     api.tombstone(VAULT_1, itemId(2));
     expect(counts(await pullUnlocked(new VaultCache(VAULT_1)))).toEqual([0, 1, 1, 6, 0]);
@@ -88,7 +87,6 @@ describe("pullUnlocked", () => {
   it("a pull cut off after its first page and run again ends in the state of one whole pull", async () => {
     for (let n = 1; n <= 3; n++) await api.seal(VAULT_1, note(`notes/${n}.md`, `Body ${n}.`), { id: itemId(n) });
     api.state.limits.pageBytes = 1;
-    // The second page fails, as a server that goes away does.
     api.setOverride((req) => (req.search.startsWith("?since=1") ? { status: 502, json: { detail: "Bad gateway" } } : undefined));
     const cut = await pullUnlocked(new VaultCache(VAULT_1)).catch((error: unknown) => error);
     expect(cut).toMatchObject({ status: 502 });
@@ -127,13 +125,11 @@ describe("the outbox after a pull", () => {
     await pullUnlocked(new VaultCache(VAULT_1));
     const cache = new VaultCache(VAULT_1);
     cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending" }] });
-    // Another device saves the note.
     await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere."));
 
     const result = await pullUnlocked(cache);
     expect(counts(result)).toEqual([0, 1, 0, 2, 1]);
     expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "conflict" })]);
-    // A second pull does not count it again.
     expect((await pullUnlocked(cache)).conflicts).toBe(0);
   });
 

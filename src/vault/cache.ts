@@ -100,7 +100,7 @@ function writeFileAtomic(target: string, data: string): void {
     try {
       unlinkSync(tmp);
     } catch {
-      // nothing was written
+      // The temp file is not there to remove.
     }
     throw error;
   }

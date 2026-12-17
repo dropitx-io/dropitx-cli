@@ -87,7 +87,6 @@ function applyChange(cache: VaultCache, change: VaultChange, result: PullResult)
   else result.changed += 1;
 }
 
-// --- The outbox
 
 const withoutEntry = (outbox: readonly PendingChange[], id: string): PendingChange[] => outbox.filter((entry) => entry.id !== id);
 
@@ -153,7 +152,6 @@ export async function openEntry(entry: Pick<PendingChange, "id" | "blob" | "dek_
   return parseNote(utf8Decode(opened.plaintext), entry.id);
 }
 
-// --- Push
 
 export interface PushDependencies {
   /** Unlocks the account key when the push first needs it: a conflict, or a new note whose path must be checked. */

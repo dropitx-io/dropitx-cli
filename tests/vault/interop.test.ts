@@ -75,7 +75,6 @@ describe("a vault item the CLI seals", () => {
       const sealed = await sealItem(utf8Encode(text), meta, owner);
       try {
         expect(sealed.container.length, `${length} bytes of text`).toBe(containerBytes(length, meta));
-        // And the web reads it back whole.
         expect((await web.decryptItem(sealed.container, sealed.dataKey)).plaintext.length).toBe(length);
       } finally {
         wipe(sealed.dataKey);

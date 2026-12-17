@@ -289,7 +289,6 @@ ${helpers.notice}
               throw new Error(`expected_revision ${a.expected_revision} was given, but no note has the path "${a.path}".`);
             }
             const plan = await planSave(cache, index, account, path);
-            // The revision sent is the caller's when given, else the one the note has on this machine.
             const baseRevision = a.expected_revision ?? plan.baseRevision;
             const content = serializeNote(
               {

@@ -4,7 +4,7 @@
  *
  * One record per note: its path, title, tags, properties, body, revision and links. A
  * note that cannot be opened is skipped and counted, never a crash. Two live items with
- * one path (the same path after NFC and lower-casing): the one with the higher seq is
+ * one path (the same path after NFC and full case folding): the one with the higher seq is
  * the note of that path, the others are duplicates. A duplicate takes no part in a
  * search or a backlink; it still counts when a link is resolved, where two notes of one
  * name make the link ambiguous.

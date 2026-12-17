@@ -30,7 +30,7 @@ path: links.md
 ---
 See [[secret/plan]].
 `;
-/** Every string that must never be on disk or on the wire, beyond what the user typed on the command line. */
+/** Every string that must never be on disk or on the wire: what the user typed, the note's words, the passphrase. */
 const NEEDLES = [PATH, "secret/plan", "Secret plan", "private-idea", "hushproject", "quixotic", "zephyr", "wobbly lantern", VAULT_NAME, "conflict copy", PASSPHRASE, "tangerine", "soda quilt"];
 
 /**
@@ -131,13 +131,11 @@ describe("no plain text on disk", () => {
       writeFileSync(path, text);
       return path;
     };
-    // Create a vault with a name.
     await cli(["create", VAULT_NAME]);
     expect(api.state.vaults.get(VAULT_2)!.name).not.toBeNull();
-    // Put two notes into it, by the vault's name.
     await cli(["put", VAULT_NAME, PATH, file("plan.md", NOTE)]);
     await cli(["put", VAULT_NAME, "links.md", file("links.md", LINK)]);
-    // Pull (each put already pulled the vault, so this one brings nothing), search and read backlinks.
+    // Each put already pulled the vault, so this pull brings nothing.
     const pulled = await cli(["pull", VAULT_NAME]);
     expect(pulled.stdout()).toContain("0 new, 0 changed, 0 deleted (cursor 2).");
     const found = await cli(["search", VAULT_NAME, "quixotic"]);
@@ -145,7 +143,6 @@ describe("no plain text on disk", () => {
     expect(found.stdout()).toContain("7: The quixotic zephyr");
     const links = await cli(["backlinks", VAULT_NAME, PATH]);
     expect(links.stdout()).toEqual("links.md  links  5: See [[secret/plan]].\n");
-    // One conflict: another device saves the note first.
     // (Ids are random, so the plan note is found by its text.)
     const serverItem = await serverNoteWith(VAULT_2, "Secret plan");
     await api.replace(VAULT_2, serverItem.id, NOTE.replace("quixotic", "altered"));
@@ -163,7 +160,6 @@ describe("no plain text on disk", () => {
       expect(foundIn(Buffer.from(path.split("/").at(-1) ?? "")), path).toEqual([]);
       expect(foundIn(readFileSync(path)), path).toEqual([]);
     }
-    // What is there: ids, revisions, containers and wrapped keys.
     const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"), "utf8")) as { vault_id: string; outbox: unknown[] };
     expect(state.vault_id).toBe(VAULT_2);
     expect(state.outbox).toEqual([]);

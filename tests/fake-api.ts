@@ -265,7 +265,7 @@ async function logRequest(state: FakeApiState, req: RecordedRequest): Promise<vo
   state.log.push(entry);
 }
 
-// --- The vault routes (app/internal/vaults.py at dropitx-api 39ffc39)
+// The vault routes: app/internal/vaults.py at dropitx-api 39ffc39.
 
 const vaultJson = (v: FakeVault) => ({
   id: v.id,
@@ -322,15 +322,15 @@ const digits = (text: string | null, fallback: number): number | null => (text =
 /**
  * The vault routes and `GET /api/account`, or null when the request is not one of them.
  * A write is refused in this order: no key or the wrong key (401, 403), the write limit
- * (429), an unknown vault (404), a container over the cap (413), a body that cannot be
- * read (400), then the compare-and-set (409) and the storage limit (413).
+ * (429), an unknown vault (404), a body that cannot be read (400), a container over the
+ * cap (413), then the compare-and-set (409) and the storage limit (413).
  */
 async function vaultRoute(state: FakeApiState, req: RecordedRequest): Promise<StubReply | null> {
   const method = req.method;
   const path = req.path;
   const url = new URL(`${path}${req.search}`, "http://stub");
   const auth = authOf(req);
-  /** Every vault write counts against the limit of the minute, whether or not it is then refused. */
+  /** Every vault write that passes the key check counts against the limit of the minute, whether or not it is then refused. */
   const write = (): StubReply | null => {
     state.limits.writesLeft -= 1;
     return state.limits.writesLeft < 0 ? json({ detail: { code: "rate_limited" } }, 429, { "Retry-After": String(state.limits.retryAfter) }) : null;

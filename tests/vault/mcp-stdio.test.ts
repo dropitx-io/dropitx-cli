@@ -83,7 +83,6 @@ describe("dropitx mcp over stdio", () => {
           backlinks: [{ from_path: "stdio/link.md", from_title: "link", line: 5, text: "See [[stdio/plan]]." }],
         });
 
-        // The server said nothing on stderr about keys, and stdout carried only the protocol.
         for (const secret of [PASSPHRASE, ...spellings(api.state.account!.masterKey), ...[...api.state.vaults.values()].flatMap((vault) => [...vault.items.values()].map((item) => item.dekWrapped ?? ""))]) {
           expect(stderr.includes(secret), "a secret on stderr").toBe(false);
         }

@@ -229,10 +229,8 @@ describe("the conflict path", () => {
       const copy = result.conflictCopies[0];
       expect(copy!.id).not.toBe(itemId(1));
       expect(liveIds().sort()).toEqual([itemId(1), copy!.id].sort());
-      // The server's item is the other device's version, at its own revision: we wrote nothing to it.
       expect(serverItem(itemId(1))).toMatchObject({ revision: 2 });
       expect(await serverText(itemId(1))).toBe(note("a.md", "Edited there."));
-      // The local text is in the conflict copy.
       expect(await serverText(copy!.id)).toBe(`---\npath: a (conflict copy ${STAMP}).md\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(1)}\n---\nEdited here.\n`);
       expect(local.state().outbox).toEqual([]);
     } finally {
@@ -292,7 +290,6 @@ describe("the conflict path", () => {
       expect(failed.failure).toBe(`Storage is full: ${used} of ${used} bytes used. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
       expect(failed.conflictCopies).toEqual([]);
       expect(failed.waiting).toBe(1);
-      // The entry that stays is the copy itself: a new id, a create, still sealed.
       const left = local.state().outbox;
       expect(left).toHaveLength(1);
       expect(left[0]).toMatchObject({ base_revision: 0, state: "pending", sealed_at: NOW.toISOString() });
@@ -300,7 +297,6 @@ describe("the conflict path", () => {
       expect(liveIds()).toEqual([itemId(1)]);
       expect(api.state.log.filter((r) => r.method === "PUT")).toHaveLength(1);
 
-      // Later: storage is free, and the push sends the copy it already made.
       api.state.limits.storageLimitBytes = 1024 * 1024 * 1024;
       const later = await pushUnlocked(local, deps({ now: () => new Date("2026-12-17T18:00:00Z") }));
       expect(summary(later)).toEqual({ pushed: [{ id: left[0]!.id, revision: 1 }], copies: [], same: 0, waiting: 0, failure: undefined });
@@ -400,7 +396,6 @@ describe("the conflict path", () => {
       await api.replace(VAULT_1, itemId(2), note("b/plan.md", "other two"));
       const result = await pushUnlocked(local, deps());
       expect(result.conflictCopies.map((copy) => copy.path)).toEqual([`a/plan (conflict copy ${STAMP}).md`, `b/plan (conflict copy ${STAMP}).md`]);
-      // Both original items hold the other device's text.
       expect(await serverText(itemId(1))).toBe(note("a/plan.md", "other one"));
       expect(await serverText(itemId(2))).toBe(note("b/plan.md", "other two"));
       await api.replace(VAULT_1, itemId(1), note("a/plan.md", "third one"));
@@ -452,7 +447,6 @@ describe("the limit answers", () => {
       expect(result.failure).toMatch(sentence);
       expect(result.failure).toContain(KEPT_NOTE_SENTENCE);
       expect(cache().state().outbox.map((e) => e.id)).toEqual([itemId(1)]);
-      // The PUT that was refused is the last request the API saw.
       expect(api.state.log.filter((r) => r.method === "PUT")).toHaveLength(putCount + 1);
       expect(api.state.log.at(-1)).toMatchObject({ method: "PUT", path: `/api/vaults/${VAULT_1}/items/${itemId(1)}` });
       expect(liveIds()).toEqual([]);

@@ -114,7 +114,6 @@ describe("vault_search", () => {
         ],
       },
     ]);
-    // Find the vault, unlock the account key, pull: nothing else.
     expect(api.state.log.map((request) => `${request.method} ${request.path}`)).toEqual(["GET /api/vaults", "GET /api/account/key", `GET /api/vaults/${VAULT_1}/changes`]);
   });
 

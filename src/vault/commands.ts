@@ -437,7 +437,6 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
 /** How `put` ended: the file named another path, or the save was staged and pushed. */
 type PutOutcome = { kind: "mismatch"; path: string } | { kind: "saved"; result: PushResult };
 
-/** Reads a stream to the end. */
 async function readAll(stream: NodeJS.ReadableStream): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of stream) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);

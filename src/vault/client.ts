@@ -96,7 +96,6 @@ export class VaultClientError extends Error {
   }
 }
 
-// --- The wire shapes (the API's names, as they came)
 
 /** ItemMeta: the server's bookkeeping of one item row. */
 export interface VaultItemMeta {
@@ -194,7 +193,6 @@ function toVaultSummary(raw: unknown): VaultSummary {
   return { id: raw.id, name, name_dek_wrapped: wrapped, cursor: raw.cursor, created_at: raw.created_at, updated_at: raw.updated_at };
 }
 
-// --- Calls
 
 interface CallOptions {
   method: "GET" | "POST" | "PUT";

@@ -1,7 +1,7 @@
 /**
  * Fixtures for src/vault/format.ts. Every example here is a table row or a sample of
- * dropitx-io/dropitx `docs/vault-item-format.md` (PR #51, commit be28f2c): the section
- * is named in each test, so a reader can check the expectation against the document.
+ * dropitx-io/dropitx `docs/vault-item-format.md` (PR #51, commit 7acdeb3). The examples
+ * that come from the document name their section, so a reader can check each one.
  */
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -82,7 +82,7 @@ describe("section 1 and 3: the item id and the container meta", () => {
   });
 
   it("a container is 16 + plain_len + 32 x count bytes, with plain_len = 4 + the meta + the text", () => {
-    // 4 + 62 bytes of meta + 10 bytes of text = 76; one chunk.
+    // 4 + 61 bytes of meta + 10 bytes of text = 75; one chunk.
     expect(containerBytes(10, noteMeta("plan.md"))).toBe(16 + 4 + JSON.stringify(noteMeta("plan.md")).length + 10 + 32);
     // Just over one chunk makes a second chunk: 1,048,576 + 1 bytes of plain text.
     const over = containerBytes(1048576 + 1 - 4 - JSON.stringify(noteMeta("plan.md")).length, noteMeta("plan.md"));
@@ -487,7 +487,7 @@ describe("section 9: the name of a conflict copy", () => {
     const note = parseNote(DOC_NOTE, ID);
     const taken = new Set(["projects/alpha/plan (conflict copy 2026-12-17 143005 UTC).md", "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 2.md"]);
     expect(conflictCopy(note, ID, NOW, (path) => taken.has(path)).path).toBe("projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 3.md");
-    // The same path after NFC and lower-casing is taken too.
+    // The same path after NFC and full case folding is taken too.
     expect(conflictCopy(note, ID, NOW, (path) => path.toUpperCase() === taken.values().next().value!.toUpperCase()).path).toBe(
       "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 2.md",
     );
@@ -576,7 +576,6 @@ describe("the document's second round (7acdeb3)", () => {
   });
 
   it("an odd number of backslashes turns a link off and an even number leaves it on; a target over 1,024 code points is text", () => {
-    // One turns the link off, two leave it on, three turn it off, four leave it on.
     const link = (backslashes: number, target: string): string => `${"\\".repeat(backslashes)}[[${target}]]`;
     expect(linksIn([link(0, "on0"), link(1, "off1"), link(2, "on2"), link(3, "off3"), link(4, "on4")].join(" ")).map((found) => found.target)).toEqual(["on0", "on2", "on4"]);
     expect(linksIn(`[[${"a".repeat(1024)}]] [[${"a".repeat(1025)}]]`).map((link) => link.target)).toEqual(["a".repeat(1024)]);
@@ -673,11 +672,11 @@ describe("section 7: links and backlinks", () => {
     expect(resolveLink("projects/alpha/plan", live)).toBe(itemId(2));
     expect(resolveLink("projects/alpha/plan.md", live)).toBe(itemId(2));
     expect(resolveLink("plan", live)).toBe(itemId(1));
-    // 2. The path after NFC and lower-casing.
+    // 2. The path after NFC and full case folding.
     expect(resolveLink("Projects/Alpha/Plan", live)).toBe(itemId(2));
     // 3. A target without a / by its file name, exactly: no note is `Risks.md`.
     expect(resolveLink("risks", live)).toBe(itemId(3));
-    // 4. The same after NFC and lower-casing.
+    // 4. The same after NFC and full case folding.
     expect(resolveLink("Standup", live)).toBe(itemId(4));
     expect(resolveLink("STANDUP", live)).toBe(itemId(4));
     // A target with a / is not resolved by its file name.
@@ -699,7 +698,7 @@ describe("section 7: links and backlinks", () => {
     const doubled = [...live, { id: itemId(6), path: "plan.md" }];
     expect(resolveLink("plan", doubled)).toBeNull();
     expect(resolveLink("plan.md", doubled)).toBeNull();
-    // The same path in another case (section 5) is one more match after step 2.
+    // The same path in another case (section 5) is a second match at step 2.
     const cased = [...live, { id: itemId(6), path: "PLAN.md" }];
     expect(resolveLink("Plan", cased)).toBeNull();
   });

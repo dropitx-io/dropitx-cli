@@ -4,12 +4,24 @@
  * sections 5 and 6). JavaScript has no case fold: `toLowerCase()` is the simple case.
  *
  * GENERATED FILE. Do not edit it. Every code point whose full case fold differs from its
- * lower case is listed here with its fold; the others fold like `toLowerCase()`. It was
- * produced from Python's `str.casefold()`, which the format document names, with:
+ * lower case is listed here with its fold; the others fold like `toLowerCase()`. The
+ * document names Python's `str.casefold()`, so that is what produced it. The entries are
+ * the lines this prints:
  *
- *   python3 -c 'for cp in range(0x110000): ... ch.casefold() != ch.lower() ...'
+ *     import unicodedata
  *
- * Regenerate it when the Unicode version changes.
+ *     def esc(s):
+ *         return "".join(c if 0x20 <= ord(c) < 0x7f and c not in "\\\"'`" else "\\u{%x}" % ord(c) for c in s)
+ *
+ *     for cp in range(0x110000):
+ *         if 0xD800 <= cp <= 0xDFFF:
+ *             continue
+ *         ch = chr(cp)
+ *         if ch.casefold() != ch.lower():
+ *             print('  "%s": "%s",' % (esc(ch), esc(ch.casefold())))
+ *
+ * Generated with Python 3.9.6 (Unicode 13.0.0, `unicodedata.unidata_version`).
+ * Regenerate it when that version changes.
  */
 /** A code point whose full case fold is not its lower case, and that fold. */
 export const CASE_FOLDS: Readonly<Record<string, string>> = {

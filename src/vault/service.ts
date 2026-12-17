@@ -152,7 +152,7 @@ export interface SavePlan {
 
 /**
  * The item a save of `path` is written for, from the cache as it is now: the live note
- * at that path (the same path after NFC and lower-casing, so a second note with one
+ * at that path (the same path after NFC and full case folding, so a second note with one
  * path is never made), or a new note staged earlier and not sent yet, or a new item.
  */
 export async function planSave(cache: VaultCache, index: VaultIndex, account: UnlockedAccount, path: string): Promise<SavePlan> {

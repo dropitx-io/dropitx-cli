@@ -1,8 +1,8 @@
 /**
  * The vault item format, version 1: everything in this package that depends on the web
- * app's `docs/vault-item-format.md` (dropitx-io/dropitx, PR #51 at be28f2c). When that
- * document changes, this module and its fixtures (tests/vault/format.test.ts) change
- * and nothing else does.
+ * app's `docs/vault-item-format.md` (dropitx-io/dropitx, PR #51 at 7acdeb3). When that
+ * document changes, this module, its fixtures (tests/vault/format.test.ts) and the limits
+ * it names in src/vault/tools.ts change.
  *
  * One vault item is one note. Its container meta names the note's path, and its text is
  * Markdown with a YAML front matter block: `path`, `title` and `tags` are the format's
@@ -43,7 +43,7 @@ function unsafeCharacterProblem(text: string): string | null {
   return null;
 }
 
-// --- Ids (document, section 2)
+// Ids: document, section 2.
 
 const ITEM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -57,7 +57,7 @@ export function isItemId(id: string): boolean {
   return ITEM_ID.test(id);
 }
 
-// --- The container (document, section 3)
+// The container: document, section 3.
 
 /** The largest container the API stores for one item (413 item_too_large above it). */
 export const ITEM_MAX_CONTAINER_BYTES = 10 * 1024 * 1024;
@@ -101,7 +101,7 @@ export function vaultNameProblem(name: string): string | null {
   return null;
 }
 
-// --- The path (document, section 5)
+// The path: document, section 5.
 
 const MAX_PATH_CODE_POINTS = 1024;
 const MAX_SEGMENT_BYTES = 255;
@@ -198,7 +198,7 @@ function splitNotePath(path: string): { folder: string; name: string } {
 export const UNSORTED_FOLDER = "Unsorted";
 export const unsortedPath = (id: string): string => `${UNSORTED_FOLDER}/${id}.md`;
 
-// --- Title and tags (document, section 6)
+// Title and tags: document, section 6.
 
 const MAX_TITLE_CODE_POINTS = 255;
 /** Line breaks of any kind: the title is on one line. */
@@ -231,7 +231,7 @@ export function isTag(tag: string): boolean {
 
 const tagKey = (tag: string): string => foldCase(tag.normalize("NFC"));
 
-/** The valid tags of a list, each once after NFC and lower-casing, in the order they first appear, at most MAX_TAGS of them. */
+/** The valid tags of a list, each once after NFC and full case folding, in the order they first appear, at most MAX_TAGS of them. */
 export function normalizeTags(tags: readonly unknown[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -251,7 +251,7 @@ export function tagMatches(tag: string, filter: string): boolean {
   return key === wanted || key.startsWith(`${wanted}/`);
 }
 
-// --- Links and body tags (document, sections 6 and 7)
+// Links and body tags: document, sections 6 and 7.
 
 export interface Link {
   /** The text between `[[` and the first `|` or `#`, without the whitespace at its ends. */
@@ -346,8 +346,8 @@ export function linksIn(body: string): Link[] {
 
 /**
  * The note a link target points to, by the document's steps, stopping at the first that
- * matches: the path without `.md`; the same after NFC and lower-casing; when the target
- * has no `/`, the file name; the same after NFC and lower-casing. Null when no live note
+ * matches: the path without `.md`; the same after NFC and full case folding; when the
+ * target has no `/`, the file name; the same after NFC and full case folding. Null when no live note
  * matches, or when two do: the link is unresolved and never guessed at.
  */
 export function resolveLink(target: string, live: ReadonlyArray<{ id: string; path: string }>): string | null {
@@ -384,9 +384,9 @@ export function bodyTags(body: string): string[] {
   return tags;
 }
 
-// --- The front matter (document, sections 4 and 8)
+// The front matter: document, sections 4 and 8.
 
-/** The front matter block is at most this many bytes: its end is looked for within them, and the parser is handed no more. */
+/** The front matter block is at most this many bytes. A block over it is not parsed. */
 export const FRONT_MATTER_MAX_BYTES = 65536;
 /** A value nested deeper than this many levels makes the block one that could not be read. */
 const MAX_NESTING = 32;
@@ -548,7 +548,6 @@ export function normalizeLineEnds(text: string): string {
   return text.replace(/\r\n?/g, "\n");
 }
 
-// --- A note as it is read
 
 /** A note as the index, the commands and the tools see it. The text is in memory only. */
 export interface Note {
@@ -583,10 +582,10 @@ function validSaveCount(value: unknown): number | null {
 }
 
 /**
- * Reads a note text. A note that breaks a rule is still read (document, section 8): with
- * no usable front matter or no valid path it is body text under `Unsorted/<id>.md`, with
- * no title, tags or properties; a missing or invalid title falls back to the file name;
- * a tag that is not valid is left out.
+ * Reads a note text. A note that breaks a rule is still read (document, section 8). With
+ * no usable front matter its whole text is the body of `Unsorted/<id>.md`, without title
+ * or properties; with no valid path it is filed there and keeps its other keys. A missing
+ * or invalid title falls back to the file name; a tag that is not valid is left out.
  */
 export function parseNote(content: string, id: string, metaName?: string): Note {
   const front = readFrontMatter(content);
@@ -608,7 +607,6 @@ export function parseNote(content: string, id: string, metaName?: string): Note 
       metaDiffers: false,
     };
   }
-  // A path that is missing or not valid files the note under Unsorted; its other keys stay.
   const pathOk = typeof front.data.path === "string" && isNotePath(front.data.path);
   const path = pathOk ? (front.data.path as string) : unsortedPath(id);
   const title = validTitle(front.data.title);
@@ -648,7 +646,6 @@ function withoutSaveCount(content: string): string {
   return `${content.slice(0, block).replace(/^dx-save-count:[^\n]*\n/m, "")}${front.body}`;
 }
 
-// --- What the commands save
 
 /**
  * The text `put` stores for a file. The file is the whole note text: with a front matter
@@ -666,7 +663,7 @@ export function preparePutText(fileText: string, path: string, saveCount: number
   return { content: writeFrontMatter(front.doc, front.body) };
 }
 
-// --- Conflict copies (document, section 9)
+// Conflict copies: document, section 9.
 
 /** The key of a pair as text: a node's value, or the string the library keeps when `set` adds a new key. */
 const keyText = (pair: YAML.Pair): string => {
