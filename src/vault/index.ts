@@ -2,16 +2,23 @@
  * The index of a vault: its live notes, decrypted, in memory only. It is built from the
  * cache with the account key, after a pull, and is never written to disk.
  *
- * One record per note: its path, title, tags, properties, body and revision. A note
- * that cannot be opened is skipped and counted, never a crash. Two live items with one
- * path (the same path after NFC and lower-casing): the one with the higher seq is the
- * note of that path, the others are duplicates.
+ * One record per note: its path, title, tags, properties, body, revision and links. A
+ * note that cannot be opened is skipped and counted, never a crash. Two live items with
+ * one path (the same path after NFC and lower-casing): the one with the higher seq is
+ * the note of that path, the others are duplicates. A duplicate takes no part in a
+ * search or a backlink; it still counts when a link is resolved, where two notes of one
+ * name make the link ambiguous.
  */
 import { type UnlockedAccount, openOwnerItem } from "../account-key.js";
 import { b64urlDecode, utf8Decode } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { VaultCache } from "./cache.js";
-import { type Note, parseNote, pathKey } from "./format.js";
+import { type Link, type Note, linksIn, parseNote, pathKey, resolveLink, tagMatches } from "./format.js";
+
+/** A link of a note's body, and the note it resolves to (null: unresolved). */
+export interface ResolvedLink extends Link {
+  to: string | null;
+}
 
 export interface NoteRecord extends Note {
   id: string;
@@ -21,12 +28,40 @@ export interface NoteRecord extends Note {
   updatedAt: string;
   /** True when a live item with the same path has a higher seq: this one is a duplicate of that path. */
   duplicate: boolean;
+  links: ResolvedLink[];
+}
+
+/** Where a search found its query. `line` is set for a match in the body. */
+export interface Match {
+  field: "title" | "path" | "tags" | "body";
+  line?: number;
+  /** The title, the path, the tag, or the line of the body. */
+  text: string;
+}
+
+export interface NoteMatch {
+  note: NoteRecord;
+  matches: Match[];
+}
+
+/** A link from one note to the note of a path. */
+export interface Backlink {
+  from: NoteRecord;
+  line: number;
+  /** The text of the line the link is on. */
+  text: string;
 }
 
 export class VaultIndex {
   readonly byId: Map<string, NoteRecord>;
+  /** The notes a search and a backlink list: not duplicates, by path. */
+  private readonly listed: NoteRecord[];
   /** The live notes of one path, the one with the highest seq first. */
-  private readonly byPath: Map<string, NoteRecord[]>;
+  private readonly byPath: Map<string, NoteRecord[]> = new Map();
+  /** For each path, the links that resolve to the note of that path. */
+  private readonly backlinksOf: Map<string, Backlink[]> = new Map();
+  /** The links no note resolves to. */
+  readonly unresolved: number;
 
   private constructor(
     /** Every live note that could be read. */
@@ -35,7 +70,6 @@ export class VaultIndex {
     readonly unreadable: number,
   ) {
     this.byId = new Map(notes.map((note) => [note.id, note]));
-    this.byPath = new Map();
     for (const note of notes) {
       const key = pathKey(note.path);
       const group = this.byPath.get(key);
@@ -46,6 +80,28 @@ export class VaultIndex {
       group.sort((left, right) => right.seq - left.seq);
       for (let position = 1; position < group.length; position++) group[position].duplicate = true;
     }
+    this.listed = notes.filter((note) => !note.duplicate).sort((left, right) => pathKey(left.path).localeCompare(pathKey(right.path)) || left.path.localeCompare(right.path));
+
+    let unresolved = 0;
+    for (const note of notes) note.links = linksIn(note.body).map((link) => ({ ...link, line: link.line + bodyOffset(note), to: resolveLink(link.target, notes) }));
+    for (const note of this.listed) {
+      const lines = note.content.split("\n");
+      for (const link of note.links) {
+        if (link.to === null) {
+          unresolved += 1;
+          continue;
+        }
+        const to = this.byId.get(link.to);
+        // A note's link to itself is not a backlink.
+        if (!to || to.id === note.id) continue;
+        const key = pathKey(to.path);
+        const links = this.backlinksOf.get(key);
+        const backlink: Backlink = { from: note, line: link.line, text: lines[link.line - 1] ?? "" };
+        if (links) links.push(backlink);
+        else this.backlinksOf.set(key, [backlink]);
+      }
+    }
+    this.unresolved = unresolved;
   }
 
   /** The index of notes that were read, with the number of those that could not be. */
@@ -66,6 +122,58 @@ export class VaultIndex {
   duplicates(): NoteRecord[] {
     return this.notes.filter((note) => note.duplicate);
   }
+
+  /** The links of one note's body, with the note each resolves to. */
+  linksOf(id: string): ResolvedLink[] {
+    return this.byId.get(id)?.links ?? [];
+  }
+
+  /**
+   * The notes in which `query` is found, case-insensitively, in the title, the path, a
+   * tag or the body, each once with a match for every place, by path. With `tag`, only
+   * the notes that have that tag or one nested under it. An empty query lists them all
+   * without matches.
+   */
+  find(query: string, opts: { tag?: string } = {}): NoteMatch[] {
+    const needle = query.toLowerCase();
+    return this.listed
+      .filter((note) => opts.tag === undefined || note.tags.some((tag) => tagMatches(tag, opts.tag as string)))
+      .map((note) => ({ note, matches: this.matchesOf(note, needle) }))
+      .filter((found) => needle === "" || found.matches.length > 0);
+  }
+
+  /** `find` with at most `limit` notes; `truncated` is true when it left some out. */
+  search(query: string, opts: { tag?: string; limit?: number } = {}): { results: NoteMatch[]; truncated: boolean } {
+    const all = this.find(query, { tag: opts.tag });
+    const limit = opts.limit ?? all.length;
+    return { results: all.slice(0, limit), truncated: all.length > limit };
+  }
+
+  private matchesOf(note: NoteRecord, needle: string): Match[] {
+    const matches: Match[] = [];
+    if (needle === "") return matches;
+    if (note.title.toLowerCase().includes(needle)) matches.push({ field: "title", text: note.title });
+    if (note.path.toLowerCase().includes(needle)) matches.push({ field: "path", text: note.path });
+    for (const tag of note.tags) if (tag.toLowerCase().includes(needle)) matches.push({ field: "tags", text: tag });
+    const offset = bodyOffset(note);
+    note.body.split("\n").forEach((text, index) => {
+      if (text.toLowerCase().includes(needle)) matches.push({ field: "body", line: index + 1 + offset, text });
+    });
+    return matches;
+  }
+
+  /** The links to the note of a path, from the other notes, each with its line: none when no live note has the path, or when two do. */
+  backlinks(path: string): Backlink[] {
+    return this.backlinksOf.get(pathKey(path)) ?? [];
+  }
+}
+
+/**
+ * How many lines of a note's stored text come before its body. A line the index reports
+ * counts the stored text, as `get` prints it, so the same number finds the line there.
+ */
+function bodyOffset(note: Note): number {
+  return note.content.slice(0, note.content.length - note.body.length).split("\n").length - 1;
 }
 
 /** Opens one stored item with the account key and reads it as a note; null when it cannot be opened or is not text. */
@@ -91,7 +199,7 @@ export async function buildIndex(cache: VaultCache, account: UnlockedAccount): P
     if (cached?.kind !== "live") continue;
     const note = await readStoredItem(cached.item, account);
     if (note === null) unreadable += 1;
-    else notes.push({ ...note, id, revision: cached.item.revision, seq: cached.item.seq, updatedAt: cached.item.updated_at, duplicate: false });
+    else notes.push({ ...note, id, revision: cached.item.revision, seq: cached.item.seq, updatedAt: cached.item.updated_at, duplicate: false, links: [] });
   }
   return VaultIndex.of(notes, unreadable);
 }
