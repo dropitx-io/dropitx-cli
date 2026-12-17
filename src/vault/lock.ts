@@ -16,8 +16,8 @@
  * and whether a pid is running), so a test can stand in for a live or a dead owner.
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -172,9 +172,13 @@ function acquire(dir: string, proc: ProcessView): { file: string; text: string }
   }
 }
 
-/** Runs `work` as the only process syncing the folder `dir`, and releases the lock when it ends, however it ends. */
+/** Runs `work` as the only process syncing the folder `dir`, and releases the lock when it ends, however it ends. A run that made the folder for the lock alone leaves nothing of it behind. */
 export async function withLock<T>(dir: string, proc: ProcessView, work: () => Promise<T>): Promise<T> {
   if (heldHere.has(dir)) throw new LockHeldError(proc.pid, join(dir, "lock"), true);
+  // The folders that are not there yet and that the lock makes (the vault's, and any that hold it), innermost first.
+  // A run that makes them for the lock alone leaves nothing of them behind: an unknown vault, or a server out of reach on a first pull.
+  const made: string[] = [];
+  for (let folder = dir; !existsSync(folder); folder = dirname(folder)) made.push(folder);
   const lock = acquire(dir, proc);
   heldHere.add(dir);
   try {
@@ -187,5 +191,19 @@ export async function withLock<T>(dir: string, proc: ProcessView, work: () => Pr
     } catch {
       // already gone
     }
+    for (const folder of made) {
+      if (!removeIfEmpty(folder)) break;
+    }
+  }
+}
+
+/** Removes a folder that holds nothing, and says so; one that holds anything, or that is gone, is left as it is. */
+function removeIfEmpty(folder: string): boolean {
+  try {
+    rmdirSync(folder);
+    return true;
+  } catch {
+    // not empty, or already gone
+    return false;
   }
 }

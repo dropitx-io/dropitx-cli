@@ -2,7 +2,7 @@
  * `dropitx vault …` (src/vault/commands.ts) against the fake API: each command, the
  * three passphrase sources, and that `pull` and `status` never ask for the passphrase.
  */
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { unlockAccountKey } from "../../src/account-key.js";
@@ -11,7 +11,7 @@ import { run } from "../../src/program.js";
 import { VaultCache } from "../../src/vault/cache.js";
 import { stageWrite } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
-import { type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
+import { closedPortUrl, type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
 
 const env = useIsolatedHome();
 /** Root reads a file whatever its permissions: the test that makes a file unreadable means nothing there. */
@@ -511,6 +511,26 @@ describe("vault status", () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     await vault(["pull"]);
     expect((await withKey(["status"])).out).toContain("Marks: none\n");
+  });
+
+  it("an unknown vault id leaves nothing behind: the folder this run made for its lock is removed once the lock is released", async () => {
+    const unknown = itemId(99);
+    const pulled = await withKey(["pull", unknown]);
+    expect([pulled.code, errors(pulled.io)[0]]).toEqual([1, `Error: The server does not have vault ${unknown}.`]);
+    expect(existsSync(join(env.home(), ".dropitx"))).toBe(false);
+  });
+
+  it("a first pull that fails on the network leaves nothing behind either, and a folder that was there before stays whatever fails", async () => {
+    process.env.DROPITX_API_URL = await closedPortUrl();
+    const offline = await withKey(["pull", itemId(98)]);
+    expect(offline.code).toBe(1);
+    expect(existsSync(join(env.home(), ".dropitx"))).toBe(false);
+    process.env.DROPITX_API_URL = api.stub.url;
+    await vault(["pull"]);
+    api.setOverride((req) => (req.path.endsWith("/changes") ? { status: 500, json: { detail: "boom" } } : undefined));
+    const failed = await withKey(["pull"]);
+    expect(failed.code).toBe(1);
+    expect(existsSync(join(env.home(), ".dropitx", "vaults", VAULT_1, "state.json"))).toBe(true);
   });
 
   it("counts the local edits that wait to put a deleted note back, among the local changes", async () => {
