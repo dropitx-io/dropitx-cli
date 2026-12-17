@@ -76,8 +76,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the note. A refused version of a deleted note is ignored: nothing is ever sent over it.
 - One process syncs a vault at a time: a lock file made with `O_EXCL` names its owner, a
   dead owner's lock is taken over by an atomic rename (so two processes can never both
-  take the same stale lock), a process releases only the lock it made itself, and the lock
-  is released after a failure too. A run that made the vault's folder for the lock alone
+  take the same stale lock), a lock that is put back never replaces one another process
+  made in the meantime, a process releases only the lock it made itself, and the lock is
+  released after a failure too. A run that made the vault's folder for the lock alone
   removes it again, so an unknown vault id leaves nothing behind.
 - A `state.json` that is there but cannot be read is never taken for an empty one: the
   commands stop and say so, and nothing is written over the staged writes in it.
