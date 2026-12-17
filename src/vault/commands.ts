@@ -40,7 +40,7 @@ import type { CliIO } from "../program.js";
 import { terminalSafe } from "../terminal.js";
 import { VaultCache } from "./cache.js";
 import { createVault, getAccount, listVaults } from "./client.js";
-import { isItemId, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, tagFilterProblem, vaultNameProblem, visibleEscapes } from "./format.js";
+import { isItemId, MARKS, MARK_TEXT, type Mark, marksText, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, tagFilterProblem, vaultNameProblem, visibleEscapes } from "./format.js";
 import { buildIndex, type NoteRecord, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
@@ -353,10 +353,16 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           const hint = "pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell";
           line(`Duplicate paths: ${hint}`);
           line(`Unsorted notes: ${hint}`);
+          line(`Marks: ${hint}`);
         } else {
           const index = await orFail(async () => buildIndex(state.cache, await key.get()));
           line(`Duplicate paths: ${index.duplicates().length}`);
           line(`Unsorted notes: ${index.notes.filter((note) => note.unsorted).length}`);
+          // Each mark is counted once per note that has it.
+          const counted = new Map<Mark, number>();
+          for (const note of index.notes) for (const mark of note.marks) counted.set(mark, (counted.get(mark) ?? 0) + 1);
+          const marks = MARKS.filter((mark) => counted.has(mark)).map((mark) => `${MARK_TEXT[mark]}: ${counted.get(mark)}`);
+          line(`Marks: ${marks.length === 0 ? "none" : marks.join(", ")}`);
           if (index.unreadable > 0) line(`Notes that cannot be opened: ${index.unreadable}`);
         }
         // The storage line is left out when the account cannot be read.
@@ -473,10 +479,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const index = await open(target, account);
         const { results, truncated } = index.search(query, { tag: flags.tag, limit: flags.limit });
         for (const { note, matches } of results) {
+          // A marked note shows what marks it, in words, on its first line.
           const head = `${safe(note.path)}  ${safe(note.title)}`;
-          if (matches.length === 0) line(head);
-          for (const match of matches) {
-            line(match.line === undefined ? `${head}  [${match.field}] ${safe(match.text)}` : `${head}  ${match.line}: ${safe(match.text)}`);
+          const mark = note.marked ? `  [marked: ${safe(marksText(note.marks))}]` : "";
+          if (matches.length === 0) line(`${head}${mark}`);
+          for (const [index, match] of matches.entries()) {
+            line(match.line === undefined ? `${head}${index === 0 ? mark : ""}  [${match.field}] ${safe(match.text)}` : `${head}${index === 0 ? mark : ""}  ${match.line}: ${safe(match.text)}`);
           }
         }
         if (truncated) io.err(`${p.dim("(more notes match: pass a higher --limit)")}\n`);

@@ -160,7 +160,8 @@ export function registerVaultTools(server: McpServer, options: VaultToolOptions)
 
     Returns:
         Dict with vault, results (one per note: path, title, tags, revision,
-        updated_at, and matches: a list of {field, line?, text}), and truncated. With
+        updated_at, marked (a mark is on the note: see vault_read), and matches: a
+        list of {field, line?, text}), and truncated. With
         sync_error when the pull failed on the network and the local copy was searched.
         When vault is left out and the account has more than one, the result is
         {error, vaults}: pass one of them.
@@ -188,6 +189,8 @@ ${helpers.notice}
             tags: note.tags,
             revision: note.revision,
             updated_at: note.updatedAt,
+            // True when a mark is on the note (what vault_read lists in `marks`).
+            marked: note.marked,
             matches: matches.map(({ field, line, text }) => ({ field, ...(line === undefined ? {} : { line }), text })),
           })),
           truncated,
@@ -207,7 +210,11 @@ ${helpers.notice}
 
     Returns:
         Dict with path, title, tags, properties, body, content (the stored text: the
-        front matter and the body), revision and updated_at. Pass revision to
+        front matter and the body), revision, updated_at, conflict_copy_of (the item id
+        this note is a conflict copy of, by its dx-conflict-copy-of key, or null) and
+        marks (what marks the note, in the names of the format: no-front-matter,
+        front-matter-unreadable, path-invalid, path-rule7, duplicate-path,
+        meta-path-mismatch, save-count-invalid, refused-version). Pass revision to
         vault_write as expected_revision, so a write that would overwrite a change made
         elsewhere becomes a conflict copy instead. With sync_error when the pull failed
         on the network and the local copy was read.
@@ -233,6 +240,11 @@ ${helpers.notice}
           content: note.content,
           revision: note.revision,
           updated_at: note.updatedAt,
+          // The note is a conflict copy when dx-conflict-copy-of says so, never by its name; then this is the item it was split from.
+          conflict_copy_of: note.conflictCopyOf,
+          // What marks the note, in the names of the format: no-front-matter, front-matter-unreadable, path-invalid,
+          // path-rule7, duplicate-path, meta-path-mismatch, save-count-invalid, refused-version.
+          marks: note.marks,
           ...syncError(sync),
         };
       }),

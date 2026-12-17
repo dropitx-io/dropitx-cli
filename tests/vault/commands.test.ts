@@ -472,6 +472,7 @@ describe("vault status", () => {
       "Local changes: 0 waiting, 0 in conflict, 0 to restore",
       "Duplicate paths: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
       "Unsorted notes: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
+      "Marks: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
       // The account's bytes: what it uses elsewhere, plus each vault row's container and its fixed 512 bytes.
       `Storage: ${1234 + 512 * 2 + api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.container!.length} of 5000 bytes used`,
     ]);
@@ -488,6 +489,28 @@ describe("vault status", () => {
     expect(out).toContain("Duplicate paths: 1");
     expect(out).toContain("Unsorted notes: 1");
     expect(out).toContain("Notes: 3 live, 0 deleted");
+  });
+
+  it("with a passphrase given it counts each mark", async () => {
+    await api.seal(VAULT_1, note("a.md", "older"), { id: itemId(1) });
+    await api.seal(VAULT_1, note("A.md", "newer"), { id: itemId(2) });
+    await api.seal(VAULT_1, "# Loose\n", { id: itemId(3), metaName: "loose.md" });
+    await api.seal(VAULT_1, "---\npath: ideas/x.md\n---\nfile\n", { id: itemId(4) });
+    await api.seal(VAULT_1, "---\npath: ideas/x.md/y.md\n---\nfolder\n", { id: itemId(5) });
+    await vault(["pull"]);
+    const { code, out } = await withKey(["status"]);
+    expect(code).toBe(0);
+    // In the order the format names them: the rows of section 8, then section 9.
+    expect(out).toContain("Marks: no front matter at its start: 1, a path that cannot exist beside another note: 2, the same path as another note: 2, a refused version on the server: 1\n");
+    // Without the passphrase the marks are locked, as the duplicates are.
+    const locked = await vault(["status"]);
+    expect(locked.out).toContain("Marks: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell\n");
+  });
+
+  it("counts no marks as none", async () => {
+    await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
+    await vault(["pull"]);
+    expect((await withKey(["status"])).out).toContain("Marks: none\n");
   });
 
   it("counts the local edits that wait to put a deleted note back, among the local changes", async () => {
@@ -814,6 +837,27 @@ describe("vault search", () => {
       "risks.md  Risks  [path] risks.md",
       `risks.md  Risks  ${lineOf(RISKS, "Risk one.")}: Risk one.`,
     ]);
+  });
+
+  it("a marked note shows its mark, in words, on its first line", async () => {
+    // Two live notes with one path, and one without front matter.
+    await api.seal(VAULT_1, "---\npath: dup.md\n---\nolder\n", { id: itemId(5) });
+    await api.seal(VAULT_1, "---\npath: DUP.md\n---\nnewer\n", { id: itemId(6) });
+    await api.seal(VAULT_1, "# Loose body\n", { id: itemId(7), metaName: "loose.md" });
+    const all = await withKey(["search", ""]);
+    expect(outLines(all.io)).toEqual([
+      "DUP.md  DUP  [marked: the same path as another note]",
+      // The note whose title has a control character has no mark: a title that is not valid is no mark (section 8).
+      "loose.md  loose",
+      "projects/plan.md  Alpha plan",
+      "risks.md  Risks",
+      "swerved.md  swerved",
+      // A note without front matter has no save count, so the server's version is refused and kept aside: two marks.
+      `Unsorted/${itemId(7)}.md  ${itemId(7)}  [marked: no front matter at its start; a refused version on the server]`,
+    ]);
+    // With matches, the mark is on the note's first line only.
+    const found = await withKey(["search", "# Loose body"]);
+    expect(outLines(found.io)).toEqual([`Unsorted/${itemId(7)}.md  ${itemId(7)}  [marked: no front matter at its start; a refused version on the server]  1: # Loose body`]);
   });
 
   it("an empty query lists every note: a control character never reaches the terminal, and a format character is a visible escape", async () => {

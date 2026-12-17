@@ -25,7 +25,7 @@
 import { randomUUID } from "node:crypto";
 import YAML from "yaml";
 import { type ItemMeta, validateItemMeta } from "../crypto/index.js";
-import { bodyTags, findLinks, foldCase, isValidTag, type Link, type LinkResolution, type LinkScan, MAX_SAVE_COUNT, parseSaveCount, type SaveCountParse, samePath, type TagScan, type TagValidity } from "./web/index.js";
+import { bodyTags, findLinks, foldCase, isValidTag, type Link, type LinkResolution, type LinkScan, MAX_SAVE_COUNT, type NoteProblem, parseSaveCount, pathMeetsRule7, prepareRule7Index, type SaveCountParse, samePath, type TagScan, type TagValidity } from "./web/index.js";
 import { resolveLink } from "./web/index.js";
 
 export {
@@ -34,7 +34,10 @@ export {
   foldCase,
   isValidTag,
   MAX_SAVE_COUNT,
+  type NoteProblem,
   parseSaveCount,
+  pathMeetsRule7,
+  prepareRule7Index,
   resolveLink,
   samePath,
   type Link,
@@ -283,30 +286,6 @@ function withStemSuffix(path: string, suffix: string): string {
   const last = segments.at(-1)!;
   segments[segments.length - 1] = `${last.endsWith(".md") ? last.slice(0, -3) : last}${suffix}.md`;
   return segments.join("/");
-}
-
-/**
- * Rule 7 (document, section 5): no folder of the path is a live note, and no live note is
- * in a folder of the path. In other words: no live note's path, followed by `/`, is the
- * start of this path, and this path, followed by `/`, is not the start of a live note's
- * path. A note's own path is neither, so a vault read with all its live paths flags
- * nothing. Paths compare after NFC and full case folding.
- */
-export function pathMeetsRule7(path: string, livePaths: readonly string[]): boolean {
-  const folded = pathKey(path);
-  const folders = new Set<string>();
-  const live = new Set<string>();
-  for (const livePath of livePaths) {
-    const key = pathKey(livePath);
-    live.add(key);
-    const segments = key.split("/");
-    for (let k = 1; k < segments.length; k += 1) folders.add(segments.slice(0, k).join("/"));
-  }
-  const segments = folded.split("/");
-  for (let k = 1; k < segments.length; k += 1) {
-    if (live.has(segments.slice(0, k).join("/"))) return false;
-  }
-  return !folders.has(folded);
 }
 
 /**
@@ -842,19 +821,37 @@ function editableDocument(block: string | null): ParsedDocument | null {
 
 // A note as it is read: document, section 8.
 
-export type NoteProblem =
-  | "no-front-matter"
-  | "front-matter-unreadable"
-  | "path-invalid"
-  | "path-rule7"
-  | "duplicate-path"
-  | "meta-path-mismatch"
-  | "save-count-invalid"
-  | "title-invalid"
-  | "tag-invalid";
+/**
+ * A mark: what marks a note, in the words of the format. The first seven are the problems
+ * of section 8 that mark a note, with the names the format's own library gives them (a
+ * title or a tag that is not valid is a problem but no mark). The last is of section 9:
+ * the server held a refused version of the note, and the note stays marked after this
+ * machine's version went back over it, or while the refused one is kept aside.
+ */
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version";
 
 /** The problems that mark a note. */
 const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid"]);
+
+/** The marks in the order the format names what they mean: section 8's rows, then section 9. */
+export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", "refused-version"];
+
+/** What a mark means, in words. */
+export const MARK_TEXT: Readonly<Record<Mark, string>> = {
+  "no-front-matter": "no front matter at its start",
+  "front-matter-unreadable": "front matter that cannot be read",
+  "path-invalid": "no valid path",
+  "path-rule7": "a path that cannot exist beside another note",
+  "duplicate-path": "the same path as another note",
+  "meta-path-mismatch": "a path that differs from the one in its container",
+  "save-count-invalid": "no valid save count",
+  "refused-version": "a refused version on the server",
+};
+
+/** The marks of a note in words, for a line a person reads; an empty string when there are none. */
+export function marksText(marks: readonly Mark[]): string {
+  return marks.map((mark) => MARK_TEXT[mark]).join("; ");
+}
 
 export interface NoteReadOptions {
   livePaths?: readonly string[];
@@ -978,7 +975,9 @@ export interface Note {
   metaDiffers: boolean;
   /** What is wrong with the note (document, section 8). */
   problems: NoteProblem[];
-  /** True when a problem marks the note. */
+  /** What marks the note, in the words of the format: the problems among those that mark. The index adds the marks that need the whole vault. */
+  marks: Mark[];
+  /** True when the note has a mark. */
   marked: boolean;
 }
 
@@ -1006,6 +1005,7 @@ export function parseNote(content: string, id: string, metaName?: string): Note 
     unsorted: read.shownPath === unsortedPath(id),
     metaDiffers: read.problems.includes("meta-path-mismatch"),
     problems: read.problems,
+    marks: read.problems.filter((problem) => MARKING.has(problem)) as Mark[],
     marked: read.marked,
   };
 }

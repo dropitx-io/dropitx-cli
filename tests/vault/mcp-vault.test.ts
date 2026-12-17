@@ -102,6 +102,7 @@ describe("vault_search", () => {
         tags: ["work", "wip"],
         revision: 1,
         updated_at: expect.any(String),
+        marked: false,
         matches: [{ field: "body", line: lineOf(PLAN, "See [[Risks]]."), text: "See [[Risks]]." }],
       },
       {
@@ -110,6 +111,7 @@ describe("vault_search", () => {
         tags: [],
         revision: 1,
         updated_at: expect.any(String),
+        marked: false,
         matches: [
           { field: "title", text: "Risks" },
           { field: "path", text: "risks.md" },
@@ -208,6 +210,8 @@ describe("vault_read", () => {
       content: note("a.md", "The body.\n", "title: A title\ntags: [work, idea]\nowner: Dana\nestimate: 3\n"),
       revision: 1,
       updated_at: expect.any(String),
+      conflict_copy_of: null,
+      marks: [],
     });
     // The path may differ in case, as the format document sees paths.
     expect(parsed(await call("vault_read", { path: "A.MD" })).path).toBe("a.md");
@@ -462,6 +466,69 @@ describe("vault_backlinks", () => {
     const none = parsed(await call("vault_backlinks", { path: "a.md" }));
     expect(none).toEqual({ path: "a.md", backlinks: [] });
     expect((await call("vault_backlinks", { path: "missing.md" })).isError).toBe(true);
+  });
+});
+
+describe("marks, and what is a conflict copy (rule 11)", () => {
+  it("vault_read says whether the note is a conflict copy, by dx-conflict-copy-of alone, and lists its marks in the format's own names; vault_search says marked", async () => {
+    // An ordinary note; one without front matter; one whose path is not valid; one whose name says conflict copy but which has no dx-conflict-copy-of.
+    await api.seal(VAULT_1, note("a.md", "Body."), { id: itemId(1) });
+    await api.seal(VAULT_1, "# Loose\n", { id: itemId(2), metaName: "loose.md" });
+    await api.seal(VAULT_1, "---\npath: /absolute.md\ndx-save-count: 1\n---\nBody.\n", { id: itemId(3) });
+    await api.seal(VAULT_1, note("plan (conflict copy 2026-12-17 143005 UTC).md", "Body.", "title: Plan (conflict copy)\n"), { id: itemId(4) });
+    const plain = parsed(await call("vault_read", { path: "a.md" }));
+    expect([plain.conflict_copy_of, plain.marks]).toEqual([null, []]);
+    // Both are kept aside: a version the check refuses (here: a count that is missing) is never the note while this machine has none of its own.
+    expect(parsed(await call("vault_read", { path: `Unsorted/${itemId(2)}.md` })).marks).toEqual(["no-front-matter", "refused-version"]);
+    // A note whose path is not valid but whose count is good is accepted, under Unsorted: one mark.
+    expect(parsed(await call("vault_read", { path: `Unsorted/${itemId(3)}.md` })).marks).toEqual(["path-invalid"]);
+    // Rule 11: a note is a conflict copy by dx-conflict-copy-of only, never by its name.
+    const named = parsed(await call("vault_read", { path: "plan (conflict copy 2026-12-17 143005 UTC).md" }));
+    expect([named.conflict_copy_of, named.marks]).toEqual([null, []]);
+    // A title that is not valid is no mark (section 8: the file name is the title then); a mark is what marks.
+    const listed = (parsed(await call("vault_search", { query: "" })).results as { path: string; marked: boolean }[]).map((found) => [found.path, found.marked]);
+    expect(listed).toEqual([
+      ["a.md", false],
+      ["plan (conflict copy 2026-12-17 143005 UTC).md", false],
+      ["Unsorted/10000000-0000-4000-8000-000000000002.md", true],
+      ["Unsorted/10000000-0000-4000-8000-000000000003.md", true],
+    ]);
+  });
+
+  it("a real conflict copy is one by its key: vault_read names the note it was split from", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", "", 2), { saveCount: 2 });
+    const made = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
+    const copyPath = made.conflict_copy_path as string;
+    const copy = parsed(await call("vault_read", { path: copyPath }));
+    expect([copy.conflict_copy_of, copy.marks]).toEqual([itemId(1), []]);
+    expect(parsed(await call("vault_read", { path: "a.md" })).conflict_copy_of).toBe(null);
+  });
+
+  it("two live notes with one path, and a note that is the folder of another, are marked in both, in the names of section 8", async () => {
+    await api.seal(VAULT_1, "---\npath: dup.md\n---\nolder\n", { id: itemId(1) });
+    await api.seal(VAULT_1, "---\npath: DUP.md\n---\nnewer\n", { id: itemId(2) });
+    await api.seal(VAULT_1, "---\npath: a.md\n---\nfile\n", { id: itemId(3) });
+    await api.seal(VAULT_1, "---\npath: a.md/b.md\n---\nfolder\n", { id: itemId(4) });
+    expect(parsed(await call("vault_read", { path: "dup.md" })).marks).toEqual(["duplicate-path"]);
+    expect(parsed(await call("vault_read", { path: "DUP.md" })).marks).toEqual(["duplicate-path"]);
+    expect(parsed(await call("vault_read", { path: "a.md" })).marks).toEqual(["path-rule7"]);
+    expect(parsed(await call("vault_read", { path: "a.md/b.md" })).marks).toEqual(["path-rule7"]);
+  });
+
+  it("a note whose version this machine pushed back over a refused one stays marked (section 9)", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    expect(parsed(await call("vault_read", { path: "a.md" })).marks).toEqual([]);
+    // The server hands an older version back: this machine's goes back over it.
+    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", "", 1), { saveCount: 1 });
+    const after = parsed(await call("vault_read", { path: "a.md" }));
+    expect([after.body, after.marks]).toEqual(["First.\n", ["refused-version"]]);
+  });
+
+  it("a version kept aside, for an item this machine has no version of its own for, is marked", async () => {
+    await api.seal(VAULT_1, note("loose.md", "No count.").replace("dx-save-count: 1\n", ""), { id: itemId(7), saveCount: null });
+    const kept = parsed(await call("vault_read", { path: `Unsorted/${itemId(7)}.md` }));
+    expect(kept.marks).toEqual(["save-count-invalid", "refused-version"]);
   });
 });
 

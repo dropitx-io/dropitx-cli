@@ -10,13 +10,18 @@
  * path after NFC and full case folding): the one with the higher seq is the note of that
  * path, the others are duplicates. A duplicate takes no part in a search or a backlink; it
  * still counts when a link is resolved, where two notes of one name make the link ambiguous.
+ *
+ * A note carries its marks (src/vault/format.ts): the problems of its own text, and the two
+ * that need the whole vault, a path another live note has and a path that cannot exist
+ * beside another note (rule 7). A refused version keeps its mark for as long as the server
+ * holds one it answered.
  */
 import { type UnlockedAccount, openOwnerItem } from "../account-key.js";
 import { b64urlDecode, utf8Decode } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { type VaultItem } from "./client.js";
 import { VaultCache } from "./cache.js";
-import { type Note, type NoteLink, linksIn, parseNote, pathKey, resolveLinkId, tagMatches, unsortedPath } from "./format.js";
+import { type Mark, type Note, type NoteLink, linksIn, parseNote, pathKey, pathMeetsRule7, prepareRule7Index, resolveLinkId, tagMatches, unsortedPath } from "./format.js";
 
 /** A link of a note's body, and the note it resolves to (null: unresolved). */
 export interface ResolvedLink extends NoteLink {
@@ -84,6 +89,15 @@ export class VaultIndex {
     for (const group of this.byPath.values()) {
       group.sort((left, right) => right.seq - left.seq);
       for (let position = 1; position < group.length; position++) group[position].duplicate = true;
+    }
+    // The marks that need the whole vault (section 8): a note that cannot exist beside another (rule 7), and one whose path another live note has.
+    const rule7 = prepareRule7Index(notes.map((note) => note.path));
+    for (const note of notes) {
+      note.marks = [...note.marks];
+      if (!pathMeetsRule7(note.path, rule7)) note.marks.push("path-rule7");
+      // Two live items with one path: both are marked, the note of the path too (section 8).
+      if ((this.byPath.get(pathKey(note.path))?.length ?? 0) > 1) note.marks.push("duplicate-path");
+      note.marked = note.marks.length > 0;
     }
     this.listed = notes.filter((note) => !note.duplicate).sort((left, right) => pathKey(left.path).localeCompare(pathKey(right.path)) || left.path.localeCompare(right.path));
 
@@ -203,20 +217,23 @@ export async function readStoredItem(item: { id: string; blob: string; dek_wrapp
 export async function buildIndex(cache: VaultCache, account: UnlockedAccount): Promise<VaultIndex> {
   const notes: NoteRecord[] = [];
   let unreadable = 0;
-  const record = (item: VaultItem, note: Note): NoteRecord => ({ ...note, id: item.id, revision: item.revision, seq: item.seq, updatedAt: item.updated_at, duplicate: false, refused: false, links: [] });
+  // Section 9: a note stays marked once the server held a refused version of it that this machine's version went back over.
+  const answered = new Set(Object.entries(cache.state().repaired).filter(([, hashes]) => hashes.length > 0).map(([id]) => id));
+  const record = (item: VaultItem, note: Note, extra: readonly Mark[] = []): NoteRecord => ({ ...note, marks: [...note.marks, ...extra], id: item.id, revision: item.revision, seq: item.seq, updatedAt: item.updated_at, duplicate: false, refused: false, links: [] });
   for (const id of cache.acceptedIds()) {
     const item = cache.accepted(id);
     if (item === null) continue;
     const note = await readStoredItem(item, account);
     if (note === null) unreadable += 1;
-    else notes.push(record(item, note));
+    else notes.push(record(item, note, answered.has(id) ? ["refused-version"] : []));
   }
   for (const id of cache.refusedIds()) {
     const item = cache.refused(id);
     if (item === null) continue;
     const note = await readStoredItem(item, account);
     if (note === null) unreadable += 1;
-    else notes.push({ ...record(item, note), path: unsortedPath(id), title: note.titleIsSet ? note.title : id, unsorted: true, marked: true, refused: true });
+    // A version kept aside is marked: it is a refused version of an item this machine has no version of its own for.
+    else notes.push({ ...record(item, note, ["refused-version"]), path: unsortedPath(id), title: note.titleIsSet ? note.title : id, unsorted: true, refused: true });
   }
   return VaultIndex.of(notes, unreadable);
 }
