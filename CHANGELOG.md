@@ -34,14 +34,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is shown or searched: a version whose count is missing, has another form, fell behind, or
   equals the highest count in another container is refused. With a version of its own for
   the note, the CLI saves that one again over it and says so; with none, it keeps the
-  refused version aside under `Unsorted/<item id>.md` and sends nothing.
+  refused version aside under `Unsorted/<item id>.md` and sends nothing. The check saves
+  its state once per 100 accepted versions and once at the end of a pass, so a first pull
+  of a large vault is not held back by it; a run that stops between two saves loses nothing.
 - The item format follows the web app's format document at commit `b7c41de`. The web app's
   own format library is copied as is into `src/vault/web/` and finds the links, the body
   tags, link resolution, the case folding of paths and tags, tag validity and the form of
   the save count, so the CLI reads the same links and tags as the web app. The web app's own
   test vectors and its corpus (44 notes) are part of the tests.
 - MCP server: `vault_search`, `vault_read`, `vault_write` and `vault_backlinks`.
-  `vault_write` always sends an `expected_revision` and names the conflict copy it made. It
+  `vault_write` always sends an `expected_revision` and names the conflict copy it made,
+  also one the server did not take, which stays on this machine and is never pushed (then
+  with `kept: true`). It
   answers `merged: true` when it merged a change made on another device, and
   `restored_after_delete: true` when it put a deleted note back. There is no tool for the
   trash. `vault_read` answers `conflict_copy_of` and `marks`, `vault_search` answers

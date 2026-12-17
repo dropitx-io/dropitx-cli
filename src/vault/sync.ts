@@ -14,7 +14,8 @@
  *
  * The check (the format document, section 9, "The save count"): what the server answered
  * is not shown, searched or merged until the key has looked at it. A version is refused
- * when it does not open, when its save count is missing or has another form, when the
+ * when it does not open or its container's meta is not a note's, when its save count is
+ * missing or has another form, when the
  * count is lower than the highest one this machine synced for the item, or when it equals
  * that count in another container. With a version of this machine's own for the item, that
  * version goes back over the refused one, once per refused container; with none, the
