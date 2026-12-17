@@ -93,6 +93,11 @@ export function passphraseFromEnv(): string | undefined {
   return value || undefined;
 }
 
+/** Whether DROPITX_PASSPHRASE is set, read or not: `passphraseFromEnv` takes it, so this is the check to make before that. */
+export function passphraseInEnv(): boolean {
+  return Boolean(process.env.DROPITX_PASSPHRASE);
+}
+
 /** --key-stdin: the first line of stdin, without its trailing newline. */
 export async function passphraseFromStdin(stdin: NodeJS.ReadableStream): Promise<string> {
   const chunks: Buffer[] = [];

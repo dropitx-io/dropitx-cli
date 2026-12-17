@@ -151,18 +151,30 @@ describe("no plain text on disk", () => {
     const status = await cli(["status", VAULT_NAME, "--key-stdin"], `${PASSPHRASE}\n`);
     expect(status.stdout()).toContain("Notes: 3 live");
 
+    // A note the server holds without a save count: the check keeps it aside, under refused/.
+    const aside = await api.seal(VAULT_2, "---\npath: loose.md\ntitle: Quixotic hushproject\n---\nWobbly lantern.\n", { saveCount: null });
+    // The server loses the plan's version: this machine's goes back over it, which is a push of its own.
+    await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: 1 });
+    const repaired = await cli(["search", VAULT_NAME, "quixotic"]);
+    expect(repaired.stdout()).toContain(`The server had an older version of ${PATH}; your version was saved again`);
+
     // Every byte of ~/.dropitx: the cache folder, and nothing else it might have written.
     const files = filesUnder(join(env.home(), ".dropitx"));
-    // state.json and one file per live item (the note, the link, the conflict copy).
-    expect(files.length).toBeGreaterThanOrEqual(4);
+    // The server's last answers, the accepted versions, the one kept aside, and the state.
+    expect(files.filter((path) => path.includes("/items/")).length).toBeGreaterThanOrEqual(4);
+    expect(files.filter((path) => path.includes("/accepted/"))).toHaveLength(3);
+    expect(files.filter((path) => path.includes("/refused/"))).toEqual([join(env.home(), ".dropitx", "vaults", VAULT_2, "refused", `${aside.id}.json`)]);
     for (const path of files) {
       // A file is named by an id or by its role, never by a note.
       expect(foundIn(Buffer.from(path.split("/").at(-1) ?? "")), path).toEqual([]);
       expect(foundIn(readFileSync(path)), path).toEqual([]);
     }
-    const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"), "utf8")) as { vault_id: string; outbox: unknown[] };
+    const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"), "utf8")) as { vault_id: string; outbox: unknown[]; repaired: Record<string, string[]> };
     expect(state.vault_id).toBe(VAULT_2);
     expect(state.outbox).toEqual([]);
+    // The refused container is remembered by its hash.
+    expect(Object.keys(state.repaired)).toEqual([serverItem.id]);
+    expect(state.repaired[serverItem.id]).toHaveLength(1);
   });
 
   it("a write that waits in the outbox is ciphertext on disk too", async () => {
@@ -207,8 +219,15 @@ describe("no plain text to the API", () => {
     const serverItem = await serverNoteWith(VAULT_2, "Secret plan");
     await api.replace(VAULT_2, serverItem.id, NOTE.replace("quixotic", "altered"));
     await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE)]);
+    // A note without a save count on the server, and a refused version of the plan that this machine pushes back over.
+    await api.seal(VAULT_2, "---\npath: loose.md\ntitle: Quixotic hushproject\n---\nWobbly lantern.\n", { saveCount: null });
+    await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: 1 });
+    const repaired = await cli(["search", VAULT_NAME, "quixotic"]);
+    expect(repaired.stdout()).toContain("your version was saved again");
 
     expect(api.state.log.length).toBeGreaterThan(5);
+    // Pulls, creates, replaces, and the push-back: every kind of request the vault makes.
+    expect(api.state.log.filter((request) => request.method === "PUT").length).toBeGreaterThanOrEqual(4);
     for (const { label, data } of requestParts(api.state.log)) expect(foundIn(data), label).toEqual([]);
     // The user's own argument, the vault's name, is asked for nowhere: the vault is found by decrypting names client-side.
     expect(JSON.stringify(api.state.log.map((request) => [request.path, request.search, request.body.toString("utf8")]))).not.toContain(VAULT_NAME);

@@ -20,6 +20,7 @@ import {
   openOwnerItem,
   passphraseFromEnv,
   passphraseFromStdin,
+  passphraseInEnv,
   readNewPassphrase,
   sealItem,
   type UnlockedAccount,
@@ -83,6 +84,16 @@ describe("the passphrase sources", () => {
     process.env.DROPITX_PASSPHRASE = "";
     expect(passphraseFromEnv()).toBeUndefined();
     expect(process.env.DROPITX_PASSPHRASE).toBeUndefined();
+  });
+
+  it("whether DROPITX_PASSPHRASE is set can be told without reading it, so the read that follows still finds it", () => {
+    process.env.DROPITX_PASSPHRASE = PASSPHRASE;
+    expect(passphraseInEnv()).toBe(true);
+    expect(passphraseFromEnv()).toBe(PASSPHRASE);
+    expect(passphraseInEnv()).toBe(false);
+    process.env.DROPITX_PASSPHRASE = "";
+    expect(passphraseInEnv()).toBe(false);
+    delete process.env.DROPITX_PASSPHRASE;
   });
 
   it("--key-stdin reads one line and drops its trailing newline", async () => {

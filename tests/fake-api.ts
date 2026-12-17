@@ -1,4 +1,4 @@
-import { b64urlDecode, b64urlEncode, createAccount, deriveItemWrapKey, utf8Encode, wipe } from "../src/crypto/index.js";
+import { b64urlDecode, b64urlEncode, createAccount, deriveItemWrapKey, utf8Decode, utf8Encode, wipe } from "../src/crypto/index.js";
 import type { AccountKeyRecord } from "../src/e2ee-client.js";
 import type { JsonObject } from "../src/v1-client.js";
 import { type RecordedRequest, SAMPLE_DOC, startStub, type Stub, type StubReply } from "./helpers.js";
@@ -57,6 +57,8 @@ export interface FakeVaultItem {
   /** The owner wrap the client sent (base64url); null on a tombstone. */
   dekWrapped: string | null;
   container: Buffer | null;
+  /** The save count of the version the item holds, as the device that sealed it knows it: null when a push from the CLI replaced it unread, or when it has none. */
+  saveCount: number | null;
 }
 
 export interface FakeVault {
@@ -139,12 +141,14 @@ export interface FakeApi {
   addItem: (slug: string, container: Uint8Array, item?: Partial<FakeItem>) => void;
   /** Adds a vault; with `name`, the name is sealed with the web app's own code. The first vault added is VAULT_1. */
   addVault: (opts?: { id?: string; name?: string | null }) => Promise<FakeVault>;
-  /** Stores a note sealed with the web app's own code, wrapped for the fake account. `metaName` defaults to the note's front matter path. */
-  seal: (vaultId: string, content: string, opts?: { id?: string; metaName?: string }) => Promise<FakeVaultItem>;
-  /** Another device saved the note: a new container at the next revision. */
-  replace: (vaultId: string, id: string, content: string) => Promise<FakeVaultItem>;
-  /** Another device put a deleted item back: a new container on the tombstone's revision, so the item is live at the next one. */
-  restore: (vaultId: string, id: string, content: string) => Promise<FakeVaultItem>;
+  /** Stores a note sealed with the web app's own code, wrapped for the fake account. `metaName` defaults to the note's front matter path; `meta` overrides the container meta (a version outside section 3). `saveCount` left out: a note with a front matter is sealed as a device that follows the format seals it, with `dx-save-count` 1 when the block names none; a number writes that count; null leaves the text as it is. */
+  seal: (vaultId: string, content: string, opts?: { id?: string; metaName?: string; meta?: { name?: string; mime?: string; kind?: "text" | "binary" }; saveCount?: number | null }) => Promise<FakeVaultItem>;
+  /** Another device saved the note: a new container at the next revision, with a save count one higher than the version it replaces (or the one the text names, when that is higher). `saveCount` given writes that count; null leaves the text as it is. */
+  replace: (vaultId: string, id: string, content: string, opts?: { saveCount?: number | null }) => Promise<FakeVaultItem>;
+  /** Another device put a deleted item back: a new container on the tombstone's revision, so the item is live at the next one. The save count as for `replace`. */
+  restore: (vaultId: string, id: string, content: string, opts?: { saveCount?: number | null }) => Promise<FakeVaultItem>;
+  /** The server hands a container back as the item's next revision: the one it holds, or an earlier one given. A server that repeats or loses versions does this. */
+  handBack: (vaultId: string, id: string, earlier?: { container: Uint8Array; dekWrapped: string }) => void;
   /** Another device deleted the item: the server now holds a tombstone. */
   tombstone: (vaultId: string, id: string) => void;
   /** Answers one request first, when `override` returns a reply for it (at once, or later). */
@@ -497,6 +501,7 @@ async function vaultRoute(state: FakeApiState, req: RecordedRequest): Promise<St
       existing.updatedAt = now;
       existing.dekWrapped = upload.fields.dek_wrapped;
       existing.container = upload.bytes;
+      existing.saveCount = null;
       return json(metaJson(existing), 200);
     }
     const created: FakeVaultItem = {
@@ -510,6 +515,7 @@ async function vaultRoute(state: FakeApiState, req: RecordedRequest): Promise<St
       updatedAt: now,
       dekWrapped: upload.fields.dek_wrapped,
       container: upload.bytes,
+      saveCount: null,
     };
     vault.items.set(id, created);
     return json(metaJson(created), 201);
@@ -557,6 +563,38 @@ function wrapProblemOf(text: string | undefined): "invalid_length" | "non_canoni
 
 /** The container meta's name of a note the web would seal: its front matter path (docs/vault-item-format.md, section 3). */
 const metaNameOf = (content: string): string => /^path: (.+)$/m.exec(content)?.[1] ?? "note.md";
+
+/** The save count a note's front matter names, when it has the format's form (base 10, no sign, no leading zero, at most 2^53 - 1); null otherwise. */
+function saveCountOf(content: string): number | null {
+  const raw = /^dx-save-count: (.*)$/m.exec(content)?.[1] ?? null;
+  return raw !== null && /^[1-9][0-9]*$/.test(raw) && Number(raw) <= 9007199254740991 ? Number(raw) : null;
+}
+
+/** The note with `dx-save-count` written into its front matter: in place of the one it names, else after `path`, else as the block's first key. */
+function withSaveCount(content: string, count: number): string {
+  if (/^dx-save-count: .*$/m.test(content)) return content.replace(/^dx-save-count: .*$/m, `dx-save-count: ${count}`);
+  if (/^path: .+$/m.test(content)) return content.replace(/^(path: .+)$/m, `$1\ndx-save-count: ${count}`);
+  return content.replace(/^---\n/m, `---\ndx-save-count: ${count}\n`);
+}
+
+/** What a device that follows the format writes for `content` over a version whose count was `previous`: the count the text names when that is higher, else one more. */
+const nextCount = (content: string, previous: number | null): number => Math.max(saveCountOf(content) ?? 0, (previous ?? 0) + 1);
+
+/** Opens a stored container with the web app's own code, as the device that sealed it can; null when it does not open. */
+async function openWithWeb(item: FakeVaultItem, account: FakeAccount): Promise<string | null> {
+  if (item.container === null || item.dekWrapped === null) return null;
+  const container = new Uint8Array(item.container);
+  try {
+    const dataKey = await web.unwrapItemKey(container, b64urlDecode(item.dekWrapped), account.itemWrapKey);
+    try {
+      return utf8Decode((await web.decryptItem(container, dataKey)).plaintext);
+    } finally {
+      wipe(dataKey);
+    }
+  } catch {
+    return null;
+  }
+}
 
 /** Seals and wraps with the web app's own code, so the fake holds what a browser would send. */
 async function sealWithWeb(plaintext: Uint8Array, meta: { name: string; mime: string; kind: "text" | "binary" }, account: FakeAccount): Promise<{ container: Buffer; dekWrapped: string }> {
@@ -790,17 +828,23 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
   });
 
   /** Another device's save of one item: of a live one (`replace`), or of a tombstone, which puts it back (`restore`). Either way a new container at the next revision. */
-  const saveElsewhere = async (vaultId: string, id: string, content: string, wasDeleted: boolean): Promise<FakeVaultItem> => {
+  const saveElsewhere = async (vaultId: string, id: string, content: string, wasDeleted: boolean, opts: { saveCount?: number | null } = {}): Promise<FakeVaultItem> => {
     const vault = state.vaults.get(vaultId);
     const item = vault?.items.get(id);
     if (!vault || !item || item.deleted !== wasDeleted) throw new Error(wasDeleted ? `no tombstone for ${id} in vault ${vaultId}` : `no live item ${id} in vault ${vaultId}`);
     const account = state.account;
     if (!account) throw new Error("a note is wrapped for the account key: start the fake with an account");
-    const sealed = await sealWithWeb(utf8Encode(content), { name: metaNameOf(content), mime: "text/markdown", kind: "text" }, account);
+    // The count of the version it replaces, read as the device that made it can: the next one is higher,
+    // unless the test names one. A tombstone keeps no container, so its count is the one remembered.
+    const previous = item.deleted ? item.saveCount : saveCountOf((await openWithWeb(item, account)) ?? "");
+    const count = opts.saveCount === undefined ? nextCount(content, previous) : opts.saveCount;
+    const text = count === null ? content : withSaveCount(content, count);
+    const sealed = await sealWithWeb(utf8Encode(text), { name: metaNameOf(text), mime: "text/markdown", kind: "text" }, account);
     vault.cursor += 1;
     item.revision += 1;
     item.seq = vault.cursor;
     item.deleted = false;
+    item.saveCount = count;
     item.sizeBytes = sealed.container.length;
     item.dekWrapped = sealed.dekWrapped;
     item.container = sealed.container;
@@ -853,8 +897,12 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
       const account = state.account;
       if (!account) throw new Error("a note is wrapped for the account key: start the fake with an account");
       const id = opts.id ?? itemId(vault.items.size + 1);
-      const metaName = opts.metaName ?? metaNameOf(content);
-      const sealed = await sealWithWeb(utf8Encode(content), { name: metaName, mime: "text/markdown", kind: "text" }, account);
+      // A note with a front matter gets the count a device that follows the format writes; a loose text stays as it is.
+      const hasBlock = content.startsWith("---\n") && content.slice(4).includes("\n---");
+      const count = opts.saveCount === undefined ? (hasBlock ? (saveCountOf(content) ?? 1) : null) : opts.saveCount;
+      const text = count === null ? content : withSaveCount(content, count);
+      const metaName = opts.meta?.name ?? opts.metaName ?? metaNameOf(text);
+      const sealed = await sealWithWeb(utf8Encode(text), { name: metaName, mime: opts.meta?.mime ?? "text/markdown", kind: opts.meta?.kind ?? "text" }, account);
       const now = new Date().toISOString();
       vault.cursor += 1;
       vault.updatedAt = now;
@@ -869,12 +917,30 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
         updatedAt: now,
         dekWrapped: sealed.dekWrapped,
         container: sealed.container,
+        saveCount: count,
       };
       vault.items.set(id, item);
       return item;
     },
-    replace: (vaultId, id, content) => saveElsewhere(vaultId, id, content, false),
-    restore: (vaultId, id, content) => saveElsewhere(vaultId, id, content, true),
+    replace: (vaultId, id, content, opts) => saveElsewhere(vaultId, id, content, false, opts),
+    restore: (vaultId, id, content, opts) => saveElsewhere(vaultId, id, content, true, opts),
+    handBack: (vaultId, id, earlier) => {
+      const vault = state.vaults.get(vaultId);
+      const item = vault?.items.get(id);
+      if (!vault || !item) throw new Error(`no item ${id} in vault ${vaultId}`);
+      vault.cursor += 1;
+      vault.updatedAt = new Date().toISOString();
+      item.revision += 1;
+      item.seq = vault.cursor;
+      item.deleted = false;
+      if (earlier) {
+        item.container = Buffer.from(earlier.container);
+        item.dekWrapped = earlier.dekWrapped;
+        item.saveCount = null;
+      }
+      item.sizeBytes = item.container!.length;
+      item.updatedAt = vault.updatedAt;
+    },
     tombstone: (vaultId, id) => {
       const vault = state.vaults.get(vaultId);
       const item = vault?.items.get(id);

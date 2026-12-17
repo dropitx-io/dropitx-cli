@@ -391,7 +391,8 @@ describe("helpers for the vault tests", () => {
       const account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
       try {
         const opened = await openOwnerItem(new Uint8Array(stored.container!), b64urlDecode(stored.dekWrapped!), account);
-        expect(utf8Decode(opened.plaintext)).toBe("---\npath: a.md\n---\nhello\n");
+        // A note with a front matter is sealed with the count a device that follows the format writes.
+        expect(utf8Decode(opened.plaintext)).toBe("---\npath: a.md\ndx-save-count: 1\n---\nhello\n");
         expect(opened.meta).toEqual({ v: 1, name: "a.md", mime: "text/markdown", kind: "text" });
       } finally {
         account.wipe();
@@ -399,6 +400,44 @@ describe("helpers for the vault tests", () => {
       api.tombstone(VAULT_2, itemId(7));
       const page = (await json(await changes(api, VAULT_2))).items as { id: string; deleted: boolean }[];
       expect(page.find((i) => i.id === itemId(7))).toMatchObject({ deleted: true });
+    } finally {
+      await api.close();
+    }
+  });
+
+  it("seal(), replace() and restore() write dx-save-count as a device that follows the format does; a count the test names is written as it is, and null leaves the text alone", async () => {
+    const api = await startFakeApi();
+    try {
+      await api.addVault({ id: VAULT_2 });
+      const { unlockAccountKey, openOwnerItem } = await import("../../src/account-key.js");
+      const { b64urlDecode, utf8Decode } = await import("../../src/crypto/index.js");
+      const account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
+      /** The text of the item as the server holds it. */
+      const text = async (): Promise<string> => {
+        const item = api.state.vaults.get(VAULT_2)!.items.get(itemId(7))!;
+        return utf8Decode((await openOwnerItem(new Uint8Array(item.container!), b64urlDecode(item.dekWrapped!), account)).plaintext);
+      };
+      const withCount = (body: string, count: number | null): string => (count === null ? `---\npath: a.md\n---\n${body}\n` : `---\npath: a.md\ndx-save-count: ${count}\n---\n${body}\n`);
+      try {
+        await api.seal(VAULT_2, withCount("one", null), { id: itemId(7) });
+        expect(await text()).toBe(withCount("one", 1));
+        // Each save is one count over the version it replaces.
+        await api.replace(VAULT_2, itemId(7), withCount("two", null));
+        expect(await text()).toBe(withCount("two", 2));
+        // A higher count the text names is kept.
+        await api.replace(VAULT_2, itemId(7), withCount("nine", 9));
+        expect(await text()).toBe(withCount("nine", 9));
+        // A count the test names is written as it is, even a lower one; null leaves the text alone.
+        await api.replace(VAULT_2, itemId(7), withCount("low", 4), { saveCount: 4 });
+        expect(await text()).toBe(withCount("low", 4));
+        await api.replace(VAULT_2, itemId(7), withCount("bare", 9), { saveCount: null });
+        expect(await text()).toBe(withCount("bare", 9));
+      } finally {
+        account.wipe();
+      }
+      // A loose text without a front matter is sealed as it is.
+      const loose = await api.seal(VAULT_2, "# Loose\n", { id: itemId(8), metaName: "loose.md" });
+      expect(loose.revision).toBe(1);
     } finally {
       await api.close();
     }

@@ -1,19 +1,22 @@
 /**
  * The index of a vault: its live notes, decrypted, in memory only. It is built from the
- * cache with the account key, after a pull, and is never written to disk.
+ * cache with the account key, after a pull and the check, and is never written to disk.
  *
- * One record per note: its path, title, tags, properties, body, revision and links. A
- * note that cannot be opened is skipped and counted, never a crash. Two live items with
- * one path (the same path after NFC and full case folding): the one with the higher seq is
- * the note of that path, the others are duplicates. A duplicate takes no part in a
- * search or a backlink; it still counts when a link is resolved, where two notes of one
- * name make the link ambiguous.
+ * One record per accepted version of an item: its path, title, tags, properties, body,
+ * revision and links. A version the check refused is never shown as the note, except one
+ * kept aside for an item this machine has no version of its own for: that one is shown
+ * under `Unsorted/<id>.md`, marked, so its text can be rescued. A note that cannot be
+ * opened is skipped and counted, never a crash. Two live items with one path (the same
+ * path after NFC and full case folding): the one with the higher seq is the note of that
+ * path, the others are duplicates. A duplicate takes no part in a search or a backlink; it
+ * still counts when a link is resolved, where two notes of one name make the link ambiguous.
  */
 import { type UnlockedAccount, openOwnerItem } from "../account-key.js";
 import { b64urlDecode, utf8Decode } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
+import { type VaultItem } from "./client.js";
 import { VaultCache } from "./cache.js";
-import { type Link, type Note, linksIn, parseNote, pathKey, resolveLink, tagMatches } from "./format.js";
+import { type Link, type Note, linksIn, parseNote, pathKey, resolveLink, tagMatches, unsortedPath } from "./format.js";
 
 /** A link of a note's body, and the note it resolves to (null: unresolved). */
 export interface ResolvedLink extends Link {
@@ -28,6 +31,8 @@ export interface NoteRecord extends Note {
   updatedAt: string;
   /** True when a live item with the same path has a higher seq: this one is a duplicate of that path. */
   duplicate: boolean;
+  /** True when the check refused this version and kept it aside: this machine has no version of its own for the item, and the text shows under `Unsorted/<id>.md`. */
+  refused: boolean;
   links: ResolvedLink[];
 }
 
@@ -190,16 +195,28 @@ export async function readStoredItem(item: { id: string; blob: string; dek_wrapp
   }
 }
 
-/** Reads every live item of the cache into the index. Tombstones are not notes. */
+/**
+ * Reads the cache into the index: every accepted version as the note at its path, then
+ * every version kept aside under `Unsorted/<id>.md`, marked. What the server answered last
+ * (`items/`) is not read here: it is not trusted until the check has accepted it.
+ */
 export async function buildIndex(cache: VaultCache, account: UnlockedAccount): Promise<VaultIndex> {
   const notes: NoteRecord[] = [];
   let unreadable = 0;
-  for (const id of cache.itemIds()) {
-    const cached = cache.item(id);
-    if (cached?.kind !== "live") continue;
-    const note = await readStoredItem(cached.item, account);
+  const record = (item: VaultItem, note: Note): NoteRecord => ({ ...note, id: item.id, revision: item.revision, seq: item.seq, updatedAt: item.updated_at, duplicate: false, refused: false, links: [] });
+  for (const id of cache.acceptedIds()) {
+    const item = cache.accepted(id);
+    if (item === null) continue;
+    const note = await readStoredItem(item, account);
     if (note === null) unreadable += 1;
-    else notes.push({ ...note, id, revision: cached.item.revision, seq: cached.item.seq, updatedAt: cached.item.updated_at, duplicate: false, links: [] });
+    else notes.push(record(item, note));
+  }
+  for (const id of cache.refusedIds()) {
+    const item = cache.refused(id);
+    if (item === null) continue;
+    const note = await readStoredItem(item, account);
+    if (note === null) unreadable += 1;
+    else notes.push({ ...record(item, note), path: unsortedPath(id), title: note.titleIsSet ? note.title : id, unsorted: true, marked: true, refused: true });
   }
   return VaultIndex.of(notes, unreadable);
 }

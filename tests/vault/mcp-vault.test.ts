@@ -25,7 +25,10 @@ const call = async (name: string, args: Record<string, unknown> = {}): Promise<T
 const parsed = (result: ToolResult): Record<string, unknown> => JSON.parse(result.content[0]!.text) as Record<string, unknown>;
 const text = (result: ToolResult): string => result.content.map((part) => part.text).join("\n");
 
-const note = (path: string, body = "Body.", extra = ""): string => `---\npath: ${path}\n${extra}---\n${body}\n`;
+/** A note as a client that follows the format writes it: the save count after the format's keys and before the properties. */
+const note = (path: string, body = "Body.", extra = "", count = 1): string => `---\npath: ${path}\n${extra}dx-save-count: ${count}\n---\n${body}\n`;
+/** The line a piece of a note's stored text is on, counted from the start of that text. */
+const lineOf = (text: string, needle: string): number => text.slice(0, text.indexOf(needle)).split("\n").length;
 const ITEM = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 beforeEach(async () => {
@@ -99,7 +102,7 @@ describe("vault_search", () => {
         tags: ["work", "wip"],
         revision: 1,
         updated_at: expect.any(String),
-        matches: [{ field: "body", line: 8, text: "See [[Risks]]." }],
+        matches: [{ field: "body", line: lineOf(PLAN, "See [[Risks]]."), text: "See [[Risks]]." }],
       },
       {
         path: "risks.md",
@@ -110,7 +113,7 @@ describe("vault_search", () => {
         matches: [
           { field: "title", text: "Risks" },
           { field: "path", text: "risks.md" },
-          { field: "body", line: 5, text: "Risk one." },
+          { field: "body", line: lineOf(RISKS, "Risk one."), text: "Risk one." },
         ],
       },
     ]);
@@ -216,7 +219,8 @@ describe("vault_write", () => {
     const explicit = parsed(await call("vault_write", { path: "a.md", body: "Local three.", expected_revision: 2 }));
     expect(explicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true });
     expect(pushes()[1]).toEqual({ path: expect.stringContaining(itemId(1)), expected: "2" });
-    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 2\n---\nLocal three.");
+    // The server's note counts 1: each write is one over what it is based on.
+    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 3\n---\nLocal three.");
   });
 
   it("a replace keeps the title, the tags and the properties of the note when they are omitted, and raises the save count", async () => {
@@ -224,10 +228,10 @@ describe("vault_write", () => {
     await call("vault_read", { path: "a.md" });
     const result = parsed(await call("vault_write", { path: "a.md", body: "New body." }));
     expect(result.pushed).toBe(true);
-    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ntitle: Kept\ntags: [work]\ndx-save-count: 1\nowner: Dana\n---\nNew body.");
+    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ntitle: Kept\ntags: [work]\ndx-save-count: 2\nowner: Dana\n---\nNew body.");
     const replaced = parsed(await call("vault_write", { path: "a.md", body: "Newer body.", title: "Changed", tags: [], properties: {} }));
     expect(replaced.pushed).toBe(true);
-    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ntitle: Changed\ndx-save-count: 2\n---\nNewer body.");
+    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ntitle: Changed\ndx-save-count: 3\n---\nNewer body.");
   });
 
   it("on a 409 the server's note is kept and the caller's text becomes a conflict copy, which the result names", async () => {
@@ -248,7 +252,7 @@ describe("vault_write", () => {
       error: expect.stringContaining("changed on the server"),
     });
     expect(result.error).toContain(copyPath);
-    expect(await liveText(itemId(1))).toBe(note("a.md", "Edited elsewhere."));
+    expect(await liveText(itemId(1))).toBe(note("a.md", "Edited elsewhere.", "", 2));
     const copyId = pushes()
       .map((push) => push.path.split("/").at(-1)!)
       .find((id) => id !== itemId(1))!;
@@ -265,7 +269,7 @@ describe("vault_write", () => {
     expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true });
     // The PUT named the tombstone's revision, and no second item was made.
     expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "2" }]);
-    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 1\n---\nEdited here.");
+    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 2\n---\nEdited here.");
     const described = (await client.listTools()).tools.find((tool) => tool.name === "vault_write")!.description;
     expect(described).toContain("restored_after_delete");
   });
@@ -390,9 +394,9 @@ describe("vault_backlinks", () => {
     const backlinks = result.backlinks as { from_path: string; from_title: string; line: number; text: string }[];
     expect(backlinks).toHaveLength(200);
     expect(backlinks.slice(0, 3)).toEqual([
-      { from_path: "a.md", from_title: "A", line: 5, text: "[[plan]]" },
-      { from_path: "a.md", from_title: "A", line: 6, text: "![[plan]]" },
-      { from_path: "b.md", from_title: "b", line: 4, text: "[[plan|0]]" },
+      { from_path: "a.md", from_title: "A", line: 6, text: "[[plan]]" },
+      { from_path: "a.md", from_title: "A", line: 7, text: "![[plan]]" },
+      { from_path: "b.md", from_title: "b", line: 5, text: "[[plan|0]]" },
     ]);
     const none = parsed(await call("vault_backlinks", { path: "a.md" }));
     expect(none).toEqual({ path: "a.md", backlinks: [] });

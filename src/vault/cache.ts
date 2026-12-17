@@ -1,27 +1,40 @@
 /**
- * The local cache of a vault: what the server answered, as it answered it. Ciphertext
- * only. One file per item, named by the item id alone: a live item is the API's `Item`
- * JSON, a tombstone is a small record with its id, revision and seq. `state.json` holds
- * the cursor, the time of the last pull and the outbox, the writes this machine made
- * that the server has not accepted yet, each sealed. No file name and no file content
- * holds a path, a title, a tag, note text or a vault name.
+ * The local cache of a vault: what the server answered, as it answered it, and what this
+ * machine made of it. Ciphertext only. No file name and no file content holds a path, a
+ * title, a tag, note text or a vault name.
+ *
+ * - `items/<id>.json`: what the server answered last for an item, the API's `Item` JSON,
+ *   or a tombstone's record. It is not trusted until the check has looked at it
+ *   (`verifyUnlocked` in sync.ts).
+ * - `accepted/<id>.json`: the last version of the item that passed the check, or that this
+ *   machine pushed and the server accepted. Only these are shown, searched and merged.
+ * - `refused/<id>.json`: a version the check refused, kept aside for an item this machine
+ *   has no version of its own for.
+ * - `state.json`: the cursor, the time of the last pull, the outbox (the writes this
+ *   machine made that the server has not accepted yet, each sealed), the highest save count
+ *   synced for each item, and the refused containers this machine answered already.
  *
  * New folders are 0700 and new files 0600. Every write goes to a temp file in the same
  * folder and is then renamed over its target, so a run that stops midway leaves either
  * the old file or the new one.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { decodeStrictBase64 } from "../page-reader.js";
 import { toVaultChange, type VaultChange, type VaultItem } from "./client.js";
 import { isItemId } from "./format.js";
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 const STATE_FILE = "state.json";
+const ITEMS = "items";
+const ACCEPTED = "accepted";
+const REFUSED = "refused";
 const WRAPPED_KEY = /^[A-Za-z0-9_-]{80}$/;
 const STANDARD_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 
 /** A failure of the local cache. Its message says what to do about it. */
 export class CacheError extends Error {
@@ -50,6 +63,13 @@ export interface PendingChange {
    * has another live version, and the push settles the two (a conflict copy of the local text).
    */
   state: "pending" | "conflict" | "restore";
+  /** The save count of the sealed version as its front matter has it, null when it has none. Read when the entry is staged, so a push records the count without a key. */
+  save_count: number | null;
+  /**
+   * The SHA-256 of each refused container this entry answers: it puts this machine's version
+   * back over them, and each is answered once.
+   */
+  answers?: string[];
 }
 
 export interface VaultState {
@@ -58,6 +78,10 @@ export interface VaultState {
   cursor: number;
   pulled_at: string | null;
   outbox: PendingChange[];
+  /** For each item id, the highest save count among the versions this machine synced: pulled and accepted, or pushed and accepted. */
+  counts: Record<string, number>;
+  /** For each item id, the SHA-256 of every refused container this machine answered with a push of its own version. */
+  repaired: Record<string, string[]>;
 }
 
 /** An item as the cache holds it: a live one in full, or a tombstone's record. */
@@ -75,6 +99,12 @@ export function cachedSeq(item: CachedItem | null): number {
   return item.kind === "live" ? item.item.seq : item.seq;
 }
 
+/** The SHA-256 of the container a stored version holds, or null when its blob is not base64. */
+export function containerSha256(item: { blob: string }): string | null {
+  const container = decodeStrictBase64(item.blob);
+  return container === null ? null : createHash("sha256").update(container).digest("hex");
+}
+
 /** Where every vault's cache lives, under the home folder, resolved on every call (as config.ts resolves its file). */
 export function vaultsRoot(): string {
   return join(homedir(), ".dropitx", "vaults");
@@ -88,14 +118,44 @@ export function vaultDir(vaultId: string): string {
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const isText = (value: unknown): value is string => typeof value === "string";
+const notAnEntry = (): Error => new Error("not an outbox entry");
 
-/** An outbox entry from JSON: all six fields, or an error. A lost entry would lose a note the server never saw. */
+/** An outbox entry from JSON: every field, or an error. A lost entry would lose a note the server never saw. */
 function toPendingChange(raw: unknown): PendingChange {
-  if (!isObject(raw) || !isText(raw.id) || !isItemId(raw.id) || !isCount(raw.base_revision)) throw new Error("not an outbox entry");
-  if (!isText(raw.dek_wrapped) || !WRAPPED_KEY.test(raw.dek_wrapped)) throw new Error("not an outbox entry");
-  if (!isText(raw.blob) || raw.blob === "" || raw.blob.length % 4 !== 0 || !STANDARD_BASE64.test(raw.blob)) throw new Error("not an outbox entry");
-  if (!isText(raw.sealed_at) || (raw.state !== "pending" && raw.state !== "conflict" && raw.state !== "restore")) throw new Error("not an outbox entry");
-  return { id: raw.id, base_revision: raw.base_revision, dek_wrapped: raw.dek_wrapped, blob: raw.blob, sealed_at: raw.sealed_at, state: raw.state };
+  if (!isObject(raw) || !isText(raw.id) || !isItemId(raw.id) || !isCount(raw.base_revision)) throw notAnEntry();
+  if (!isText(raw.dek_wrapped) || !WRAPPED_KEY.test(raw.dek_wrapped)) throw notAnEntry();
+  if (!isText(raw.blob) || raw.blob === "" || raw.blob.length % 4 !== 0 || !STANDARD_BASE64.test(raw.blob)) throw notAnEntry();
+  if (!isText(raw.sealed_at) || (raw.state !== "pending" && raw.state !== "conflict" && raw.state !== "restore")) throw notAnEntry();
+  if (!(raw.save_count === null || (isCount(raw.save_count) && raw.save_count >= 1))) throw notAnEntry();
+  const answers = raw.answers;
+  if (answers !== undefined && (!Array.isArray(answers) || !answers.every((hash) => isText(hash) && SHA256.test(hash)))) throw notAnEntry();
+  const entry: PendingChange = { id: raw.id, base_revision: raw.base_revision, dek_wrapped: raw.dek_wrapped, blob: raw.blob, sealed_at: raw.sealed_at, state: raw.state, save_count: raw.save_count };
+  if (answers !== undefined) entry.answers = answers as string[];
+  return entry;
+}
+
+/** `counts` from JSON: an item id and a whole number of 1 or more each. Absent reads as empty. */
+function toCounts(raw: unknown): Record<string, number> {
+  if (raw === undefined) return {};
+  if (!isObject(raw)) throw new Error("shape");
+  const counts: Record<string, number> = {};
+  for (const [id, count] of Object.entries(raw)) {
+    if (!isItemId(id) || !isCount(count) || count < 1) throw new Error("shape");
+    counts[id] = count;
+  }
+  return counts;
+}
+
+/** `repaired` from JSON: an item id and a list of SHA-256 each. Absent reads as empty. */
+function toRepaired(raw: unknown): Record<string, string[]> {
+  if (raw === undefined) return {};
+  if (!isObject(raw)) throw new Error("shape");
+  const repaired: Record<string, string[]> = {};
+  for (const [id, hashes] of Object.entries(raw)) {
+    if (!isItemId(id) || !Array.isArray(hashes) || !hashes.every((hash) => isText(hash) && SHA256.test(hash))) throw new Error("shape");
+    repaired[id] = hashes as string[];
+  }
+  return repaired;
 }
 
 /** Writes a file whole: into a temp file in the same folder, then renamed over the target. A failed write leaves the target as it was. */
@@ -126,9 +186,10 @@ export class VaultCache {
     this.dir = join(root, vaultId);
   }
 
-  private file(id: string): string {
+  /** The file of an item in one of the three folders. Nothing but an item id becomes a file name. */
+  private file(folder: string, id: string): string {
     if (!isItemId(id)) throw new CacheError("That is not an item id.");
-    return join(this.dir, id);
+    return join(this.dir, folder, `${id}.json`);
   }
 
   /** The state, before the first pull: cursor 0, no pull time, an empty outbox. A file that cannot be read is an error. */
@@ -137,13 +198,13 @@ export class VaultCache {
     try {
       text = readFileSync(join(this.dir, STATE_FILE), "utf8");
     } catch {
-      return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [] };
+      return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
     }
     try {
       const raw: unknown = JSON.parse(text);
       if (!isObject(raw) || raw.v !== 1 || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
-      return { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange) };
+      return { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), repaired: toRepaired(raw.repaired) };
     } catch {
       throw new CacheError(`The local state of this vault cannot be read: ${join(this.dir, STATE_FILE)}.`);
     }
@@ -157,48 +218,120 @@ export class VaultCache {
     } catch {
       throw new CacheError("The outbox has an entry that cannot be stored.");
     }
+    let counts: Record<string, number>;
+    let repaired: Record<string, string[]>;
+    try {
+      counts = toCounts(state.counts);
+      repaired = toRepaired(state.repaired);
+    } catch {
+      throw new CacheError("The counts of this vault cannot be stored.");
+    }
     mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    writeFileAtomic(join(this.dir, STATE_FILE), JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox }));
+    const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, repaired });
+    writeFileAtomic(join(this.dir, STATE_FILE), json);
   }
 
   /** Stores an item as the server answered it: a live one in full, a tombstone as its record. */
   saveItem(change: VaultChange): void {
-    const file = this.file(change.id);
     const record = change.deleted ? { id: change.id, revision: change.revision, seq: change.seq, deleted: true } : change;
-    mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    writeFileAtomic(file, JSON.stringify(record));
+    mkdirSync(join(this.dir, ITEMS), { recursive: true, mode: DIR_MODE });
+    writeFileAtomic(this.file(ITEMS, change.id), JSON.stringify(record));
   }
 
   /** An item of the cache, or null when it has none. */
   item(id: string): CachedItem | null {
-    const file = this.file(id);
-    let text: string;
-    try {
-      text = readFileSync(file, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-    try {
-      const raw: unknown = JSON.parse(text);
+    return readJson(this.file(ITEMS, id), (raw) => {
       if (isObject(raw) && raw.deleted === true) {
         if (raw.id !== id || !isCount(raw.revision) || !isCount(raw.seq)) throw new Error("shape");
         return { kind: "deleted", id, revision: raw.revision, seq: raw.seq };
       }
-      return { kind: "live", item: toVaultChange(raw) as VaultItem };
-    } catch {
-      throw new CacheError(`The cached copy of item ${id} cannot be read: ${file}. Remove the folder ${this.dir} and run \`dropitx vault pull\` to fetch the vault again.`);
+      return { kind: "live", item: toVersion(raw) };
+    }, `The cached copy of item ${id} cannot be read`);
+  }
+
+  /** The ids of every item the cache holds an answer for. */
+  itemIds(): string[] {
+    return this.ids(ITEMS);
+  }
+
+  /** The last version of the item that passed the check, or that this machine pushed and the server accepted. */
+  accepted(id: string): VaultItem | null {
+    return readJson(this.file(ACCEPTED, id), toVersion, `The accepted version of item ${id} cannot be read`);
+  }
+
+  saveAccepted(item: VaultItem): void {
+    this.writeVersion(ACCEPTED, item);
+  }
+
+  removeAccepted(id: string): void {
+    this.remove(ACCEPTED, id);
+  }
+
+  acceptedIds(): string[] {
+    return this.ids(ACCEPTED);
+  }
+
+  /** A version the check refused, kept aside for an item this machine has no version of its own for. */
+  refused(id: string): VaultItem | null {
+    return readJson(this.file(REFUSED, id), toVersion, `The refused version of item ${id} cannot be read`);
+  }
+
+  saveRefused(item: VaultItem): void {
+    this.writeVersion(REFUSED, item);
+  }
+
+  removeRefused(id: string): void {
+    this.remove(REFUSED, id);
+  }
+
+  refusedIds(): string[] {
+    return this.ids(REFUSED);
+  }
+
+  private writeVersion(folder: string, item: VaultItem): void {
+    mkdirSync(join(this.dir, folder), { recursive: true, mode: DIR_MODE });
+    writeFileAtomic(this.file(folder, item.id), JSON.stringify(item));
+  }
+
+  private remove(folder: string, id: string): void {
+    try {
+      unlinkSync(this.file(folder, id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
 
-  /** The ids of every item the cache holds. */
-  itemIds(): string[] {
+  /** The item ids the files of one folder are named after; a file with another name is left out. */
+  private ids(folder: string): string[] {
     let names: string[];
     try {
-      names = readdirSync(this.dir);
+      names = readdirSync(join(this.dir, folder));
     } catch {
       return [];
     }
-    return names.filter(isItemId).sort();
+    return names.filter((name) => name.endsWith(".json") && isItemId(name.slice(0, -5))).map((name) => name.slice(0, -5)).sort();
+  }
+}
+
+/** A stored version from JSON: a live item in the API's shape. A tombstone is not a version. */
+function toVersion(raw: unknown): VaultItem {
+  const change = toVaultChange(raw);
+  if (change.deleted) throw new Error("tombstone");
+  return change;
+}
+
+/** Reads a JSON file of the cache: null when there is none, a value through `read`, or a CacheError that says which file. */
+function readJson<T>(file: string, read: (raw: unknown) => T, problem: string): T | null {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    return read(JSON.parse(text));
+  } catch {
+    throw new CacheError(`${problem}: ${file}.`);
   }
 }

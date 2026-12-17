@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, unlockAccountKey } from "../../src/account-key.js";
 import { VaultCache } from "../../src/vault/cache.js";
 import { buildIndex } from "../../src/vault/index.js";
-import { pullUnlocked } from "../../src/vault/sync.js";
+import { pullUnlocked, verifyUnlocked } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -29,6 +29,7 @@ async function stop(): Promise<void> {
 
 const PLAN = `---
 path: projects/alpha/plan.md
+dx-save-count: 1
 title: Alpha plan
 tags: [work, project/alpha]
 ---
@@ -40,6 +41,7 @@ Status: #project/alpha #wip
 `;
 const RISKS = `---
 path: projects/alpha/risks.md
+dx-save-count: 1
 title: Risks
 ---
 Risk one.
@@ -58,14 +60,19 @@ A \`[[plan]]\` in code, and a [link](plan.md).
 `;
 const STANDUP = `---
 path: Standup.md
+dx-save-count: 1
 ---
 Standup notes.
 `;
+
+/** The line a piece of a note's stored text is on, counted from the start of that text as `get` prints it. */
+const lineOf = (text: string, needle: string): number => text.slice(0, text.indexOf(needle)).split("\n").length;
 
 /** Pulls the vault and builds its index. */
 async function indexed(): Promise<ReturnType<typeof buildIndex>> {
   const cache = new VaultCache(VAULT_1);
   await pullUnlocked(cache);
+  await verifyUnlocked(cache, account);
   return buildIndex(cache, account);
 }
 
@@ -85,16 +92,16 @@ describe("search", () => {
       expect(hits("RISKS.MD")).toEqual([[RISKS_PATH, "path", null, RISKS_PATH]]);
       expect(hits("wip")).toEqual([
         [PLAN_PATH, "tags", null, "wip"],
-        [PLAN_PATH, "body", 10, "Status: #project/alpha #wip"],
+        [PLAN_PATH, "body", lineOf(PLAN, "Status: #project/alpha #wip"), "Status: #project/alpha #wip"],
       ]);
-      // The first line of the body is line 6 of the stored text: five lines of front matter come first.
-      expect(hits("first line")).toEqual([[PLAN_PATH, "body", 6, "First line of the plan."]]);
+      // A line of the body is counted from the start of the stored text: the front matter comes first.
+      expect(hits("first line")).toEqual([[PLAN_PATH, "body", lineOf(PLAN, "First line of the plan."), "First line of the plan."]]);
       // Notes by path; within a note the title, the path, each tag, then each line of the body.
       expect(hits("risk")).toEqual([
-        [PLAN_PATH, "body", 8, "See [[projects/alpha/risks|the risks]] and [[Standup#Monday]]."],
+        [PLAN_PATH, "body", lineOf(PLAN, "See [[projects/alpha/risks|the risks]]"), "See [[projects/alpha/risks|the risks]] and [[Standup#Monday]]."],
         [RISKS_PATH, "title", null, "Risks"],
         [RISKS_PATH, "path", null, RISKS_PATH],
-        [RISKS_PATH, "body", 5, "Risk one."],
+        [RISKS_PATH, "body", lineOf(RISKS, "Risk one."), "Risk one."],
       ]);
     } finally {
       await stop();
@@ -113,8 +120,8 @@ describe("search", () => {
         { field: "title", text: "Alpha plan" },
         { field: "path", text: PLAN_PATH },
         { field: "tags", text: "project/alpha" },
-        { field: "body", line: 8, text: "See [[projects/alpha/risks|the risks]] and [[Standup#Monday]]." },
-        { field: "body", line: 10, text: "Status: #project/alpha #wip" },
+        { field: "body", line: lineOf(PLAN, "See [[projects/alpha/risks|the risks]]"), text: "See [[projects/alpha/risks|the risks]] and [[Standup#Monday]]." },
+        { field: "body", line: lineOf(PLAN, "Status: #project/alpha #wip"), text: "Status: #project/alpha #wip" },
       ]);
     } finally {
       await stop();
@@ -196,17 +203,17 @@ describe("backlinks", () => {
       await api.seal(VAULT_1, STANDUP, { id: itemId(3) });
       const index = await indexed();
       const lines = index.backlinks(PLAN_PATH).map((link) => [link.from.path, link.from.title, link.line, link.text]);
-      // The line is the one of the note's stored text, as `get` prints it: four lines of front matter come first.
+      // The line is the one of the note's stored text, as `get` prints it: five lines of front matter come first.
       expect(lines).toEqual([
-        [RISKS_PATH, "Risks", 6, "[[projects/alpha/plan]]"],
-        [RISKS_PATH, "Risks", 7, "[[projects/alpha/plan.md]]"],
-        [RISKS_PATH, "Risks", 8, "[[plan|the plan]]"],
-        [RISKS_PATH, "Risks", 9, "[[plan#Monday]]"],
-        [RISKS_PATH, "Risks", 10, "[[plan#^abc123]]"],
-        [RISKS_PATH, "Risks", 11, "![[plan]]"],
-        [RISKS_PATH, "Risks", 12, "[[Projects/Alpha/Plan]]"],
+        [RISKS_PATH, "Risks", lineOf(RISKS, "[[projects/alpha/plan]]"), "[[projects/alpha/plan]]"],
+        [RISKS_PATH, "Risks", lineOf(RISKS, "[[projects/alpha/plan.md]]"), "[[projects/alpha/plan.md]]"],
+        [RISKS_PATH, "Risks", lineOf(RISKS, "[[plan|the plan]]"), "[[plan|the plan]]"],
+        [RISKS_PATH, "Risks", lineOf(RISKS, "[[plan#Monday]]"), "[[plan#Monday]]"],
+        [RISKS_PATH, "Risks", lineOf(RISKS, "[[plan#^abc123]]"), "[[plan#^abc123]]"],
+        [RISKS_PATH, "Risks", lineOf(RISKS, "![[plan]]"), "![[plan]]"],
+        [RISKS_PATH, "Risks", lineOf(RISKS, "[[Projects/Alpha/Plan]]"), "[[Projects/Alpha/Plan]]"],
       ]);
-      expect(index.backlinks("Standup.md").map((link) => [link.from.path, link.line, link.text])).toEqual([[PLAN_PATH, 8, "See [[projects/alpha/risks|the risks]] and [[Standup#Monday]]."]]);
+      expect(index.backlinks("Standup.md").map((link) => [link.from.path, link.line, link.text])).toEqual([[PLAN_PATH, lineOf(PLAN, "See [[projects/alpha/risks|the risks]]"), "See [[projects/alpha/risks|the risks]] and [[Standup#Monday]]."]]);
       expect(index.backlinks("PROJECTS/ALPHA/PLAN.MD")).toHaveLength(7);
     } finally {
       await stop();
@@ -221,13 +228,13 @@ describe("backlinks", () => {
       await api.seal(VAULT_1, STANDUP, { id: itemId(3) });
       const index = await indexed();
       expect(index.backlinks("missing.md")).toEqual([]);
-      // Lines 13 to 17 of risks.md: [[missing]], the fenced block, the inline code and the Markdown link.
-      expect(index.backlinks(PLAN_PATH).some((link) => link.line >= 13)).toBe(false);
-      const self = "---\npath: self.md\n---\n[[self]]\n[[plan]]\n";
+      // From [[missing]] on: [[missing]], the fenced block, the inline code and the Markdown link.
+      expect(index.backlinks(PLAN_PATH).some((link) => link.line >= lineOf(RISKS, "[[missing]]"))).toBe(false);
+      const self = "---\npath: self.md\ndx-save-count: 1\n---\n[[self]]\n[[plan]]\n";
       await api.seal(VAULT_1, self, { id: itemId(4) });
       const next = await indexed();
       expect(next.backlinks("self.md")).toEqual([]);
-      expect(next.backlinks(PLAN_PATH).filter((link) => link.from.path === "self.md").map((link) => [link.line, link.text])).toEqual([[5, "[[plan]]"]]);
+      expect(next.backlinks(PLAN_PATH).filter((link) => link.from.path === "self.md").map((link) => [link.line, link.text])).toEqual([[lineOf(self, "[[plan]]"), "[[plan]]"]]);
     } finally {
       await stop();
     }
@@ -241,7 +248,7 @@ describe("backlinks", () => {
       await api.seal(VAULT_1, RISKS, { id: itemId(2) });
       const index = await indexed();
       const byShortName = index.backlinks(PLAN_PATH).map((link) => link.line);
-      expect(byShortName).toEqual([6, 7, 12]);
+      expect(byShortName).toEqual([lineOf(RISKS, "[[projects/alpha/plan]]"), lineOf(RISKS, "[[projects/alpha/plan.md]]"), lineOf(RISKS, "[[Projects/Alpha/Plan]]")]);
       expect(index.backlinks("archive/plan.md").map((link) => link.line)).toEqual([]);
     } finally {
       await stop();
@@ -272,11 +279,11 @@ describe("backlinks", () => {
     try {
       await api.seal(VAULT_1, "# Loose\n\nA loose needle here.\n", { id: itemId(7), metaName: "loose.md" });
       await api.seal(VAULT_1, PLAN, { id: itemId(1) });
+      // One item is damaged on the server: its blob is not a container.
+      api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.container = Buffer.from("not a container");
       const cache = new VaultCache(VAULT_1);
       await pullUnlocked(cache);
-      const damaged = cache.item(itemId(1));
-      if (damaged?.kind !== "live") throw new Error("live");
-      cache.saveItem({ ...damaged.item, blob: Buffer.from("not a container").toString("base64") });
+      await verifyUnlocked(cache, account);
       const index = await buildIndex(cache, account);
       expect(index.unreadable).toBe(1);
       expect(index.notes.map((note) => note.path)).toEqual([`Unsorted/${itemId(7)}.md`]);

@@ -23,7 +23,7 @@ import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, se
 import { type NoteRecord, type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, VaultChoiceError, findVaultId, openVault, planSave } from "./service.js";
-import { pullUnlocked, pushUnlocked, stageWrite } from "./sync.js";
+import { pullUnlocked, pushUnlocked, stageWrite, verifyUnlocked } from "./sync.js";
 
 /** What the server hands the vault tools: how a tool answers, and the sentence every description ends with. */
 export interface VaultToolHelpers {
@@ -278,11 +278,14 @@ ${helpers.notice}
         // One lock for the whole save: the note is found, staged and sent under it.
         const outcome = await oneAtATime(vault.vaultId, () =>
           withLock(cache.dir, options.process, async () => {
+            // What the cache holds is checked first: the write is planned on versions that passed.
+            const checked = await verifyUnlocked(cache, account);
             let index = await buildIndex(cache, account);
             let current = index.noteAt(path);
             // A revision was named for a note this machine has not pulled yet.
             if (current === null && a.expected_revision !== undefined && a.expected_revision > 0) {
               await pullUnlocked(cache);
+              await verifyUnlocked(cache, account);
               index = await buildIndex(cache, account);
               current = index.noteAt(path);
             }
@@ -303,7 +306,8 @@ ${helpers.notice}
               a.body,
             );
             const entry = await stageWrite(cache, account, { id: plan.id, baseRevision, content });
-            const pushed = await pushUnlocked(cache, { unlock: () => key.get() }, entry.id);
+            // This write, and each push-back the check staged: each is sent once, in this call.
+            const pushed = await pushUnlocked(cache, { unlock: () => key.get(), keyAtHand: true }, [entry.id, ...checked.staged.map((back) => back.id)]);
             // After the push the cache holds the server's item, when there is one under this id.
             return { plan, baseRevision, pushed, now: cache.item(plan.id) };
           }),

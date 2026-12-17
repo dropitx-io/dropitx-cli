@@ -26,6 +26,7 @@ import {
   openOwnerItem,
   passphraseFromEnv,
   passphraseFromStdin,
+  passphraseInEnv,
   sealItem,
   unlockAccountKey,
 } from "../account-key.js";
@@ -41,7 +42,7 @@ import { VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, v
 import { buildIndex, type NoteRecord, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
-import { type PushResult, pullVault, pushUnlocked, pushVault, stageWrite } from "./sync.js";
+import { type PushResult, type Repaired, pullVault, pushPulled, pushUnlocked, pushVault, stageWrite, verifyUnlocked } from "./sync.js";
 
 /** What `program.ts` hands the vault commands, so this module never touches `process`. */
 export interface VaultCommandContext {
@@ -134,6 +135,14 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     }
   };
 
+  /** Says what each push-back did: the server had a bad or an older version, and this machine's version is back over it. */
+  const reportRepaired = (repaired: readonly Repaired[]): void => {
+    for (const back of repaired) line(`The server had an older version of ${back.path === null ? `note ${back.id}` : safe(back.path)}; your version was saved again as revision ${back.revision}.`);
+  };
+
+  /** Whether a passphrase is at hand that needs no prompt (`--key-stdin` or the environment). */
+  const keyGiven = (flags: KeyFlags): boolean => flags.keyStdin || passphraseInEnv();
+
   /** Pulls the vault and reads its notes. When the pull fails on the network, the local copy is read and a warning says so on stderr. */
   const open = async (vaultId: string, account: UnlockedAccount): Promise<VaultIndex> => {
     let opened: OpenedVault;
@@ -145,6 +154,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     if (opened.syncError !== null) {
       io.err(`${p.yellow(`Warning: the server could not be reached (${opened.syncError}); this is the local copy as of the last pull.`)}\n`);
     }
+    reportRepaired(opened.repaired);
     return opened.index;
   };
 
@@ -241,10 +251,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       ctx.refuseKeyStdinOnTerminal(flags);
       await withKey(flags, async (key) => {
         const target = await resolveVault(wanted, key);
-        const result = await orFail(() => pullVault(target, proc));
+        // With a passphrase given without a prompt, what the pull brought is checked, and a refused version is pushed back over.
+        const result = await orFail(() => pullVault(target, proc, keyGiven(flags) ? { keyAtHand: () => key.get() } : {}));
         line(`Vault ${target}: ${result.added} new, ${result.changed} changed, ${result.deleted} deleted (cursor ${result.cursor}).`);
         line(`Local changes now in conflict: ${result.conflicts}.`);
         if (result.restores > 0) line(`Local edits waiting on a note that was deleted on another device: ${result.restores}. \`dropitx vault push\` puts them back.`);
+        reportRepaired(result.repaired);
       });
     });
 
@@ -257,9 +269,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       ctx.refuseKeyStdinOnTerminal(flags);
       await withKey(flags, async (key) => {
         const target = await resolveVault(wanted, key);
-        const result = await orFail(() => pushVault(target, proc, { unlock: () => key.get() }));
+        // With a passphrase given without a prompt, what the pull brought is checked before anything is sent.
+        const result = await orFail(() => pushVault(target, proc, { unlock: () => key.get(), keyAtHand: keyGiven(flags) }));
         for (const copy of result.conflictCopies) line(`Conflict copy: ${safe(copy.path)} (item ${copy.id}).`);
+        // A push-back is said once, by its sentence below.
         for (const pushed of result.pushed) {
+          if (result.repaired.some((back) => back.id === pushed.id)) continue;
           line(
             result.restored.some((back) => back.id === pushed.id)
               ? `Restored item ${pushed.id} (revision ${pushed.revision}): it was deleted on another device, and an edit made here brings it back.`
@@ -268,6 +283,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         }
         if (result.sameText > 0) line(`Same text already on the server: ${result.sameText} (nothing copied).`);
         if (result.pushed.length === 0 && result.conflictCopies.length === 0 && result.sameText === 0 && result.waiting === 0) line("Nothing to push.");
+        reportRepaired(result.repaired);
         line(`Still waiting: ${result.waiting}.`);
         if (result.failure !== undefined) ctx.fail(`Error: ${safe(result.failure)}`);
       });
@@ -290,7 +306,18 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
               if (cache.item(id)?.kind === "live") live += 1;
               else deleted += 1;
             }
-            return { state: cache.state(), live, deleted, cache };
+            // With a passphrase given without a prompt, what the cache holds is checked, and a refused version is pushed back over.
+            let repaired: Repaired[] = [];
+            if (key !== null) {
+              const account = await key.get();
+              const staged = (await verifyUnlocked(cache, account)).staged.map((back) => back.id);
+              if (staged.length > 0) repaired = (await pushPulled(cache, { unlock: async () => account, keyAtHand: true }, staged)).repaired;
+            }
+            const held = cache.state();
+            const aside = cache.refusedIds();
+            const pushingBack = held.outbox.filter((entry) => entry.answers !== undefined).map((entry) => entry.id);
+            const bad = new Set([...Object.keys(held.repaired), ...aside, ...pushingBack]);
+            return { state: held, live, deleted, cache, bad, aside, repaired };
           });
         });
         const conflicts = state.state.outbox.filter((entry) => entry.state === "conflict").length;
@@ -300,6 +327,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         line(`Last pull: ${state.state.pulled_at ?? "never"}`);
         line(`Notes: ${state.live} live, ${state.deleted} deleted`);
         line(`Local changes: ${state.state.outbox.length - conflicts - restores} waiting, ${conflicts} in conflict, ${restores} to restore`);
+        if (state.bad.size > 0) {
+          const back = Object.values(state.state.repaired).filter((hashes) => hashes.length > 0).length;
+          line(`${state.bad.size === 1 ? "1 note has" : `${state.bad.size} notes have`} a bad or older version on the server; ${back === 0 ? "none" : back} pushed back.`);
+        }
+        if (state.aside.length > 0) line(`Kept aside, with no version of this machine to put back: ${state.aside.join(", ")}`);
+        reportRepaired(state.repaired);
         if (key === null) {
           const hint = "pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell";
           line(`Duplicate paths: ${hint}`);
@@ -350,12 +383,15 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const cache = new VaultCache(target);
         const outcome = await orFail(() =>
           withLock(cache.dir, proc, async (): Promise<PutOutcome> => {
+            // What the cache holds is checked first: the save is planned on versions that passed.
+            const checked = await verifyUnlocked(cache, account);
             const index = await buildIndex(cache, account);
             const plan = await planSave(cache, index, account, notePath);
             const prepared = preparePutText(bytes.toString("utf8"), notePath, plan.saveCount);
             if ("mismatch" in prepared) return { kind: "mismatch", path: prepared.mismatch };
             const entry = await stageWrite(cache, account, { id: plan.id, baseRevision: plan.baseRevision, content: prepared.content });
-            return { kind: "saved", result: await pushUnlocked(cache, { unlock: () => key.get() }, entry.id) };
+            // This save, and each push-back the check staged: each is sent once, in this command.
+            return { kind: "saved", id: plan.id, result: await pushUnlocked(cache, { unlock: () => key.get(), keyAtHand: true }, [entry.id, ...checked.staged.map((back) => back.id)]) };
           }),
         ).catch((error: unknown) => {
           // A path that cannot exist beside a live note is the caller's mistake, not a failure.
@@ -367,6 +403,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         }
         if (outcome.result.failure !== undefined) ctx.fail(`Error: ${safe(outcome.result.failure)}`);
         reportSave(outcome.result, notePath);
+        // A push-back of this very save is said by the line above; the others are said here.
+        reportRepaired(outcome.result.repaired.filter((back) => back.id !== outcome.id));
       });
     });
 
@@ -448,8 +486,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     });
 }
 
-/** How `put` ended: the file named another path, or the save was staged and pushed. */
-type PutOutcome = { kind: "mismatch"; path: string } | { kind: "saved"; result: PushResult };
+/** How `put` ended: the file named another path, or the save was staged and pushed (with the id it was written for). */
+type PutOutcome = { kind: "mismatch"; path: string } | { kind: "saved"; id: string; result: PushResult };
 
 async function readAll(stream: NodeJS.ReadableStream): Promise<Buffer> {
   const chunks: Buffer[] = [];

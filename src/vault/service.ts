@@ -14,7 +14,7 @@ import { type VaultSummary, VaultClientError, listVaults } from "./client.js";
 import { isItemId, newItemId, pathCollision, samePath } from "./format.js";
 import { type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
-import { openEntry, pullUnlocked } from "./sync.js";
+import { type Repaired, openEntry, pullUnlocked, pushPulled, verifyUnlocked } from "./sync.js";
 
 /** The account key, unlocked by the caller the first time a step needs it. Null when the caller has no source (a command that never asks). */
 export interface KeySource {
@@ -105,24 +105,27 @@ export async function findVaultId(wanted: string | undefined, key: KeySource | n
   throw new VaultUsageError(`No vault has the name "${wanted}".`);
 }
 
-/** An index of the vault read after a pull. `syncError` is set when the pull failed on the network and the local copy was read instead. */
+/** An index of the vault read after a pull and the check. `syncError` is set when the pull failed on the network and the local copy was read instead. */
 export interface OpenedVault {
   index: VaultIndex;
   syncError: string | null;
+  /** The push-backs the server took while opening: this machine's version went back over a refused one. */
+  repaired: Repaired[];
 }
 
 /**
- * Pulls the vault (under the lock of its folder) and reads its notes. When the server
- * cannot be reached and a local copy exists, that copy is read and `syncError` says so.
- * `reuse` keeps the index of a pull that changed nothing, so a long-lived process does
- * not decrypt the whole vault again for every call.
+ * Pulls the vault (under the lock of its folder), checks what the pull brought, pushes
+ * this machine's version back over a refused one when it meets it, and reads its notes.
+ * When the server cannot be reached and a local copy exists, that copy is read and
+ * `syncError` says so. `reuse` keeps the index of an opening that changed nothing, so a
+ * long-lived process does not decrypt the whole vault again for every call.
  */
 export async function openVault(vaultId: string, account: UnlockedAccount, proc: ProcessView, reuse?: Map<string, { signature: string; index: VaultIndex }>): Promise<OpenedVault> {
   const cache = new VaultCache(vaultId);
-  /** Reads the notes, or keeps the index read from the same cache content. Any change moves the cursor or the outbox. */
+  /** Reads the notes, or keeps the index read from the same cache content. Any change moves the cursor, the outbox or a count. */
   const read = async (): Promise<VaultIndex> => {
     const state = cache.state();
-    const signature = `${state.cursor}|${state.outbox.map((entry) => `${entry.id}${entry.sealed_at}${entry.state}`).join(",")}`;
+    const signature = `${state.cursor}|${state.outbox.map((entry) => `${entry.id}${entry.sealed_at}${entry.state}`).join(",")}|${JSON.stringify(state.counts)}`;
     const kept = reuse?.get(vaultId);
     const index = kept?.signature === signature ? kept.index : await buildIndex(cache, account);
     reuse?.set(vaultId, { signature, index });
@@ -131,11 +134,18 @@ export async function openVault(vaultId: string, account: UnlockedAccount, proc:
   try {
     return await withLock(cache.dir, proc, async () => {
       await pullUnlocked(cache);
-      return { index: await read(), syncError: null };
+      const staged = (await verifyUnlocked(cache, account)).staged.map((back) => back.id);
+      // A read command pushes in this one case: a refused version met with the key already unlocked.
+      const repaired = staged.length === 0 ? [] : (await pushPulled(cache, { unlock: async () => account, keyAtHand: true }, staged)).repaired;
+      return { index: await read(), syncError: null, repaired };
     });
   } catch (error) {
     if (error instanceof VaultClientError && error.kind === "network" && existsSync(join(cache.dir, "state.json"))) {
-      return { index: await read(), syncError: error.message };
+      // What the cache holds can still be checked: that takes the key, not the server. A push-back it stages waits for the next push.
+      return await withLock(cache.dir, proc, async () => {
+        await verifyUnlocked(cache, account);
+        return { index: await read(), syncError: error.message, repaired: [] };
+      });
     }
     throw error;
   }
@@ -146,7 +156,7 @@ export interface SavePlan {
   id: string;
   /** The revision the save is based on; 0 for a new note. */
   baseRevision: number;
-  /** Every save raises the count by one; a note that has none gets 1. */
+  /** The save count the version is sealed with: the highest count synced for the item, plus one. */
   saveCount: number;
 }
 
@@ -162,16 +172,18 @@ export async function planSave(cache: VaultCache, index: VaultIndex, account: Un
   if (clash !== null) {
     throw new VaultUsageError(`"${path}" cannot be a note while "${clash}" is one: a path cannot be both a file and a folder.`);
   }
+  const counts = cache.state().counts;
   const live = index.noteAt(path);
-  if (live) return { id: live.id, baseRevision: live.revision, saveCount: live.saveCount === null ? 1 : live.saveCount + 1 };
+  if (live) return { id: live.id, baseRevision: live.revision, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
   for (const entry of cache.state().outbox) {
     if (entry.state === "conflict" || (entry.state === "pending" && entry.base_revision !== 0)) continue;
     const staged = await openEntry(entry, account);
     if (!samePath(staged.path, path)) continue;
     if (entry.state === "pending") return { id: entry.id, baseRevision: 0, saveCount: 1 };
-    // An edit that waits to put a deleted note back is the note at that path now: the next edit of
-    // the path is the same item, not a second note beside it.
-    return { id: entry.id, baseRevision: entry.base_revision, saveCount: staged.saveCount ?? 1 };
+    // An edit that waits to put a deleted note back, or to push this machine's version back over a
+    // refused one, is the note at that path now: the next edit of the path is the same item, not a
+    // second note beside it.
+    return { id: entry.id, baseRevision: entry.base_revision, saveCount: (counts[entry.id] ?? 0) + 1 };
   }
   return { id: newItemId(), baseRevision: 0, saveCount: 1 };
 }

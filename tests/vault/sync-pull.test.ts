@@ -31,7 +31,7 @@ describe("pullUnlocked", () => {
   it("an empty vault: nothing to count, the cursor stays, and the pull time is saved", async () => {
     const result = await pullUnlocked(new VaultCache(VAULT_1), { now: () => new Date("2026-12-17T15:04:05Z") });
     expect(counts(result)).toEqual([0, 0, 0, 0, 0]);
-    expect(state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: "2026-12-17T15:04:05.000Z", outbox: [] });
+    expect(state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: "2026-12-17T15:04:05.000Z", outbox: [], counts: {}, repaired: {} });
     expect(api.state.log.map((r) => `${r.method} ${r.path}${r.search}`)).toEqual([`GET /api/vaults/${VAULT_1}/changes?since=0&limit=100`]);
   });
 
@@ -59,15 +59,15 @@ describe("pullUnlocked", () => {
     expect(cache.item(itemId(1))).toMatchObject({ kind: "live", item: { revision: 2, seq: 5 } });
     expect(cache.item(itemId(2))).toMatchObject({ kind: "deleted", revision: 2, seq: 6 });
     expect(cache.item(itemId(9))).toMatchObject({ kind: "deleted" });
-    expect(existsSync(join(vaultDir(VAULT_1), itemId(2)))).toBe(true);
+    expect(existsSync(join(vaultDir(VAULT_1), "items", `${itemId(2)}.json`))).toBe(true);
   });
 
   it("a second pull finds nothing and changes nothing", async () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     await pullUnlocked(new VaultCache(VAULT_1));
-    const before = readFileSync(join(vaultDir(VAULT_1), itemId(1)), "utf8");
+    const before = readFileSync(join(vaultDir(VAULT_1), "items", `${itemId(1)}.json`), "utf8");
     expect(counts(await pullUnlocked(new VaultCache(VAULT_1)))).toEqual([0, 0, 0, 1, 0]);
-    expect(readFileSync(join(vaultDir(VAULT_1), itemId(1)), "utf8")).toBe(before);
+    expect(readFileSync(join(vaultDir(VAULT_1), "items", `${itemId(1)}.json`), "utf8")).toBe(before);
     expect(api.state.log.at(-1)?.search).toBe("?since=1&limit=100");
   });
 
@@ -102,11 +102,14 @@ describe("pullUnlocked", () => {
     await pullUnlocked(new VaultCache(VAULT_1, whole), { now: () => new Date("2026-12-17T15:04:05Z") });
     const cutDir = vaultDir(VAULT_1);
     const wholeDir = join(whole, VAULT_1);
+    expect(readdirSync(cutDir).sort()).toEqual(["items", "state.json"]);
     expect(readdirSync(cutDir).sort()).toEqual(readdirSync(wholeDir).sort());
-    for (const name of readdirSync(wholeDir)) {
-      const left = JSON.parse(readFileSync(join(cutDir, name), "utf8")) as VaultState;
-      const right = JSON.parse(readFileSync(join(wholeDir, name), "utf8")) as VaultState;
-      expect({ ...left, pulled_at: null }, name).toEqual({ ...right, pulled_at: null });
+    const files = ["state.json", ...readdirSync(join(wholeDir, "items")).sort().map((name) => join("items", name))];
+    expect(readdirSync(join(cutDir, "items")).sort()).toEqual(readdirSync(join(wholeDir, "items")).sort());
+    for (const file of files) {
+      const left = JSON.parse(readFileSync(join(cutDir, file), "utf8")) as VaultState;
+      const right = JSON.parse(readFileSync(join(wholeDir, file), "utf8")) as VaultState;
+      expect({ ...left, pulled_at: null }, file).toEqual({ ...right, pulled_at: null });
     }
     expect(state().pulled_at).not.toBeNull();
   });
@@ -124,7 +127,7 @@ describe("the outbox after a pull", () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     await pullUnlocked(new VaultCache(VAULT_1));
     const cache = new VaultCache(VAULT_1);
-    cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending" }] });
+    cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", save_count: 1, state: "pending" }] });
     await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere."));
 
     const result = await pullUnlocked(cache);
@@ -137,7 +140,7 @@ describe("the outbox after a pull", () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     await pullUnlocked(new VaultCache(VAULT_1));
     const cache = new VaultCache(VAULT_1);
-    const entry = { dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending" as const };
+    const entry = { dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", save_count: 1, state: "pending" as const };
     cache.saveState({ ...cache.state(), outbox: [{ ...entry, id: itemId(1), base_revision: 1 }, { ...entry, id: itemId(50), base_revision: 0 }] });
     const result = await pullUnlocked(cache);
     expect(result.conflicts).toBe(0);
@@ -149,7 +152,7 @@ describe("the outbox after a pull", () => {
     await pullUnlocked(new VaultCache(VAULT_1));
     api.tombstone(VAULT_1, itemId(1));
     const cache = new VaultCache(VAULT_1);
-    cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending" }] });
+    cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", save_count: 1, state: "pending" }] });
     const result = await pullUnlocked(cache);
     expect(counts(result)).toEqual([0, 0, 1, 2, 0]);
     expect(result.restores).toBe(1);
@@ -166,7 +169,7 @@ describe("the outbox after a pull", () => {
     const cache = new VaultCache(VAULT_1);
     cache.saveState({
       ...cache.state(),
-      outbox: [{ id: itemId(1), base_revision: 2, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "restore" }],
+      outbox: [{ id: itemId(1), base_revision: 2, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", save_count: 1, state: "restore" }],
     });
     await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
     const result = await pullUnlocked(cache);
@@ -179,7 +182,7 @@ describe("the outbox after a pull", () => {
     await pullUnlocked(new VaultCache(VAULT_1));
     api.tombstone(VAULT_1, itemId(1));
     const cache = new VaultCache(VAULT_1);
-    cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "conflict" }] });
+    cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", save_count: 1, state: "conflict" }] });
     const result = await pullUnlocked(cache);
     expect([result.conflicts, result.restores]).toEqual([0, 1]);
     expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 2 })]);

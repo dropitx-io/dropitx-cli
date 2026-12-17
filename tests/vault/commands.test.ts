@@ -25,7 +25,8 @@ afterEach(async () => {
   await api.close();
 });
 
-const note = (path: string, body = "Body.") => `---\npath: ${path}\n---\n${body}\n`;
+/** A note as a device that follows the format writes it: with its save count. */
+const note = (path: string, body = "Body.", count = 1): string => `---\npath: ${path}\ndx-save-count: ${count}\n---\n${body}\n`;
 const outLines = (io: FakeIO) => io.stdout().split("\n").filter((line) => line !== "");
 const errLines = (io: FakeIO) => io.stderr().split("\n").filter((line) => line !== "");
 const errors = (io: FakeIO) => errLines(io).filter((line) => line.startsWith("Error"));
@@ -159,6 +160,23 @@ describe("vault pull", () => {
     ]);
   });
 
+  it("with a passphrase given, pull checks what it brought and pushes back over a refused version, and says so; with none it only pulls", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    const plain = await vault(["pull"]);
+    expect(outLines(plain.io)).toEqual([`Vault ${VAULT_1}: 0 new, 1 changed, 0 deleted (cursor 2).`, "Local changes now in conflict: 0."]);
+    expect(pushes()).toEqual([]);
+    const checked = await withKey(["pull"]);
+    expect(checked.code).toBe(0);
+    expect(outLines(checked.io)).toEqual([
+      `Vault ${VAULT_1}: 0 new, 0 changed, 0 deleted (cursor 2).`,
+      "Local changes now in conflict: 0.",
+      "The server had an older version of a.md; your version was saved again as revision 3.",
+    ]);
+    expect(pushes()).toEqual(["2"]);
+  });
+
   it("works without a passphrase source at all", async () => {
     const { code, io } = await vault(["pull"], { stdin: "" });
     expect(code).toBe(0);
@@ -231,7 +249,7 @@ describe("vault push", () => {
     expect(lines[2]).toBe("Still waiting: 0.");
     // The original item holds the other device's text.
     const got = await withKey(["get", "a.md"]);
-    expect(got.out).toBe(note("a.md", "Edited elsewhere."));
+    expect(got.out).toBe(note("a.md", "Edited elsewhere.", 2));
   });
 
   it("an edit of a note deleted on another device puts the note back, needs no passphrase, and push says so", async () => {
@@ -244,6 +262,21 @@ describe("vault push", () => {
     expect(pushed.code).toBe(0);
     expect(outLines(pushed.io)).toEqual([`Restored item ${itemId(1)} (revision 3): it was deleted on another device, and an edit made here brings it back.`, "Still waiting: 0."]);
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Edited here."));
+  });
+
+  it("with a passphrase given, push checks what it pulled and sends each push-back, and says so; with none it sends nothing it cannot check", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    // No passphrase source: the pull brings the refused version, and nothing looks at it.
+    const unchecked = await vault(["push"], { stdin: "" });
+    expect(unchecked.code).toBe(0);
+    expect(outLines(unchecked.io)).toEqual(["Nothing to push.", "Still waiting: 0."]);
+    expect(pushes()).toEqual([]);
+    const checked = await withKey(["push"]);
+    expect(checked.code).toBe(0);
+    expect(outLines(checked.io)).toEqual(["The server had an older version of a.md; your version was saved again as revision 3.", "Still waiting: 0."]);
+    expect(pushes()).toEqual(["2"]);
   });
 
   it("with nothing to push it says so and asks for no passphrase", async () => {
@@ -309,7 +342,53 @@ describe("vault push", () => {
   });
 });
 
+/** The pushes the API saw, with the revision each named. */
+const pushes = (): string[] => api.state.log.filter((request) => request.method === "PUT").map((request) => request.parts.find((part) => part.name === "expected_revision")?.value ?? "");
+
 describe("vault status", () => {
+  it("counts the notes with a bad or older version on the server, says how many were pushed back, lists the ones kept aside, and says each push-back", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.seal(VAULT_1, "---\npath: b.md\n---\nNo count.\n", { id: itemId(2), saveCount: null });
+    await vault(["pull"]);
+    // With the key, the check accepts a.md and keeps the count-less b.md aside.
+    const first = await withKey(["status"]);
+    expect(first.code).toBe(0);
+    expect(outLines(first.io)).toContain("1 note has a bad or older version on the server; none pushed back.");
+    expect(outLines(first.io)).toContain(`Kept aside, with no version of this machine to put back: ${itemId(2)}`);
+    expect(pushes()).toEqual([]);
+
+    // Then the server loses a.md's version: with a version of this machine's own, it goes back, in the same command.
+    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    await vault(["pull"]);
+    const second = await withKey(["status"]);
+    expect(second.code).toBe(0);
+    const lines = outLines(second.io);
+    expect(lines).toContain("2 notes have a bad or older version on the server; 1 pushed back.");
+    expect(lines).toContain(`Kept aside, with no version of this machine to put back: ${itemId(2)}`);
+    expect(lines).toContain("The server had an older version of a.md; your version was saved again as revision 3.");
+    expect(pushes()).toEqual(["2"]);
+
+    // Without a passphrase, the same is read from disk, and nothing is sent.
+    const third = await vault(["status"]);
+    expect(outLines(third.io)).toContain("2 notes have a bad or older version on the server; 1 pushed back.");
+    expect(pushes()).toEqual(["2"]);
+  });
+
+  it("a read command pushes back in the command that meets a refused version, and says so; a version kept aside prints nothing", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.seal(VAULT_1, "---\npath: b.md\n---\nNo count.\n", { id: itemId(2), saveCount: null });
+    const first = await withKey(["get", "a.md"]);
+    expect(first.code).toBe(0);
+    expect(first.io.stdout()).toBe(note("a.md", "First."));
+    expect(pushes()).toEqual([]);
+    // The server loses a.md's version.
+    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    const second = await withKey(["get", "a.md"]);
+    expect(second.code).toBe(0);
+    expect(second.io.stdout()).toBe(`The server had an older version of a.md; your version was saved again as revision 3.\n${note("a.md", "First.", 2)}`);
+    expect(pushes()).toEqual(["2"]);
+  });
+
   it("prints the cursor, the last pull, the live and deleted counts, the outbox, and the storage, and never asks", async () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     await api.seal(VAULT_1, note("b.md"), { id: itemId(2) });
@@ -439,6 +518,20 @@ describe("vault put", () => {
     expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(1);
   });
 
+  it("a refused version of another note, met when the save is pushed, goes back with the save and is said after it", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.seal(VAULT_1, note("b.md", "First."), { id: itemId(2) });
+    await withKey(["get", "a.md"]);
+    // After this machine's last pull, the server loses b.md's version.
+    await api.replace(VAULT_1, itemId(2), note("b.md", "An old version.", 1), { saveCount: 1 });
+    const put = await withKey(["put", "a.md", "-"], note("a.md", "Edited here."));
+    expect(put.code).toBe(0);
+    expect(outLines(put.io)).toEqual([`Saved a.md (item ${itemId(1)}, revision 2).`, "The server had an older version of b.md; your version was saved again as revision 3."]);
+    // The save of a.md is based on revision 1; the push-back of b.md on the refused version's revision 2.
+    expect(pushes()).toEqual(["1", "2"]);
+    expect((await withKey(["get", "b.md"])).out).toBe(note("b.md", "First.", 2));
+  });
+
   it("two saves of one new note in a row are one item, not a conflict with itself", async () => {
     expect((await withKey(["put", "fresh.md", "-"], note("fresh.md", "one"))).code).toBe(0);
     const second = await withKey(["put", "fresh.md", "-"], note("fresh.md", "two"));
@@ -475,10 +568,10 @@ describe("vault put", () => {
 
 describe("vault get", () => {
   it("prints the stored text as it is, on stdout and nothing else; a missing path is exit 1", async () => {
-    await api.seal(VAULT_1, "---\npath: a.md\ntitle: A\n---\nLine\u0007with\u001b[31m controls.\n", { id: itemId(1) });
+    await api.seal(VAULT_1, "---\npath: a.md\ndx-save-count: 1\ntitle: A\n---\nLine\u0007with\u001b[31m controls.\n", { id: itemId(1) });
     const got = await withKey(["get", "a.md"]);
     expect(got.code).toBe(0);
-    expect(got.io.stdoutBytes().toString("utf8")).toBe("---\npath: a.md\ntitle: A\n---\nLine\u0007with\u001b[31m controls.\n");
+    expect(got.io.stdoutBytes().toString("utf8")).toBe("---\npath: a.md\ndx-save-count: 1\ntitle: A\n---\nLine\u0007with\u001b[31m controls.\n");
     expect(got.err).toBe("");
     const missing = await withKey(["get", "missing.md"]);
     expect(missing.code).toBe(1);
@@ -498,8 +591,10 @@ describe("vault get", () => {
 });
 
 describe("vault search", () => {
-  const PLAN = "---\npath: projects/plan.md\ntitle: Alpha plan\ntags: [work]\n---\nFirst line.\n\nSee [[Risks]].\n\nStatus: #wip\n";
-  const RISKS = "---\npath: risks.md\ntitle: Risks\n---\nRisk one.\n[[plan]]\n";
+  const PLAN = "---\npath: projects/plan.md\ndx-save-count: 1\ntitle: Alpha plan\ntags: [work]\n---\nFirst line.\n\nSee [[Risks]].\n\nStatus: #wip\n";
+  const RISKS = "---\npath: risks.md\ndx-save-count: 1\ntitle: Risks\n---\nRisk one.\n[[plan]]\n";
+  /** The line a piece of a note's stored text is on, counted from the start of that text as `get` prints it. */
+  const lineOf = (text: string, needle: string): number => text.slice(0, text.indexOf(needle)).split("\n").length;
 
   beforeEach(async () => {
     await api.seal(VAULT_1, PLAN, { id: itemId(1) });
@@ -513,10 +608,10 @@ describe("vault search", () => {
     const { code, out } = await withKey(["search", "risk"]);
     expect(code).toBe(0);
     expect(out.split("\n").filter((line) => line !== "")).toEqual([
-      "projects/plan.md  Alpha plan  8: See [[Risks]].",
+      `projects/plan.md  Alpha plan  ${lineOf(PLAN, "See [[Risks]].")}: See [[Risks]].`,
       "risks.md  Risks  [title] Risks",
       "risks.md  Risks  [path] risks.md",
-      "risks.md  Risks  5: Risk one.",
+      `risks.md  Risks  ${lineOf(RISKS, "Risk one.")}: Risk one.`,
     ]);
   });
 
@@ -528,9 +623,9 @@ describe("vault search", () => {
     expect(lines).toEqual(["loose.md  loose", "projects/plan.md  Alpha plan", "risks.md  Risks", "swerved.md  swerved"]);
     expect(out).not.toContain("\u0000");
     // In a line of the body, where the text is the user's, a format character is shown as an escape.
-    await api.seal(VAULT_1, "---\npath: hidden.md\n---\nBuy now\u202E: hidden\u200B ad\n", { id: itemId(5) });
+    await api.seal(VAULT_1, "---\npath: hidden.md\ndx-save-count: 1\n---\nBuy now\u202E: hidden\u200B ad\n", { id: itemId(5) });
     const found = await withKey(["search", "buy now"]);
-    expect(outLines(found.io)).toEqual(["hidden.md  hidden  4: Buy now\\u{202E}: hidden\\u{200B} ad"]);
+    expect(outLines(found.io)).toEqual(["hidden.md  hidden  5: Buy now\\u{202E}: hidden\\u{200B} ad"]);
     expect(found.out).not.toContain("\u202E");
     expect(found.out).not.toContain("\u200B");
   });
@@ -549,7 +644,7 @@ describe("vault search", () => {
     api.setOverride((req) => (req.path.endsWith("/changes") ? { status: 0, drop: true } : undefined));
     const offline = await withKey(["search", "risk"]);
     expect(offline.code).toBe(0);
-    expect(outLines(offline.io)[0]).toBe("projects/plan.md  Alpha plan  8: See [[Risks]].");
+    expect(outLines(offline.io)[0]).toBe(`projects/plan.md  Alpha plan  ${lineOf(PLAN, "See [[Risks]].")}: See [[Risks]].`);
     expect(offline.err).toContain("could not be reached");
   });
 });
@@ -557,11 +652,11 @@ describe("vault search", () => {
 describe("vault backlinks", () => {
   it("one line per link to the path; none is a line that says so; a missing path is exit 1", async () => {
     await api.seal(VAULT_1, "---\npath: plan.md\n---\n[[missing]]\n", { id: itemId(1) });
-    await api.seal(VAULT_1, "---\npath: other.md\n---\nSee [[plan]].\n![[plan]]\n", { id: itemId(2) });
+    await api.seal(VAULT_1, "---\npath: other.md\ndx-save-count: 1\n---\nSee [[plan]].\n![[plan]]\n", { id: itemId(2) });
     await vault(["pull"]);
     const links = await withKey(["backlinks", "plan.md"]);
     expect(links.code).toBe(0);
-    expect(outLines(links.io)).toEqual(["other.md  other  4: See [[plan]].", "other.md  other  5: ![[plan]]"]);
+    expect(outLines(links.io)).toEqual(["other.md  other  5: See [[plan]].", "other.md  other  6: ![[plan]]"]);
     const none = await withKey(["backlinks", "other.md"]);
     expect(outLines(none.io)).toEqual(["No notes link to other.md."]);
     const missing = await withKey(["backlinks", "missing.md"]);
