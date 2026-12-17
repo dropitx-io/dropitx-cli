@@ -50,11 +50,14 @@ describe("state", () => {
   });
 
   it("round-trips through state.json, which holds exactly the five keys and the sealed outbox entries", () => {
-    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict")] });
+    const back: PendingChange = { ...pending(3, "restore"), base_revision: 2 };
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back] });
     const saved = JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8"));
     expect(Object.keys(saved)).toEqual(["v", "vault_id", "cursor", "pulled_at", "outbox"]);
     expect(saved.outbox[0]).toEqual({ id: itemId(1), base_revision: 0, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending" });
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict")] });
+    // An entry that waits to put a deleted note back keeps the tombstone's revision as the one it is based on.
+    expect(saved.outbox[2]).toEqual({ id: itemId(3), base_revision: 2, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "restore" });
+    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back] });
   });
 
   it("a state file that cannot be read is an error that says where it is, never a silent empty state", () => {

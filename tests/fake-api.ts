@@ -143,6 +143,8 @@ export interface FakeApi {
   seal: (vaultId: string, content: string, opts?: { id?: string; metaName?: string }) => Promise<FakeVaultItem>;
   /** Another device saved the note: a new container at the next revision. */
   replace: (vaultId: string, id: string, content: string) => Promise<FakeVaultItem>;
+  /** Another device put a deleted item back: a new container on the tombstone's revision, so the item is live at the next one. */
+  restore: (vaultId: string, id: string, content: string) => Promise<FakeVaultItem>;
   /** Another device deleted the item: the server now holds a tombstone. */
   tombstone: (vaultId: string, id: string) => void;
   /** Answers one request first, when `override` returns a reply for it (at once, or later). */
@@ -787,6 +789,25 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
     return json({ detail: "Not found" }, 404);
   });
 
+  /** Another device's save of one item: of a live one (`replace`), or of a tombstone, which puts it back (`restore`). Either way a new container at the next revision. */
+  const saveElsewhere = async (vaultId: string, id: string, content: string, wasDeleted: boolean): Promise<FakeVaultItem> => {
+    const vault = state.vaults.get(vaultId);
+    const item = vault?.items.get(id);
+    if (!vault || !item || item.deleted !== wasDeleted) throw new Error(wasDeleted ? `no tombstone for ${id} in vault ${vaultId}` : `no live item ${id} in vault ${vaultId}`);
+    const account = state.account;
+    if (!account) throw new Error("a note is wrapped for the account key: start the fake with an account");
+    const sealed = await sealWithWeb(utf8Encode(content), { name: metaNameOf(content), mime: "text/markdown", kind: "text" }, account);
+    vault.cursor += 1;
+    item.revision += 1;
+    item.seq = vault.cursor;
+    item.deleted = false;
+    item.sizeBytes = sealed.container.length;
+    item.dekWrapped = sealed.dekWrapped;
+    item.container = sealed.container;
+    item.updatedAt = vault.updatedAt = new Date().toISOString();
+    return item;
+  };
+
   return {
     stub,
     state,
@@ -852,22 +873,8 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
       vault.items.set(id, item);
       return item;
     },
-    replace: async (vaultId, id, content) => {
-      const vault = state.vaults.get(vaultId);
-      const item = vault?.items.get(id);
-      if (!vault || !item || item.deleted) throw new Error(`no live item ${id} in vault ${vaultId}`);
-      const account = state.account;
-      if (!account) throw new Error("a note is wrapped for the account key: start the fake with an account");
-      const sealed = await sealWithWeb(utf8Encode(content), { name: metaNameOf(content), mime: "text/markdown", kind: "text" }, account);
-      vault.cursor += 1;
-      item.revision += 1;
-      item.seq = vault.cursor;
-      item.sizeBytes = sealed.container.length;
-      item.dekWrapped = sealed.dekWrapped;
-      item.container = sealed.container;
-      item.updatedAt = vault.updatedAt = new Date().toISOString();
-      return item;
-    },
+    replace: (vaultId, id, content) => saveElsewhere(vaultId, id, content, false),
+    restore: (vaultId, id, content) => saveElsewhere(vaultId, id, content, true),
     tombstone: (vaultId, id) => {
       const vault = state.vaults.get(vaultId);
       const item = vault?.items.get(id);

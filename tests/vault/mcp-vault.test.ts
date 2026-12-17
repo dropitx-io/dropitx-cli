@@ -257,6 +257,19 @@ describe("vault_write", () => {
     expect(pushes().filter((push) => push.path.includes(itemId(1)))).toEqual([]);
   });
 
+  it("a note deleted on another device after it was read: the write puts it back under its own id, and the result says so", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await call("vault_read", { path: "a.md" });
+    api.tombstone(VAULT_1, itemId(1));
+    const result = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
+    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true });
+    // The PUT named the tombstone's revision, and no second item was made.
+    expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "2" }]);
+    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 1\n---\nEdited here.");
+    const described = (await client.listTools()).tools.find((tool) => tool.name === "vault_write")!.description;
+    expect(described).toContain("restored_after_delete");
+  });
+
   it("the same text on both sides sends nothing and copies nothing; the save count each save writes does not count", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await call("vault_read", { path: "a.md" });

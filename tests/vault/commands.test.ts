@@ -43,6 +43,17 @@ async function withKey(args: string[], stdin?: string): Promise<{ code: number; 
 
 const ITEM_ANY = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 
+/** Stages an edit without sending it, as a save made offline leaves it. */
+async function stageOffline(id: string, baseRevision: number, content: string): Promise<void> {
+  const cache = new VaultCache(VAULT_1);
+  const account = await unlockAccountKey(api.state.account!.record, PASSPHRASE);
+  try {
+    await stageWrite(cache, account, { id, baseRevision, content }, { now: () => new Date("2026-12-17T14:00:00Z") });
+  } finally {
+    account.wipe();
+  }
+}
+
 describe("help", () => {
   it("the root help lists vault, and the vault help lists its nine commands", async () => {
     const root = await vault(["--help"]);
@@ -134,6 +145,20 @@ describe("vault pull", () => {
     ]);
   });
 
+  it("an edit made here of a note deleted on another device is not a conflict: pull says it waits to put the note back", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    api.tombstone(VAULT_1, itemId(1));
+    const { code, io } = await vault(["pull"]);
+    expect(code).toBe(0);
+    expect(outLines(io)).toEqual([
+      `Vault ${VAULT_1}: 0 new, 0 changed, 1 deleted (cursor 2).`,
+      "Local changes now in conflict: 0.",
+      "Local edits waiting on a note that was deleted on another device: 1. `dropitx vault push` puts them back.",
+    ]);
+  });
+
   it("works without a passphrase source at all", async () => {
     const { code, io } = await vault(["pull"], { stdin: "" });
     expect(code).toBe(0);
@@ -207,6 +232,18 @@ describe("vault push", () => {
     // The original item holds the other device's text.
     const got = await withKey(["get", "a.md"]);
     expect(got.out).toBe(note("a.md", "Edited elsewhere."));
+  });
+
+  it("an edit of a note deleted on another device puts the note back, needs no passphrase, and push says so", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    api.tombstone(VAULT_1, itemId(1));
+    // No passphrase source at all: the edit was sealed when it was staged.
+    const pushed = await vault(["push"], { stdin: "" });
+    expect(pushed.code).toBe(0);
+    expect(outLines(pushed.io)).toEqual([`Restored item ${itemId(1)} (revision 3): it was deleted on another device, and an edit made here brings it back.`, "Still waiting: 0."]);
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Edited here."));
   });
 
   it("with nothing to push it says so and asks for no passphrase", async () => {
@@ -288,7 +325,7 @@ describe("vault status", () => {
       "Cursor: 3",
       expect.stringMatching(/^Last pull: \d{4}-\d{2}-\d{2}T/),
       "Notes: 1 live, 1 deleted",
-      "Local changes: 0 waiting, 0 in conflict",
+      "Local changes: 0 waiting, 0 in conflict, 0 to restore",
       "Duplicate paths: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
       "Unsorted notes: pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell",
       // The account's bytes: what it uses elsewhere, plus each vault row's container and its fixed 512 bytes.
@@ -307,6 +344,17 @@ describe("vault status", () => {
     expect(out).toContain("Duplicate paths: 1");
     expect(out).toContain("Unsorted notes: 1");
     expect(out).toContain("Notes: 3 live, 0 deleted");
+  });
+
+  it("counts the local edits that wait to put a deleted note back, among the local changes", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    await stageOffline(itemId(9), 0, note("new.md"));
+    api.tombstone(VAULT_1, itemId(1));
+    await vault(["pull"]);
+    const { out } = await vault(["status"]);
+    expect(out).toContain("Local changes: 1 waiting, 0 in conflict, 1 to restore");
   });
 
   it("when the account cannot be read the storage line is left out", async () => {
@@ -379,6 +427,16 @@ describe("vault put", () => {
     const lines = outLines(put.io);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/^The note changed on the server\. Your text is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}\)\.$/);
+  });
+
+  it("a note deleted on another device since the last pull: the save puts it back, and the command says so", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    api.tombstone(VAULT_1, itemId(1));
+    const put = await withKey(["put", "a.md", "-"], note("a.md", "Edited here."));
+    expect(put.code).toBe(0);
+    expect(outLines(put.io)).toEqual([`The note was deleted on another device; your edit brings it back: a.md (item ${itemId(1)}, revision 3).`]);
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(1);
   });
 
   it("two saves of one new note in a row are one item, not a conflict with itself", async () => {

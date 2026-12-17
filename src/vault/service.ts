@@ -153,7 +153,8 @@ export interface SavePlan {
 /**
  * The item a save of `path` is written for, from the cache as it is now: the live note
  * at that path (the same path after NFC and full case folding, so a second note with one
- * path is never made), or a new note staged earlier and not sent yet, or a new item.
+ * path is never made), or an edit of it already staged and not sent yet (a new note, or
+ * one that waits to put a deleted note back), or a new item.
  */
 export async function planSave(cache: VaultCache, index: VaultIndex, account: UnlockedAccount, path: string): Promise<SavePlan> {
   // A note is a file: it cannot sit where a live note is a folder, nor be a folder of one.
@@ -164,7 +165,13 @@ export async function planSave(cache: VaultCache, index: VaultIndex, account: Un
   const live = index.noteAt(path);
   if (live) return { id: live.id, baseRevision: live.revision, saveCount: live.saveCount === null ? 1 : live.saveCount + 1 };
   for (const entry of cache.state().outbox) {
-    if (entry.base_revision === 0 && samePath((await openEntry(entry, account)).path, path)) return { id: entry.id, baseRevision: 0, saveCount: 1 };
+    if (entry.state === "conflict" || (entry.state === "pending" && entry.base_revision !== 0)) continue;
+    const staged = await openEntry(entry, account);
+    if (!samePath(staged.path, path)) continue;
+    if (entry.state === "pending") return { id: entry.id, baseRevision: 0, saveCount: 1 };
+    // An edit that waits to put a deleted note back is the note at that path now: the next edit of
+    // the path is the same item, not a second note beside it.
+    return { id: entry.id, baseRevision: entry.base_revision, saveCount: staged.saveCount ?? 1 };
   }
   return { id: newItemId(), baseRevision: 0, saveCount: 1 };
 }

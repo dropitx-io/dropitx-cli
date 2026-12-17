@@ -144,14 +144,45 @@ describe("the outbox after a pull", () => {
     expect(cache.state().outbox.map((e) => e.state)).toEqual(["pending", "pending"]);
   });
 
-  it("a tombstone for the item of an entry is a conflict too: the server's revision moved", async () => {
+  it("a tombstone for the item of an entry is not a conflict: the entry is marked to put the note back, on the tombstone's revision", async () => {
     await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
     await pullUnlocked(new VaultCache(VAULT_1));
     api.tombstone(VAULT_1, itemId(1));
     const cache = new VaultCache(VAULT_1);
     cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending" }] });
-    expect((await pullUnlocked(cache)).conflicts).toBe(1);
-    expect(cache.state().outbox[0].state).toBe("conflict");
+    const result = await pullUnlocked(cache);
+    expect(counts(result)).toEqual([0, 0, 1, 2, 0]);
+    expect(result.restores).toBe(1);
+    expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 2 })]);
+    // The next pull has nothing new to say about it.
+    const again = await pullUnlocked(cache);
+    expect([again.conflicts, again.restores]).toEqual([0, 0]);
+    expect(cache.state().outbox[0]).toMatchObject({ state: "restore", base_revision: 2 });
+  });
+
+  it("an entry marked to put a note back is in conflict once the note is live again at another revision", async () => {
+    await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
+    api.tombstone(VAULT_1, itemId(1));
+    const cache = new VaultCache(VAULT_1);
+    cache.saveState({
+      ...cache.state(),
+      outbox: [{ id: itemId(1), base_revision: 2, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "restore" }],
+    });
+    await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
+    const result = await pullUnlocked(cache);
+    expect([result.conflicts, result.restores]).toEqual([1, 0]);
+    expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "conflict", base_revision: 2 })]);
+  });
+
+  it("an entry in conflict whose note was deleted since is marked to put it back instead", async () => {
+    await api.seal(VAULT_1, note("a.md"), { id: itemId(1) });
+    await pullUnlocked(new VaultCache(VAULT_1));
+    api.tombstone(VAULT_1, itemId(1));
+    const cache = new VaultCache(VAULT_1);
+    cache.saveState({ ...cache.state(), outbox: [{ id: itemId(1), base_revision: 1, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "conflict" }] });
+    const result = await pullUnlocked(cache);
+    expect([result.conflicts, result.restores]).toEqual([0, 1]);
+    expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 2 })]);
   });
 });
 

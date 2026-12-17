@@ -6,8 +6,10 @@
  * sealed container is what the outbox holds. A push pulls, then sends each entry with
  * the revision it is based on. A write based on an old revision never overwrites the
  * server's item: the server answers 409 and keeps its version, and the local text
- * becomes a conflict copy, a new item under a new id. The only other way an entry
- * leaves the outbox is a push the server accepted, or the same text on both sides.
+ * becomes a conflict copy, a new item under a new id. A note deleted on another device
+ * is no conflict: the edit is sent on the tombstone's revision, which puts the note back
+ * under its own id. The only other way an entry leaves the outbox is a push the server
+ * accepted, or the same text on both sides.
  */
 import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
@@ -22,6 +24,8 @@ import { type ProcessView, withLock } from "./lock.js";
 const PAGE_LIMIT = 100;
 /** After a 429 the push waits the seconds Retry-After names, at most this, and retries once. */
 const WAIT_MAX_SECONDS = 60;
+/** The most times one push sends an entry that puts a deleted note back: each time after the first needs the note to be deleted again meanwhile. */
+const RESTORE_SENDS = 3;
 
 export interface PullResult {
   /** Items the cache did not have. */
@@ -34,6 +38,8 @@ export interface PullResult {
   cursor: number;
   /** Outbox entries this pull found in conflict. */
   conflicts: number;
+  /** Outbox entries this pull found waiting on a note that was deleted on another device. */
+  restores: number;
 }
 
 export interface SyncClock {
@@ -50,7 +56,7 @@ export async function pullVault(vaultId: string, proc: ProcessView, opts: SyncCl
 /** Pulls into a cache whose folder the caller has locked. Needs no account key. */
 export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Promise<PullResult> {
   const now = opts.now ?? (() => new Date());
-  const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0 };
+  const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0, restores: 0 };
   let state = cache.state();
   let since = state.cursor;
   for (;;) {
@@ -63,17 +69,38 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
     since = page.cursor;
   }
 
-  // A staged write is based on a revision. When the server has moved its item to
-  // another one, the two diverged while this machine was not looking.
+  // A staged write is based on a revision. When the server has moved its item on, the two
+  // diverged while this machine was not looking, and the entry is marked from the item the cache holds.
   let conflicts = 0;
+  let restores = 0;
   const outbox = state.outbox.map((entry) => {
-    if (entry.state === "conflict" || cachedRevision(cache.item(entry.id)) === entry.base_revision) return entry;
-    conflicts += 1;
-    return { ...entry, state: "conflict" as const };
+    const marked = markedFromCache(cache, entry);
+    if (marked.found === "conflict") conflicts += 1;
+    if (marked.found === "restore") restores += 1;
+    return marked.entry;
   });
-  if (conflicts > 0) cache.saveState({ ...state, outbox });
+  if (conflicts + restores > 0) cache.saveState({ ...state, outbox });
   result.conflicts = conflicts;
+  result.restores = restores;
   return result;
+}
+
+/**
+ * Marks an outbox entry from the item the cache holds for it, as a pull does and as the item in a
+ * 409 body does. A tombstone means the note was deleted on another device after the edit was made:
+ * that is no conflict, the entry puts the note back, and it is sent on the tombstone's revision. A
+ * live item at another revision is a conflict. `found` says which of the two is news.
+ */
+function markedFromCache(cache: VaultCache, entry: PendingChange): { entry: PendingChange; found: "conflict" | "restore" | null } {
+  const held = cache.item(entry.id);
+  if (held === null) return { entry, found: null };
+  if (held.kind === "deleted") {
+    if (entry.state === "restore" && entry.base_revision === held.revision) return { entry, found: null };
+    return { entry: { ...entry, state: "restore", base_revision: held.revision }, found: "restore" };
+  }
+  if (entry.state === "restore") return { entry: { ...entry, state: "conflict" }, found: "conflict" };
+  if (entry.state === "conflict" || cachedRevision(held) === entry.base_revision) return { entry, found: null };
+  return { entry: { ...entry, state: "conflict" }, found: "conflict" };
 }
 
 /** Stores a change the cache does not have, or has at a lower seq; counts it. */
@@ -122,13 +149,16 @@ export async function stageWrite(
   }
   const sealed = await sealItem(utf8Encode(write.content), meta, account);
   try {
+    // A write for an item this machine holds as deleted puts the note back: it goes out on the tombstone's revision.
+    const held = cache.item(write.id);
+    const restore = held?.kind === "deleted";
     const entry: PendingChange = {
       id: write.id,
-      base_revision: write.baseRevision,
+      base_revision: restore ? held.revision : write.baseRevision,
       dek_wrapped: b64urlEncode(sealed.dekWrapped),
       blob: Buffer.from(sealed.container).toString("base64"),
       sealed_at: (opts.now ?? (() => new Date()))().toISOString(),
-      state: "pending",
+      state: restore ? "restore" : "pending",
     };
     const state = cache.state();
     cache.saveState({ ...state, outbox: withEntry(state.outbox, entry) });
@@ -165,6 +195,8 @@ export interface PushDependencies {
 export interface PushResult {
   /** The entries the server accepted, with the revision it gave each. */
   pushed: { id: string; revision: number }[];
+  /** Of `pushed`, the ones that put a deleted note back: it was deleted on another device, and an edit made here brings it back. */
+  restored: { id: string; revision: number }[];
   /** The conflict copies made and accepted. */
   conflictCopies: { id: string; path: string }[];
   /** The entries dropped because the server's text and the local text were the same. */
@@ -190,6 +222,9 @@ type Sent =
 
 /** One answer of a PUT: a result, or the server's write limit with the seconds Retry-After named. */
 type Attempt = Sent | { outcome: "limited"; seconds: number | null };
+
+/** Why a push stops when a note it was putting back changed on the server once too often. */
+const CHANGED_AGAIN = `The note changed again on the server while it was being put back; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`;
 
 /** Sends one entry with the revision it is based on. A 429 is waited for and tried once more. */
 async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds: number) => Promise<void>): Promise<Sent> {
@@ -231,13 +266,13 @@ export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {
 
   await pullUnlocked(cache, { now });
   let state: VaultState = cache.state();
-  const result: PushResult = { pushed: [], conflictCopies: [], sameText: 0, waiting: 0 };
+  const result: PushResult = { pushed: [], restored: [], conflictCopies: [], sameText: 0, waiting: 0 };
   /** The paths of the copies this push made, so two of one note never share a path. */
   const taken = new Set<string>();
 
   for (const staged of oldestFirst(state.outbox)) {
     if (only !== undefined && staged.id !== only) continue;
-    // The entry as the state holds it now (the pull may have marked it a conflict).
+    // The entry as the state holds it now (the pull may have marked it).
     let entry = state.outbox.find((other) => other.id === staged.id);
     if (entry === undefined) continue;
 
@@ -252,10 +287,21 @@ export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {
       }
     }
 
-    if (entry.state === "pending") {
+    // Sent as it is until the server takes it or keeps another version. An entry that puts a
+    // deleted note back is sent again when the answer shows a tombstone (the first one, or a newer
+    // one), at most RESTORE_SENDS times.
+    let stopped: string | null = null;
+    let accepted = false;
+    for (let sends = 1; entry.state !== "conflict"; sends += 1) {
+      if (entry.state === "restore" && entry.base_revision < 1) {
+        // The server restores an item only from a revision of 1 or more.
+        stopped = `The server says the note was deleted but gives no revision to put it back from. Nothing was sent. ${KEPT_NOTE_SENTENCE}`;
+        break;
+      }
+      const restoring = entry.state === "restore";
       const sent = await sendEntry(cache, entry, wait);
       if (sent.outcome === "stopped") {
-        result.failure = sent.message;
+        stopped = sent.message;
         break;
       }
       if (sent.outcome === "pushed") {
@@ -263,13 +309,39 @@ export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {
         cache.saveItem({ ...sent.meta, deleted: false, dek_wrapped: entry.dek_wrapped, blob: entry.blob });
         cache.saveState(state);
         result.pushed.push({ id: entry.id, revision: sent.meta.revision });
+        if (restoring) result.restored.push({ id: entry.id, revision: sent.meta.revision });
+        accepted = true;
+        break;
+      }
+      // The server kept another version. What its item is now decides what the entry becomes: a
+      // tombstone sends the text again on that revision (the first tombstone, or a newer one);
+      // anything else is a conflict, as it is when the answer carries no item at all.
+      let found: "conflict" | "restore" | null = null;
+      if (sent.current) {
+        cache.saveItem(sent.current);
+        const marked = markedFromCache(cache, entry);
+        entry = marked.entry;
+        found = marked.found;
+      }
+      if (entry.state === "restore" && found === "restore" && sends < RESTORE_SENDS) {
+        state = { ...state, outbox: withEntry(state.outbox, entry) };
+        cache.saveState(state);
         continue;
       }
-      if (sent.current) cache.saveItem(sent.current);
+      if (entry.state === "restore") {
+        stopped = CHANGED_AGAIN;
+        break;
+      }
       entry = { ...entry, state: "conflict" };
       state = { ...state, outbox: withEntry(state.outbox, entry) };
       cache.saveState(state);
     }
+    if (stopped !== null) {
+      result.failure = stopped;
+      break;
+    }
+    // The server took the entry as it was: there is nothing left to settle for it.
+    if (accepted) continue;
 
     // The server kept another version of the item. When both hold the same text nothing
     // is lost and nothing is copied; otherwise the local text becomes a conflict copy.

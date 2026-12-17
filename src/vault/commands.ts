@@ -4,7 +4,8 @@
  * The key and the plain text never leave the machine: a push sends sealed containers,
  * and the cache on disk holds ciphertext only. A write is staged in the outbox before it
  * is sent, so a failed push never loses text; a write based on an old revision never
- * overwrites the server's item, and the local text becomes a conflict copy.
+ * overwrites the server's item, and the local text becomes a conflict copy. An edit of a
+ * note that was deleted on another device puts the note back.
  *
  * The passphrase comes as it does for every command: `--key-stdin`, then
  * `DROPITX_PASSPHRASE`, then the hidden prompt. A command asks for it only at the moment
@@ -172,6 +173,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       line(`The note changed on the server. Your text is saved as a conflict copy: ${safe(copy.path)} (item ${copy.id}).`);
       return;
     }
+    const back = result.restored[0];
+    if (back) {
+      line(`The note was deleted on another device; your edit brings it back: ${safe(path)} (item ${back.id}, revision ${back.revision}).`);
+      return;
+    }
     if (result.sameText > 0) {
       line("The server already has this text: nothing was sent.");
       return;
@@ -238,12 +244,13 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const result = await orFail(() => pullVault(target, proc));
         line(`Vault ${target}: ${result.added} new, ${result.changed} changed, ${result.deleted} deleted (cursor ${result.cursor}).`);
         line(`Local changes now in conflict: ${result.conflicts}.`);
+        if (result.restores > 0) line(`Local edits waiting on a note that was deleted on another device: ${result.restores}. \`dropitx vault push\` puts them back.`);
       });
     });
 
   vault
     .command("push")
-    .description("Send the writes waiting on this machine. A note that changed on the server is kept there, and the local text becomes a conflict copy.")
+    .description("Send the writes waiting on this machine. A note that changed on the server is kept there, and the local text becomes a conflict copy. An edit of a note that was deleted on another device puts the note back.")
     .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
     .option("--key-stdin", KEY_STDIN)
     .action(async (wanted: string | undefined, flags: KeyFlags) => {
@@ -252,7 +259,13 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const target = await resolveVault(wanted, key);
         const result = await orFail(() => pushVault(target, proc, { unlock: () => key.get() }));
         for (const copy of result.conflictCopies) line(`Conflict copy: ${safe(copy.path)} (item ${copy.id}).`);
-        for (const pushed of result.pushed) line(`Pushed item ${pushed.id} (revision ${pushed.revision}).`);
+        for (const pushed of result.pushed) {
+          line(
+            result.restored.some((back) => back.id === pushed.id)
+              ? `Restored item ${pushed.id} (revision ${pushed.revision}): it was deleted on another device, and an edit made here brings it back.`
+              : `Pushed item ${pushed.id} (revision ${pushed.revision}).`,
+          );
+        }
         if (result.sameText > 0) line(`Same text already on the server: ${result.sameText} (nothing copied).`);
         if (result.pushed.length === 0 && result.conflictCopies.length === 0 && result.sameText === 0 && result.waiting === 0) line("Nothing to push.");
         line(`Still waiting: ${result.waiting}.`);
@@ -281,11 +294,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           });
         });
         const conflicts = state.state.outbox.filter((entry) => entry.state === "conflict").length;
+        const restores = state.state.outbox.filter((entry) => entry.state === "restore").length;
         line(`Vault ${target}`);
         line(`Cursor: ${state.state.cursor}`);
         line(`Last pull: ${state.state.pulled_at ?? "never"}`);
         line(`Notes: ${state.live} live, ${state.deleted} deleted`);
-        line(`Local changes: ${state.state.outbox.length - conflicts} waiting, ${conflicts} in conflict`);
+        line(`Local changes: ${state.state.outbox.length - conflicts - restores} waiting, ${conflicts} in conflict, ${restores} to restore`);
         if (key === null) {
           const hint = "pass the passphrase (--key-stdin or DROPITX_PASSPHRASE) to tell";
           line(`Duplicate paths: ${hint}`);

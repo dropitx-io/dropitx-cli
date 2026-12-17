@@ -35,13 +35,21 @@ export class CacheError extends Error {
 export interface PendingChange {
   /** The item id this change was written for. */
   id: string;
-  /** The revision it is based on; 0 for a new note. */
+  /**
+   * The revision the change is sent with. Of a pending edit, the revision it is based on (0 for a new
+   * note). Of one that puts a deleted note back, the revision of its tombstone.
+   */
   base_revision: number;
   dek_wrapped: string;
   /** Standard base64 of the container. */
   blob: string;
   sealed_at: string;
-  state: "pending" | "conflict";
+  /**
+   * `pending`: to send as it is. `restore`: the note was deleted on another device, and
+   * sending the text on the tombstone's revision puts it back under its own id. `conflict`: the server
+   * has another live version, and the push settles the two (a conflict copy of the local text).
+   */
+  state: "pending" | "conflict" | "restore";
 }
 
 export interface VaultState {
@@ -86,7 +94,7 @@ function toPendingChange(raw: unknown): PendingChange {
   if (!isObject(raw) || !isText(raw.id) || !isItemId(raw.id) || !isCount(raw.base_revision)) throw new Error("not an outbox entry");
   if (!isText(raw.dek_wrapped) || !WRAPPED_KEY.test(raw.dek_wrapped)) throw new Error("not an outbox entry");
   if (!isText(raw.blob) || raw.blob === "" || raw.blob.length % 4 !== 0 || !STANDARD_BASE64.test(raw.blob)) throw new Error("not an outbox entry");
-  if (!isText(raw.sealed_at) || (raw.state !== "pending" && raw.state !== "conflict")) throw new Error("not an outbox entry");
+  if (!isText(raw.sealed_at) || (raw.state !== "pending" && raw.state !== "conflict" && raw.state !== "restore")) throw new Error("not an outbox entry");
   return { id: raw.id, base_revision: raw.base_revision, dek_wrapped: raw.dek_wrapped, blob: raw.blob, sealed_at: raw.sealed_at, state: raw.state };
 }
 

@@ -231,7 +231,7 @@ ${helpers.notice}
   server.registerTool(
     "vault_write",
     {
-      description: `Write one note of an encrypted vault. The note is sealed on this machine and sent with the revision it is based on, so it never overwrites a change made elsewhere: on a conflict the server's note stays and this text is saved as a conflict copy.
+      description: `Write one note of an encrypted vault. The note is sealed on this machine and sent with the revision it is based on, so it never overwrites a change made elsewhere: on a conflict the server's note stays and this text is saved as a conflict copy. A note that was deleted on another device is put back by an edit made here.
 
     Args:
         vault: Optional vault id or exact name. Left out when the account has one vault.
@@ -245,7 +245,8 @@ ${helpers.notice}
             answered it. Omitted, the revision of the note on this machine is sent.
 
     Returns:
-        Dict with path, item_id, revision and pushed. When pushed is false, error says
+        Dict with path, item_id, revision and pushed. When the write put a deleted note
+        back, restored_after_delete is true. When pushed is false, error says
         why and holds a sentence: a conflict also has conflict true,
         conflict_copy_path (where this text is now) and current_revision (the server's);
         a note the server refused is kept on this machine for \`dropitx vault push\`.
@@ -314,18 +315,15 @@ ${helpers.notice}
         const copy = pushed.conflictCopies[0];
         if (copy) {
           const saved = `Nothing was overwritten: this text is saved as a conflict copy at "${copy.path}".`;
-          const why =
-            now === null
-              ? `Another note already has this path. ${saved}`
-              : now.kind === "deleted"
-                ? `The note was deleted on the server. ${saved}`
-                : `The note changed on the server (now revision ${now.item.revision}). ${saved}`;
+          // A copy is made over a live note only: the revision it is at now, or none when another note took the path.
+          const changedTo = now?.kind === "live" ? now.item.revision : null;
+          const why = changedTo === null ? `Another note already has this path. ${saved}` : `The note changed on the server (now revision ${changedTo}). ${saved}`;
           return { ...facts, conflict: true, conflict_copy_path: copy.path, current_revision: revisionOf(now), error: why };
         }
         if (pushed.sameText > 0) {
           return { ...facts, conflict: false, current_revision: revisionOf(now), error: "The server already has this text: nothing was sent." };
         }
-        return { path, item_id: plan.id, revision: pushed.pushed[0]?.revision ?? baseRevision, pushed: true };
+        return { path, item_id: plan.id, revision: pushed.pushed[0]?.revision ?? baseRevision, pushed: true, ...(pushed.restored.length > 0 ? { restored_after_delete: true } : {}) };
       }),
   );
 
