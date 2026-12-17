@@ -316,19 +316,20 @@ describe("what the check refuses", () => {
     }
   }, 60_000);
 
-  it("a version whose save count is in quotes is refused, as one of another form: our version goes back over it", async () => {
+  it("a version whose save count is in quotes is accepted, as the web's own reader accepts it: it is the note, and nothing is pushed over it", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
       const { cache } = await opened();
-      // Another device wrote the count in quotes: not the form of section 9.
+      // Another device wrote the count in quotes: the web app's reader gives it count 2, and so does this one.
+      // A client that refused it would push its own older version back over that edit.
       await api.replace(VAULT_1, itemId(1), `---\npath: a.md\ndx-save-count: "2"\nowner: Dana\n---\nQuoted.\n`, { saveCount: null });
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toMatchObject({ refused: [itemId(1)], staged: [{ id: itemId(1), path: "a.md" }] });
-      const pushed = await pushPulled(cache, deps(), [itemId(1)]);
-      expect(pushed.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "First.", 2));
-      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "First.\n", marks: ["refused-version"] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, repaired: {}, outbox: [] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Quoted.\n", marks: [] });
+      expect(pushes()).toEqual([]);
     } finally {
       await stop();
     }

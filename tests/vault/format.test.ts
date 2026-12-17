@@ -6,6 +6,8 @@
  * corpus, one test per vector, are in tests/vault/web-vectors.test.ts.
  */
 import { describe, expect, it, vi } from "vitest";
+import { utf8Encode } from "../../src/crypto/index.js";
+import { readNote as webReadNote } from "../../src/vault/web/index.js";
 import {
   CONFLICT_COPY_OF_KEY,
   SAVE_COUNT_KEY,
@@ -357,14 +359,45 @@ describe("section 8: reading a note that breaks a rule", () => {
     }
     // Over the largest count a version may carry.
     expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 9007199254740992\n`), ID).saveCount).toBeNull();
-    // The plain form only. A count in quotes, single or double, or written as a block, is another form (section 9):
-    // the format's rule is run on the text as it was written, quotes included.
-    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: "4"\n`), ID)).toMatchObject({ saveCount: null, problems: ["save-count-invalid"] });
-    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: '4'\n`), ID)).toMatchObject({ saveCount: null, problems: ["save-count-invalid"] });
-    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: |-\n  4\n`), ID)).toMatchObject({ saveCount: null, problems: ["save-count-invalid"] });
+    // A count in quotes is the count: the web app's own reader gives `"4"` and `'4'` the value 4, and the two clients read alike.
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: "4"\n`), ID)).toMatchObject({ saveCount: 4, problems: [] });
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: '4'\n`), ID)).toMatchObject({ saveCount: 4, problems: [] });
     // A tag on a plain count does not change it.
     expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: !!int 12\n`), ID)).toMatchObject({ saveCount: 12, problems: [] });
     expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 12\n${CONFLICT_COPY_OF_KEY}: ${itemId(9)}\n`), ID)).toMatchObject({ saveCount: 12, conflictCopyOf: itemId(9) });
+  });
+
+  it("the count is read as the web's own reader reads it: the raw scalar of the library's readFrontMatter through its parseSaveCount", () => {
+    const spellings: [string, string][] = [
+      ["4", "4\n"],
+      ['"4"', '"4"\n'],
+      ["'4'", "'4'\n"],
+      ["a block, stripped", "|-\n  4\n"],
+      ["a block, clipped", "|\n  4\n"],
+      ["a trailing comment", "4 # four\n"],
+      ["04", "04\n"],
+      ["1_000", "1_000\n"],
+      ["1.0", "1.0\n"],
+      ["1e3", "1e3\n"],
+      ['"04"', '"04"\n'],
+      ["0", "0\n"],
+      ["null", "null\n"],
+      ["no value", "\n"],
+    ];
+    /** What a reader makes of the count in `text`. */
+    const read = (text: string): { saveCount: number | null; invalid: boolean } => {
+      const note = parseNote(text, ID);
+      return { saveCount: note.saveCount, invalid: note.problems.includes("save-count-invalid") };
+    };
+    for (const [name, spelling] of spellings) {
+      const text = withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: ${spelling}`);
+      const web = webReadNote(utf8Encode(text), ID);
+      const expected = { saveCount: web.ok && web.saveCount?.ok ? web.saveCount.value : null, invalid: web.ok && !web.saveCount?.ok };
+      expect(read(text), name).toEqual(expected);
+    }
+    const missing = withFrontMatter("path: a.md\n");
+    const webMissing = webReadNote(utf8Encode(missing), ID);
+    expect(read(missing)).toEqual({ saveCount: null, invalid: webMissing.ok && !webMissing.saveCount?.ok });
   });
 
   it("a tag that is not valid is left out of the index; the text is not changed", () => {

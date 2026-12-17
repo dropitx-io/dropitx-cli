@@ -102,8 +102,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   never filed under `Unsorted/` for that.
 - A front matter with a key twice, a `%YAML` or `%TAG` directive, a tag outside the YAML
   core schema, an anchor, an alias, a value more than 32 levels deep, or a block over 64
-  KiB is not read, and none of it reaches a parser's values. A save count in quotes has
-  another form than the format's, and the version is refused. The YAML library is silenced, so it cannot print a tag (which
+  KiB is not read, and none of it reaches a parser's values. The save count is read as the
+  web app's own reader reads it (the raw scalar of the library's `readFrontMatter` through
+  its `parseSaveCount`): `"4"` and `'4'` are the count 4, and `04`, `1_000`, `1.0`, `1e3`
+  and a missing count are refused. A test reads every spelling with both readers and
+  compares them, so a version one client accepted is never refused by the other. The YAML library is silenced, so it cannot print a tag (which
   is the user's text).
 - A vault id or an item id is accepted only in the shape of a UUID, so nothing else becomes
   a file name in the cache or a path on the server.

@@ -558,20 +558,13 @@ function doubleQuoteStrings(doc: Document): void {
 const keyName = (node: AstNode): string => (node.source !== undefined ? node.source : String(node.value));
 
 /**
- * The text a scalar was written as, for the form checks of the format. A plain scalar is
- * its own text. One that was quoted or written as a block is not a form the format writes:
- * the library gives a scalar's source without its quotes, so the quotes are put back, and
- * no form rule of the format accepts the result. `dx-save-count: "4"` is therefore refused
- * as a version, as the document's form asks (section 9).
- */
-function writtenAs(scalar: YAML.Scalar): string {
-  return scalar.type === Scalar.PLAIN ? (scalar.source ?? "") : JSON.stringify(scalar.source ?? "");
-}
-
-/**
  * Reads the block under the YAML core schema and refuses, before any value is built: a
  * `%YAML` or `%TAG` directive, a key twice, a tag outside the schema, an anchor, an alias,
- * a value more than 32 levels deep, and a key that is not a string.
+ * a value more than 32 levels deep, and a key that is not a string. `rawScalars` holds each
+ * scalar's source as the parser gives it, without its quotes: exactly what the web's own
+ * reader collects (its `collectRawScalars`). The save count is read from it through the
+ * library's `parseSaveCount`, as the web's `readNote` reads it, so the two clients never
+ * disagree on a version.
  */
 export function readFrontMatter(block: string): FrontMatterRead {
   let doc: ParsedDocument;
@@ -585,7 +578,7 @@ export function readFrontMatter(block: string): FrontMatterRead {
   const root = doc.contents as unknown as YAML.YAMLMap;
   const rawScalars = new Map<string, string>();
   for (const pair of root.items) {
-    if (isScalar(pair.value)) rawScalars.set(keyName(pair.key as AstNode), writtenAs(pair.value as YAML.Scalar));
+    if (isScalar(pair.value)) rawScalars.set(keyName(pair.key as AstNode), (pair.value as YAML.Scalar).source ?? "");
   }
   return { ok: true, model: buildModel(root), rawScalars };
 }
