@@ -154,7 +154,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       return sayIt(error);
     }
     if (opened.syncError !== null) {
-      io.err(`${p.yellow(`Warning: the server could not be reached (${opened.syncError}); this is the local copy as of the last pull.`)}\n`);
+      // The sentence of a network error is text from outside too: it reaches the terminal through the same steps as a path or a title.
+      io.err(`${p.yellow(`Warning: the server could not be reached (${safe(opened.syncError)}); this is the local copy as of the last pull.`)}\n`);
     }
     reportRepaired(opened.repaired);
     return opened.index;
