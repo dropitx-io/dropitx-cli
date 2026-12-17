@@ -533,6 +533,27 @@ describe("vault put", () => {
     expect(errors(mismatch.io)[0]).toContain("another path");
   });
 
+  it("a file whose front matter spells the path in another Unicode form is saved under the path given on the command line: the note is there, it reads back, and nothing is in Unsorted/", async () => {
+    const composed = "ti\u1EBFng-vi\u1EC7t";
+    const decomposed = composed.normalize("NFD");
+    expect(decomposed).not.toBe(composed);
+    const file = join(env.home(), "plan.md");
+    writeFileSync(file, `---\npath: ideas/${decomposed}.md\ntitle: Ghi ch\u00FA\n---\nN\u1ED9i dung.\n`);
+    const put = await withKey(["put", VAULT_1, `ideas/${composed}.md`, file]);
+    expect(put.code).toBe(0);
+    expect(outLines(put.io)[0]).toMatch(new RegExp(`^Saved ideas/${composed}\\.md \\(item ${ITEM_ANY}, revision 1\\)\\.$`));
+    expect(outLines((await withKey(["search", VAULT_1, ""])).io)).toEqual([`ideas/${composed}.md  Ghi ch\u00FA`]);
+    expect((await withKey(["get", VAULT_1, `ideas/${composed}.md`])).out).toBe(`---\npath: ideas/${composed}.md\ntitle: Ghi ch\u00FA\ndx-save-count: 1\n---\nN\u1ED9i dung.\n`);
+  });
+
+  it("a path that is not a valid note path is a usage error before anything is read", async () => {
+    const file = join(env.home(), "plan.md");
+    writeFileSync(file, note("a.md"));
+    const refused = await withKey(["put", VAULT_1, "ideas/what?.md", file]);
+    expect([refused.code, errors(refused.io)[0]]).toEqual([2, 'Error: "ideas/what?.md" is not a valid note path: A part of the path has a character that is not allowed in a path.']);
+    expect(api.state.vaults.get(VAULT_1)!.items.size).toBe(0);
+  });
+
   it("reads the note from stdin with -, and with --key-stdin it needs a file", async () => {
     const piped = await withKey(["put", "stdin.md", "-"], note("stdin.md", "From a pipe."));
     expect(piped.code).toBe(0);

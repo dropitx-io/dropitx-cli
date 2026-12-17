@@ -480,10 +480,24 @@ describe("the text a put saves", () => {
     });
   });
 
-  it("a different path in the file is a mismatch: the spelling may differ in case or Unicode form, the path may not", () => {
-    expect(preparePutText(withFrontMatter("path: Ideas/Note.md\n"), "ideas/note.md", 2)).toEqual({
-      content: "---\npath: Ideas/Note.md\ndx-save-count: 2\n---\nBody.\n",
+  it("the path given on the command line is the note's path: the file's spelling gives way to it when the two fold equal or the file's path is not valid; a valid path that is another path is a mismatch", () => {
+    const composed = "ti\u1EBFng-vi\u1EC7t";
+    const decomposed = composed.normalize("NFD");
+    expect(decomposed).not.toBe(composed);
+    expect(isNotePath(`ideas/${decomposed}.md`)).toBe(false);
+    // Another Unicode form, or another case: the command line's spelling is written in place of the file's.
+    expect(preparePutText(withFrontMatter(`path: ideas/${decomposed}.md\ntitle: Ghi ch\u00FA\n`), `ideas/${composed}.md`, 1)).toEqual({
+      content: `---\npath: ideas/${composed}.md\ntitle: Ghi ch\u00FA\ndx-save-count: 1\n---\nBody.\n`,
     });
+    expect(preparePutText(withFrontMatter("path: Ideas/Note.md\n"), "ideas/note.md", 2)).toEqual({ content: "---\npath: ideas/note.md\ndx-save-count: 2\n---\nBody.\n" });
+    // A path that is not valid is replaced too, wherever its key stands; the other keys and their comments stay.
+    expect(preparePutText(withFrontMatter("title: First\npath: ideas/what?.md # mine\nowner: Dana\n"), "ideas/note.md", 2)).toEqual({
+      content: "---\ntitle: First\npath: ideas/note.md # mine\nowner: Dana\ndx-save-count: 2\n---\nBody.\n",
+    });
+    // No path, or one that is not a string: the command line's is written as the first key.
+    expect(preparePutText(withFrontMatter("title: First\nowner: Dana\n"), "a.md", 1)).toEqual({ content: "---\npath: a.md\ntitle: First\nowner: Dana\ndx-save-count: 1\n---\nBody.\n" });
+    expect(preparePutText(withFrontMatter("path: [a]\nowner: Dana\n"), "a.md", 1)).toEqual({ content: "---\npath: a.md\nowner: Dana\ndx-save-count: 1\n---\nBody.\n" });
+    // A valid path that is another path than the command line's is a mismatch.
     expect(preparePutText(withFrontMatter("path: other.md\n"), "ideas/note.md", 2)).toEqual({ mismatch: "other.md" });
     expect(preparePutText(withFrontMatter("path: ideas/note.md\n"), "other.md", 2)).toEqual({ mismatch: "ideas/note.md" });
   });

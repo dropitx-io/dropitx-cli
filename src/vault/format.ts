@@ -1033,24 +1033,40 @@ function withoutSaveCount(content: string): string {
 // What the commands save.
 
 /**
- * The text `put` stores for a file. The file is the whole note text: with a front matter
- * it keeps it as it is (key order and comments too) and only sets the save count;
- * the path in the file may differ from `path` in case or Unicode form only, and is a
- * mismatch otherwise. Without a usable front matter the file's text becomes the body of
- * a new one with `path`.
+ * The text `put` stores for a file. The path given on the command line is the note's path:
+ * it was checked before (a valid path, in NFC). The file is the whole note text. With a
+ * front matter it can read, the block is kept as it is (key order and comments too), the
+ * save count is set, and the path key gets the command line's path: the file may spell the
+ * path in another case or Unicode form, or may have no valid path at all, and each of
+ * those gives way to the command line's, as a first save through an editor writes the path
+ * in place of an old one (document, section 8). Only a valid path that is another path is
+ * a mismatch. Without a front matter it can read, the file's text becomes the body of a
+ * new one with `path`.
  */
 export function preparePutText(fileText: string, path: string, saveCount: number): { content: string } | { mismatch: string } {
   const text = normalizeLineEnds(fileText.startsWith(UTF8_BOM) ? fileText.slice(1) : fileText);
   const split = splitNoteText(text);
   const read = split.block === null ? { ok: false as const } : readFrontMatter(split.block);
   if (!read.ok) return { content: serializeNote({ path, saveCount }, text) };
-  const frontPath = modelValue(read.model, "path");
-  if (frontPath === undefined || frontPath.kind !== "string") return { content: serializeNote({ path, saveCount }, text) };
-  if (!samePath(frontPath.value, path)) return { mismatch: frontPath.value };
+  const filed = modelValue(read.model, "path");
+  if (filed !== undefined && filed.kind === "string" && isValidPath(filed.value).valid && !samePath(filed.value, path)) return { mismatch: filed.value };
   const doc = editableDocument(split.block);
   if (doc === null) return { content: serializeNote({ path, saveCount }, text) };
+  setPathInPlace(doc, path);
   setValue(doc, SAVE_COUNT_KEY, saveCount);
   return { content: editedNote(doc, split.body) };
+}
+
+/** Writes the note's path into its front matter: the value of the `path` key where that key stands (its node stays, so a comment on the line stays too), or the key first when the block has none. */
+function setPathInPlace(doc: Document, path: string): void {
+  if (!isMap(doc.contents)) return;
+  const map = doc.contents as YAML.YAMLMap;
+  const pair = map.items.find((item) => isScalar(item.key) && item.key.value === "path");
+  if (pair === undefined) map.items.unshift(new YAML.Pair(new Scalar("path"), path));
+  else if (isScalar(pair.value)) {
+    pair.value.value = path;
+    pair.value.type = Scalar.PLAIN;
+  } else pair.value = path;
 }
 
 // The line merge: document, section 9, "Conflicts".
