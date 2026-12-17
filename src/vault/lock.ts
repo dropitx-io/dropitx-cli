@@ -5,10 +5,18 @@
  * run that died never leaves a vault locked for good. The lock is released in a
  * `finally`, after a failure too.
  *
+ * A stale lock is taken by moving its file away under a name of its own (a rename is
+ * atomic, so of two processes that judge the same lock stale only one moves it), and
+ * removing it there. The file a process moves may not be the one it judged stale:
+ * between its look and its move, another process may have taken the stale lock and made
+ * its own. So only the file with the text that was judged stale is removed; any other is
+ * put back at once. And a process releases only the lock it made itself.
+ *
  * This module does not read `process`: the caller says what this process is (its pid,
  * and whether a pid is running), so a test can stand in for a live or a dead owner.
  */
-import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const DIR_MODE = 0o700;
@@ -47,14 +55,19 @@ export class LockHeldError extends Error {
 /** The folders this process holds a lock on. The file lock cannot tell two jobs of one process apart. */
 const heldHere = new Set<string>();
 
-/** The owner a lock file names; null when the file cannot be read as one; undefined when the file is gone. */
-function readHolder(file: string): { pid: number } | null | undefined {
-  let text: string;
+const codeOf = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
+
+/** The text of a lock file; undefined when it cannot be read, which includes its being gone. */
+function lockText(file: string): string | undefined {
   try {
-    text = readFileSync(file, "utf8");
+    return readFileSync(file, "utf8");
   } catch {
     return undefined;
   }
+}
+
+/** The owner a lock file names; null when the file cannot be read as one. */
+function holderOf(text: string): { pid: number } | null {
   try {
     const raw: unknown = JSON.parse(text);
     if (typeof raw === "object" && raw !== null && typeof (raw as { pid?: unknown }).pid === "number") return { pid: (raw as { pid: number }).pid };
@@ -64,27 +77,82 @@ function readHolder(file: string): { pid: number } | null | undefined {
   return null;
 }
 
-/** Makes the lock file and returns its path; throws LockHeldError when a running process owns it. */
-function acquire(dir: string, proc: ProcessView): string {
+/**
+ * Takes a stale lock. Its file is moved away under a name of its own, which only one
+ * process can do, and is then removed. True when the stale file was taken; false when
+ * another process got there first (the file is gone, or the one moved is not the text that
+ * was judged stale: a lock another process made since, which is put back at once).
+ */
+function takeStale(file: string, judged: string): boolean {
+  const moved = `${file}.stale-${randomBytes(8).toString("hex")}`;
+  try {
+    renameSync(file, moved);
+  } catch (error) {
+    if (codeOf(error) === "ENOENT") return false;
+    throw error;
+  }
+  if (lockText(moved) === judged) {
+    try {
+      unlinkSync(moved);
+    } catch {
+      // already gone
+    }
+    return true;
+  }
+  putBack(moved, file);
+  return false;
+}
+
+/**
+ * Puts back a lock file that was moved by mistake: under its own name again, unless
+ * another process made a lock in the meantime. Then that one stands and the moved file
+ * is dropped: its owner still runs, and releases only a lock that is its own.
+ */
+function putBack(moved: string, file: string): void {
+  if (existsSync(file)) {
+    try {
+      unlinkSync(moved);
+    } catch {
+      // already gone
+    }
+    return;
+  }
+  try {
+    renameSync(moved, file);
+  } catch (error) {
+    // Made in the meantime after all: the same as above.
+    if (codeOf(error) !== "EEXIST" && codeOf(error) !== "ENOTEMPTY") throw error;
+    try {
+      unlinkSync(moved);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** Makes the lock file and returns it with the text written in it; throws LockHeldError when a running process owns it. */
+function acquire(dir: string, proc: ProcessView): { file: string; text: string } {
   mkdirSync(dir, { recursive: true, mode: DIR_MODE });
   const file = join(dir, "lock");
   for (let attempt = 0; ; attempt++) {
+    const text = JSON.stringify({ pid: proc.pid, started_at: new Date().toISOString() });
     try {
       const fd = openSync(file, "wx", FILE_MODE);
       try {
-        writeFileSync(fd, JSON.stringify({ pid: proc.pid, started_at: new Date().toISOString() }));
+        writeFileSync(fd, text);
       } finally {
         closeSync(fd);
       }
-      return file;
+      return { file, text };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const holder = readHolder(file);
-      if (holder === undefined) {
+      if (codeOf(error) !== "EEXIST") throw error;
+      const seen = lockText(file);
+      if (seen === undefined) {
         // Released while we looked: try again for the file itself.
         if (attempt >= ATTEMPTS) throw new LockHeldError(null, file);
         continue;
       }
+      const holder = holderOf(seen);
       let inUse: boolean;
       if (holder === null) {
         // A lock with no readable owner may be one its process is still writing.
@@ -98,11 +166,8 @@ function acquire(dir: string, proc: ProcessView): string {
         inUse = holder.pid !== proc.pid && proc.alive(holder.pid);
       }
       if (inUse || attempt >= ATTEMPTS) throw new LockHeldError(holder?.pid ?? null, file);
-      try {
-        unlinkSync(file);
-      } catch (gone) {
-        if ((gone as NodeJS.ErrnoException).code !== "ENOENT") throw gone;
-      }
+      // Stale. It is moved away, never unlinked in place: unlinking could remove a lock another process just made.
+      takeStale(file, seen);
     }
   }
 }
@@ -110,14 +175,15 @@ function acquire(dir: string, proc: ProcessView): string {
 /** Runs `work` as the only process syncing the folder `dir`, and releases the lock when it ends, however it ends. */
 export async function withLock<T>(dir: string, proc: ProcessView, work: () => Promise<T>): Promise<T> {
   if (heldHere.has(dir)) throw new LockHeldError(proc.pid, join(dir, "lock"), true);
-  const lockFile = acquire(dir, proc);
+  const lock = acquire(dir, proc);
   heldHere.add(dir);
   try {
     return await work();
   } finally {
     heldHere.delete(dir);
+    // Only the lock this process made is released: one taken from it and put back, or made by another process meanwhile, stays.
     try {
-      unlinkSync(lockFile);
+      if (lockText(lock.file) === lock.text) unlinkSync(lock.file);
     } catch {
       // already gone
     }
