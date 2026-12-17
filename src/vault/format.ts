@@ -373,6 +373,19 @@ export function tagFilterProblem(filter: string): string | null {
 
 const sameTag = (left: string, right: string): boolean => pathKey(left) === pathKey(right);
 
+/**
+ * The body tags of the index, kept apart from the front matter's (document, section 6): the
+ * library's list, which stops at 1,000, each once after NFC and full case folding.
+ */
+function indexedBodyTags(found: readonly string[]): string[] {
+  const tags: string[] = [];
+  for (const tag of found) {
+    if (tags.some((kept) => sameTag(kept, tag))) continue;
+    tags.push(tag);
+  }
+  return tags;
+}
+
 /** The most code points a property key may have (document, section 6: "A key is at most 200 code points"). */
 export const PROPERTY_KEY_MAX_CODE_POINTS = 200;
 
@@ -975,7 +988,7 @@ export interface Note {
   title: string;
   /** True when the title came from the front matter. */
   titleIsSet: boolean;
-  /** The tags of the front matter and of the body, each once; a tag that is not valid is left out. */
+  /** The tags of the note, each once: first those of the front matter (at most 100), then those of the body (at most 1,000) that are not among them. A tag that is not valid is left out. */
   tags: string[];
   /** The valid tags of the front matter alone: what a client writes back when it saves the note with the same tags. */
   frontTags: string[];
@@ -1011,11 +1024,13 @@ export function parseNote(content: string, id: string, metaName?: string): Note 
   const frontTags = frontMatterTags(modelValue(model, "tags"));
   const properties = Object.fromEntries((model?.entries ?? []).filter((entry) => !isReservedKey(entry.key)).map((entry) => [entry.key, plainValue(entry.value)]));
   const copyOf = modelValue(model, CONFLICT_COPY_OF_KEY);
+  // Two lists with two limits: at most 100 in the front matter and at most 1,000 in the body, all indexed.
+  const tags = [...frontTags, ...indexedBodyTags(bodyTags(read.body).tags).filter((tag) => !frontTags.some((front) => sameTag(front, tag)))];
   return {
     path: read.shownPath,
     title: read.title,
     titleIsSet: titleValue !== undefined && titleValue.kind === "string" && titleValue.value === read.title,
-    tags: normalizeTags([...frontTags, ...bodyTags(read.body).tags]),
+    tags,
     frontTags,
     properties,
     body: read.body,

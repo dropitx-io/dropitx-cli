@@ -1034,6 +1034,16 @@ describe("vault search", () => {
     expect(outLines(none.io)).toEqual([]);
   });
 
+  it("a note with 1,100 body tags is found by its 100th, 150th and 999th tag and not by its 1,000th: body tags are indexed up to 1,000", async () => {
+    await api.seal(VAULT_1, `---\npath: many.md\ndx-save-count: 1\n---\n${Array.from({ length: 1100 }, (_, i) => `#t${i}`).join(" ")}\n`, { id: itemId(5) });
+    for (const tag of ["t100", "t150", "t999"]) {
+      const found = await withKey(["search", "", "--tag", tag]);
+      expect([found.code, outLines(found.io)], tag).toEqual([0, ["many.md  many"]]);
+    }
+    const none = await withKey(["search", "", "--tag", "t1000"]);
+    expect([none.code, outLines(none.io)]).toEqual([0, []]);
+  });
+
   it("a --tag over 100 characters, or one that is not a valid tag, is a usage error said in short, and nothing is asked of the server", async () => {
     const before = api.state.log.length;
     for (const tag of ["t".repeat(101), "not a tag", "t".repeat(1024 * 1024)]) {

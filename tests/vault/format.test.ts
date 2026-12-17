@@ -374,6 +374,23 @@ describe("section 8: reading a note that breaks a rule", () => {
     expect(note.content).toBe(content);
   });
 
+  it("the two tag lists stay apart: at most 100 in the front matter and at most 1,000 in the body, all of them indexed", () => {
+    // 1,100 body tags: the first 1,000 are tags of the note (section 6); the rest stay text.
+    const body = `${Array.from({ length: 1100 }, (_, i) => `#t${i}`).join(" ")}\n`;
+    const many = parseNote(withFrontMatter("path: a.md\n", body), ID);
+    expect(many.tags).toHaveLength(1000);
+    expect([many.tags[0], many.tags[999]]).toEqual(["t0", "t999"]);
+    expect(many.tags).not.toContain("t1000");
+    // 100 tags in the front matter and 3 in the body: 103, the front matter's first, and a body tag that
+    // is one of them (after NFC and full case folding) is not listed twice.
+    const front = Array.from({ length: 100 }, (_, i) => `f${i}`);
+    const both = parseNote(withFrontMatter(`path: a.md\ntags: [${front.join(", ")}]\n`, "See #b1 and #b2.\n\n#B3, #b3 again, and #f0.\n"), ID);
+    expect(both.tags).toHaveLength(103);
+    expect(both.tags.slice(0, 100)).toEqual(front);
+    expect(both.tags.slice(100)).toEqual(["b1", "b2", "B3"]);
+    expect(both.frontTags).toEqual(front);
+  });
+
   it("dx- keys are kept apart from the user's properties, and are not properties", () => {
     const note = parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 2\n${CONFLICT_COPY_OF_KEY}: ${itemId(3)}\ndx-later: anything\nowner: Dana\n`), ID);
     expect(note.properties).toEqual({ owner: "Dana" });

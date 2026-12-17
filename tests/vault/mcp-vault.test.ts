@@ -225,6 +225,16 @@ describe("vault_read", () => {
     const absent = await call("vault_read", {});
     expect(absent.isError).toBe(true);
   });
+
+  it("tags is the front matter's list and then the body's: 103 for a note with 100 tags in the front matter and 3 in the body", async () => {
+    const front = Array.from({ length: 100 }, (_, i) => `f${i}`);
+    await api.seal(VAULT_1, `---\npath: both.md\ntags: [${front.join(", ")}]\ndx-save-count: 1\n---\nSee #b1 and #b2.\n\n#B3\n`, { id: itemId(9) });
+    expect(parsed(await call("vault_read", { path: "both.md" })).tags).toEqual([...front, "b1", "b2", "B3"]);
+    // And a search by the last of 1,000 body tags finds the note.
+    await api.seal(VAULT_1, `---\npath: many.md\ndx-save-count: 1\n---\n${Array.from({ length: 1100 }, (_, i) => `#t${i}`).join(" ")}\n`, { id: itemId(8) });
+    expect((parsed(await call("vault_search", { query: "", tag: "t999" })).results as { path: string }[]).map((found) => found.path)).toEqual(["many.md"]);
+    expect(parsed(await call("vault_search", { query: "", tag: "t1000" })).results).toEqual([]);
+  });
 });
 
 describe("vault_write", () => {
