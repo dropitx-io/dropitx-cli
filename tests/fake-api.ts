@@ -141,10 +141,12 @@ export interface FakeApi {
   addVault: (opts?: { id?: string; name?: string | null }) => Promise<FakeVault>;
   /** Stores a note sealed with the web app's own code, wrapped for the fake account. `metaName` defaults to the note's front matter path. */
   seal: (vaultId: string, content: string, opts?: { id?: string; metaName?: string }) => Promise<FakeVaultItem>;
+  /** Another device saved the note: a new container at the next revision. */
+  replace: (vaultId: string, id: string, content: string) => Promise<FakeVaultItem>;
   /** Another device deleted the item: the server now holds a tombstone. */
   tombstone: (vaultId: string, id: string) => void;
-  /** Answers one request first, when `override` returns a reply for it. */
-  setOverride: (override: (req: RecordedRequest) => StubReply | undefined) => void;
+  /** Answers one request first, when `override` returns a reply for it (at once, or later). */
+  setOverride: (override: (req: RecordedRequest) => StubReply | Promise<StubReply | undefined> | undefined) => void;
   close: () => Promise<void>;
 }
 
@@ -551,6 +553,9 @@ function wrapProblemOf(text: string | undefined): "invalid_length" | "non_canoni
   }
 }
 
+/** The container meta's name of a note the web would seal: its front matter path (docs/vault-item-format.md, section 3). */
+const metaNameOf = (content: string): string => /^path: (.+)$/m.exec(content)?.[1] ?? "note.md";
+
 /** Seals and wraps with the web app's own code, so the fake holds what a browser would send. */
 async function sealWithWeb(plaintext: Uint8Array, meta: { name: string; mime: string; kind: "text" | "binary" }, account: FakeAccount): Promise<{ container: Buffer; dekWrapped: string }> {
   const sealed = await web.encryptItem(plaintext, { v: 1, ...meta });
@@ -604,13 +609,13 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
     const now = new Date().toISOString();
     state.vaults.set(VAULT_1, { id: VAULT_1, name: null, nameDekWrapped: null, cursor: 0, createdAt: now, updatedAt: now, items: new Map() });
   }
-  let override: ((req: RecordedRequest) => StubReply | undefined) | null = null;
+  let override: ((req: RecordedRequest) => StubReply | Promise<StubReply | undefined> | undefined) | null = null;
   const item = (slug: string): FakeItem | undefined => state.items.get(slug);
 
   const stub = await startStub(async (req) => {
     state.seen.push(`${req.method} ${req.path}`);
     await logRequest(state, req);
-    const forced = override?.(req);
+    const forced = await override?.(req);
     if (forced) return forced;
     const method = req.method;
     const path = req.path;
@@ -827,7 +832,7 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
       const account = state.account;
       if (!account) throw new Error("a note is wrapped for the account key: start the fake with an account");
       const id = opts.id ?? itemId(vault.items.size + 1);
-      const metaName = opts.metaName ?? (/^path: (.+)$/m.exec(content)?.[1] ?? "note.md");
+      const metaName = opts.metaName ?? metaNameOf(content);
       const sealed = await sealWithWeb(utf8Encode(content), { name: metaName, mime: "text/markdown", kind: "text" }, account);
       const now = new Date().toISOString();
       vault.cursor += 1;
@@ -845,6 +850,22 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
         container: sealed.container,
       };
       vault.items.set(id, item);
+      return item;
+    },
+    replace: async (vaultId, id, content) => {
+      const vault = state.vaults.get(vaultId);
+      const item = vault?.items.get(id);
+      if (!vault || !item || item.deleted) throw new Error(`no live item ${id} in vault ${vaultId}`);
+      const account = state.account;
+      if (!account) throw new Error("a note is wrapped for the account key: start the fake with an account");
+      const sealed = await sealWithWeb(utf8Encode(content), { name: metaNameOf(content), mime: "text/markdown", kind: "text" }, account);
+      vault.cursor += 1;
+      item.revision += 1;
+      item.seq = vault.cursor;
+      item.sizeBytes = sealed.container.length;
+      item.dekWrapped = sealed.dekWrapped;
+      item.container = sealed.container;
+      item.updatedAt = vault.updatedAt = new Date().toISOString();
       return item;
     },
     tombstone: (vaultId, id) => {

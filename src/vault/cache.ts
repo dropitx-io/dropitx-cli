@@ -55,6 +55,18 @@ export interface VaultState {
 /** An item as the cache holds it: a live one in full, or a tombstone's record. */
 export type CachedItem = { kind: "live"; item: VaultItem } | { kind: "deleted"; id: string; revision: number; seq: number };
 
+/** The revision of a cached item: 0 when the cache holds none. */
+export function cachedRevision(item: CachedItem | null): number {
+  if (item === null) return 0;
+  return item.kind === "live" ? item.item.revision : item.revision;
+}
+
+/** The seq of a cached item: -1 when the cache holds none, lower than any the server gives. */
+export function cachedSeq(item: CachedItem | null): number {
+  if (item === null) return -1;
+  return item.kind === "live" ? item.item.seq : item.seq;
+}
+
 /** Where every vault's cache lives, under the home folder, resolved on every call (as config.ts resolves its file). */
 export function vaultsRoot(): string {
   return join(homedir(), ".dropitx", "vaults");
