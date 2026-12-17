@@ -514,10 +514,10 @@ type Attempt = Sent | { outcome: "limited"; seconds: number | null };
 const CHANGED_AGAIN = `The note changed again on the server while it was being put back; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`;
 /** Why a push stops when a note it was merging changed on the server once too often, or can no longer be merged. */
 const CHANGED_WHILE_MERGING = `The note changed again on the server while it was being merged; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`;
-/** Why a push stops when the server would not take the create of a conflict copy. */
-const COPY_KEPT = "The conflict copy was not saved: the server already holds another note under that item. It is kept on this machine and is not pushed again.";
+/** Why a push stops when the server would not take the create of a conflict copy. The copy is named, so the user finds it on this machine. */
+const COPY_KEPT = (path: string): string => `The conflict copy "${path}" was not saved: the server already holds another note under that item. It is kept on this machine and is not pushed again.`;
 /** Why a push stops at a conflict copy that cannot be synced: its container would be over the limit for one item (rule 5). */
-const TOO_LARGE_COPY = (size: number): string => `The conflict copy is too large to sync: once sealed it would be ${size} bytes, over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes for one item. It is kept on this machine and is not pushed.`;
+const TOO_LARGE_COPY = (size: number, path: string): string => `The conflict copy "${path}" is too large to sync: once sealed it would be ${size} bytes, over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes for one item. It is kept on this machine and is not pushed.`;
 
 /**
  * A failure of the network that stops a push, with the kept sentence at its end: what
@@ -823,7 +823,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       cache.saveState(state);
       if (tooLarge) {
         result.kept.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
-        failure = TOO_LARGE_COPY(size);
+        failure = TOO_LARGE_COPY(size, copy.path);
         break;
       }
       const created = await sendEntry(cache, copyEntry, wait);
@@ -848,7 +848,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         state = { ...cache.state(), outbox: withEntry(cache.state().outbox, { ...copyEntry, state: "kept" }) };
         cache.saveState(state);
         result.kept.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
-        failure = COPY_KEPT;
+        failure = COPY_KEPT(copy.path);
         break;
       }
       failure = created.message;

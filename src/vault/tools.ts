@@ -279,6 +279,9 @@ ${helpers.notice}
         device, merged is true. When pushed is false, error says
         why and holds a sentence: a conflict also has conflict true,
         conflict_copy_path (where this text is now) and current_revision (the server's);
+        a conflict copy the server did not take is a conflict too, with kept true: it
+        stays on this machine at conflict_copy_path and is never pushed (read it with
+        vault_read; to get it to the server, write it again under that path);
         a note the server refused is kept on this machine for \`dropitx vault push\`.
         Every result carries pushed_back: the versions this write pushed back over a
         refused one on the server (a list of {id, path, revision}), empty when there
@@ -349,6 +352,9 @@ ${helpers.notice}
         const { plan, baseRevision, pushed, now } = outcome;
         // What this call pushed back over a refused version is in the result, whatever else the write did.
         const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false, pushed_back: pushed.repaired };
+        // A conflict copy the server did not take is a conflict too: the text is on this machine at `conflict_copy_path`, and is never pushed.
+        const kept = pushed.kept[0];
+        if (kept !== undefined && pushed.failure !== undefined) return { ...facts, conflict: true, conflict_copy_path: kept.path, kept: true, error: pushed.failure };
         if (pushed.failure !== undefined) return { ...facts, error: pushed.failure };
         const copy = pushed.conflictCopies[0];
         if (copy) {

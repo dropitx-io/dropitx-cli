@@ -503,7 +503,7 @@ describe("what a tool changed in the vault", () => {
     expect([typeof asked.error, asked.pushed_back]).toEqual(["string", []]);
   });
 
-  it("a conflict copy the server would not take is kept as a note: vault_search lists it with its mark, and vault_read gives it", async () => {
+  it("a conflict copy the server would not take is kept as a note: the write's result names the copy and says it is kept, vault_search lists it with its mark, and vault_read gives it", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", "", 2), { saveCount: 2 });
     // Another device holds the item id the copy gets.
@@ -513,14 +513,20 @@ describe("what a tool changed in the vault", () => {
       return undefined;
     });
     const made = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
-    expect(made.pushed).toBe(false);
-    expect(String(made.error)).toContain("It is kept on this machine and is not pushed again.");
     api.setOverride(() => undefined);
-    const listed = (parsed(await call("vault_search", { query: "" })).results as { path: string; marked: boolean }[]).filter((found) => found.path.includes("conflict copy"));
-    expect(listed).toHaveLength(1);
-    expect(listed[0]!.marked).toBe(true);
-    const kept = parsed(await call("vault_read", { path: listed[0]!.path }));
+    // The result says it is a conflict, where the copy is, and that it is kept: the guide promises the first two.
+    const keptPath = made.conflict_copy_path as string;
+    expect(keptPath).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md$/);
+    expect(made).toEqual({ path: "a.md", item_id: itemId(1), revision: 1, pushed: false, conflict: true, conflict_copy_path: keptPath, kept: true, error: expect.stringContaining("It is kept on this machine and is not pushed again."), pushed_back: [] });
+    expect(String(made.error)).toContain(keptPath);
+    const listed = (parsed(await call("vault_search", { query: "" })).results as { path: string; marked: boolean }[]).filter((found) => found.path === keptPath).map((found) => [found.path, found.marked]);
+    expect(listed).toEqual([[keptPath, true]]);
+    const kept = parsed(await call("vault_read", { path: keptPath }));
     expect([kept.body, kept.revision, kept.conflict_copy_of, kept.marks, kept.pushed_back]).toEqual(["Edited here.", 0, itemId(1), ["kept-not-pushed"], []]);
+    // A later write never sends it: only that write's own note goes out.
+    const before = puts();
+    expect(parsed(await call("vault_write", { path: "b.md", body: "Another note." })).pushed).toBe(true);
+    expect(puts()).toBe(before + 1);
   });
 });
 

@@ -12,6 +12,7 @@ import { VaultCache } from "../../src/vault/cache.js";
 import { stageWrite } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
 import { closedPortUrl, type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
+import { atItemLimit } from "./fixtures.js";
 
 const env = useIsolatedHome();
 /** Root reads a file whatever its permissions: the test that makes a file unreadable means nothing there. */
@@ -334,7 +335,7 @@ describe("vault push", () => {
     });
     const first = await withKey(["push"]);
     expect(first.code).toBe(1);
-    expect(errors(first.io)).toEqual(["Error: The conflict copy was not saved: the server already holds another note under that item. It is kept on this machine and is not pushed again."]);
+    expect(errors(first.io)).toEqual([expect.stringMatching(/^Error: The conflict copy "a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md" was not saved: the server already holds another note under that item\. It is kept on this machine and is not pushed again\.$/)]);
     const status = await vault(["status"]);
     expect(status.out).toContain("Local changes: 0 waiting, 0 in conflict, 0 to restore, 1 kept, not pushed");
     // A later push sends nothing for it, and does not count it as waiting.
@@ -343,6 +344,24 @@ describe("vault push", () => {
     expect(outLines(later.io)).toEqual(["Nothing to push.", "Still waiting: 0."]);
     expect((await vault(["status"])).out).toContain("1 kept, not pushed");
   });
+
+  it("a conflict copy too large to sync is kept on this machine, and the sentence names it: the path it names is a note this machine can read", async () => {
+    const path = "ideas/plan.md";
+    await api.seal(VAULT_1, note(path, "First line.\nSecond line.\n"), { id: itemId(1) });
+    await vault(["pull"]);
+    // The local edit fills its container to the limit exactly. The copy adds a longer path, in the text and in the meta, and its own key: it is over.
+    await stageOffline(itemId(1), 1, atItemLimit(note(path, "Edited here.\nSecond line.\n", 2), path));
+    await api.replace(VAULT_1, itemId(1), note(path, "Edited elsewhere.\nSecond line.\n"));
+    const pushed = await withKey(["push"]);
+    expect(pushed.code).toBe(1);
+    const said = errors(pushed.io);
+    expect(said).toHaveLength(1);
+    const keptPath = /^Error: The conflict copy "(.+)" is too large to sync: once sealed it would be \d+ bytes, over the limit of 10485760 bytes for one item\. It is kept on this machine and is not pushed\.$/.exec(said[0]!)?.[1];
+    expect(keptPath).toMatch(/^ideas\/plan \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md$/);
+    const kept = await withKey(["get", keptPath!]);
+    expect([kept.code, kept.out.slice(0, kept.out.indexOf("---\n", 4) + 4)]).toEqual([0, `---\npath: ${keptPath}\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(1)}\n---\n`]);
+    expect(pushes()).toEqual([]);
+  }, 60_000);
 
   it("with nothing to push it says so and asks for no passphrase", async () => {
     const { code, out, io } = await vault(["push"]);
@@ -613,7 +632,7 @@ describe("vault status", () => {
       return undefined;
     });
     const pushed = await withKey(["push", VAULT_1]);
-    expect([pushed.code, errors(pushed.io)[0]]).toEqual([1, "Error: The conflict copy was not saved: the server already holds another note under that item. It is kept on this machine and is not pushed again."]);
+    expect([pushed.code, errors(pushed.io)[0]]).toEqual([1, expect.stringMatching(/^Error: The conflict copy "a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md" was not saved: the server already holds another note under that item\. It is kept on this machine and is not pushed again\.$/)]);
     const listed = outLines((await withKey(["search", ""])).io);
     expect(listed).toHaveLength(3);
     const keptLine = listed.find((line) => line.includes("conflict copy"))!;

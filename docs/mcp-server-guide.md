@@ -198,6 +198,7 @@ Four tools read and write notes of an encrypted vault. The notes are sealed and 
   - `restored_after_delete: true` when the note had been deleted on another device: this write put it back under its own id
   With `pushed: false`, `error` says why, and:
   - a conflict also has `conflict: true`, `conflict_copy_path` (where this text is now) and `current_revision` (the server's)
+  - a conflict copy the server did not take (another note is under that item, or the copy is too large to sync) is a conflict too, with `kept: true`: it stays on this machine at `conflict_copy_path` and is never pushed. Read it with `vault_read`; to get it to the server, write it again under that path
   - a write the server refused (storage full, a limit) is kept on this machine for `dropitx vault push`
 - **Conflict:** an `expected_revision` is always sent. When the note changed on the server since that revision, the two texts are merged line by line when they changed different lines. When they changed the same line, the server's note stays and this text is saved as a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`. Read the note again, merge the two, and write once more with the new revision.
 - **Use case:** Save an agent's notes where only the owner can read them
