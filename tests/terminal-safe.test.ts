@@ -40,6 +40,8 @@ afterEach(async () => {
 });
 
 const errorLines = (io: Awaited<ReturnType<typeof fakeIO>>) => io.stderr().split("\n").filter((l) => l.startsWith("Error: "));
+/** How many control characters (C0 without the tab, DEL, C1) a string holds: none of them shows in a diff, so they are counted. */
+const controlCharacters = (text: string) => Array.from(text).filter((ch) => CONTROL.test(ch)).length;
 
 describe("terminalSafe", () => {
   it("removes C0 controls except the tab, DEL and C1, and nothing else", () => {
@@ -68,6 +70,23 @@ describe("what the clients read", () => {
     expect(await errorDetail(new Response(JSON.stringify({ detail: HOSTILE })))).toBe(CLEAN);
     expect(await errorDetail(new Response(HOSTILE))).toBe(CLEAN);
     expect(await errorDetail(new Response("\u0007\u001b\u0000\u009b"))).toBe("Unknown error");
+  });
+
+  it("errorDetail cleans an object detail too: DEL and the C1 controls inside it do not pass; C0 stays the text JSON.stringify makes, and a normal one reads as before", async () => {
+    // FastAPI's 422: a list of {loc, msg, type}. JSON.stringify writes C0 controls as text, but DEL and C1 as they are.
+    const fastapi = [{ loc: ["body", "x"], msg: "bad input \u009b2J\u0085\u009b31mC1-red\u009b0m", type: "value_error" }];
+    const cleaned = await errorDetail(new Response(JSON.stringify({ detail: fastapi })));
+    expect(controlCharacters(cleaned)).toBe(0);
+    expect(cleaned).toBe('[{"loc":["body","x"],"msg":"bad input 2J31mC1-red0m","type":"value_error"}]');
+    expect(await errorDetail(new Response(JSON.stringify({ detail: { code: "bad_container", msg: "broken\u0085 \u007fend" } })))).toBe(
+      '{"code":"bad_container","msg":"broken end"}',
+    );
+    // A C0 control is already text inside an object detail: the backslash spelling, six characters, no control byte.
+    const c0 = await errorDetail(new Response(JSON.stringify({ detail: { code: "x", msg: "a\u001b]0;title\u0007b" } })));
+    expect(controlCharacters(c0)).toBe(0);
+    expect(c0).toBe('{"code":"x","msg":"a\\u001b]0;title\\u0007b"}');
+    const normal = [{ loc: ["body", "x"], msg: "bad input", type: "value_error" }];
+    expect(await errorDetail(new Response(JSON.stringify({ detail: normal })))).toBe('[{"loc":["body","x"],"msg":"bad input","type":"value_error"}]');
   });
 
   it("the account key record keeps its key derivation as it was sent, and shows a clean date", async () => {
@@ -233,6 +252,29 @@ describe("what the CLI prints", () => {
     const object = await fakeIO();
     expect(await run(["upload", path(), "--encrypt"], object)).toBe(1);
     expect(errorLines(object)).toEqual([`Error: API error (400): ${CLEAN}`]);
+  });
+
+  it("an error whose detail is an object comes without control characters, on a v1 route and on an encrypted route; a normal one prints as before", async () => {
+    const fastapi = [{ loc: ["body", "x"], msg: "bad input \u009b2J\u0085\u009b31mC1-red\u009b0m", type: "value_error" }];
+    api.setOverride((req) => (req.path === "/api/shares/abc/comments" ? { status: 422, json: { detail: fastapi } } : undefined));
+    const listed = await fakeIO();
+    expect(await run(["comments", "list", "abc"], listed)).toBe(1);
+    expect(controlCharacters(errorLines(listed).join("\n"))).toBe(0);
+    expect(errorLines(listed)).toEqual([`Error: API error (422): [{"loc":["body","x"],"msg":"bad input 2J31mC1-red0m","type":"value_error"}]`]);
+
+    // The passphrase in the environment is read once, so each upload sets it again.
+    api.setOverride((req) => (req.path === "/api/encrypted" ? { status: 500, json: { detail: { code: "server_error", msg: "broken\u0085\u009b[31m" } } } : undefined));
+    process.env.DROPITX_PASSPHRASE = PASSPHRASE;
+    const uploaded = await fakeIO();
+    expect(await run(["upload", path(), "--encrypt"], uploaded)).toBe(1);
+    expect(controlCharacters(errorLines(uploaded).join("\n"))).toBe(0);
+    expect(errorLines(uploaded)).toEqual([`Error: API error (500): {"code":"server_error","msg":"broken[31m"}`]);
+
+    api.setOverride((req) => (req.path === "/api/encrypted" ? { status: 500, json: { detail: { code: "server_error", msg: "broken" } } } : undefined));
+    process.env.DROPITX_PASSPHRASE = PASSPHRASE;
+    const normal = await fakeIO();
+    expect(await run(["upload", path(), "--encrypt"], normal)).toBe(1);
+    expect(errorLines(normal)).toEqual([`Error: API error (500): {"code":"server_error","msg":"broken"}`]);
   });
 
   it("the reason phrase of a failed plain upload is shown without the sequence", async () => {

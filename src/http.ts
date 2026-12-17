@@ -79,7 +79,8 @@ export async function errorDetail(resp: Response, maxBytes = Number.POSITIVE_INF
     const body: unknown = JSON.parse(text);
     if (body && typeof body === "object" && !Array.isArray(body) && "detail" in body) {
       const detail = (body as { detail: unknown }).detail;
-      return typeof detail === "string" ? terminalSafe(detail) : JSON.stringify(detail);
+      // An object detail is shown as JSON. JSON.stringify writes C0 controls as text, but DEL and C1 as they are.
+      return typeof detail === "string" ? terminalSafe(detail) : terminalSafe(JSON.stringify(detail));
     }
   } catch {
     // not JSON — fall through to the raw text
