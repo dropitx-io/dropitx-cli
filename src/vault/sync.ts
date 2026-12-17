@@ -368,26 +368,40 @@ export interface VerifyResult {
 /** What the check decided on one item. */
 type Verdict = { kind: "nothing" } | { kind: "accepted" } | { kind: "aside" } | { kind: "ignored" } | { kind: "unanswered" } | { kind: "pushing"; path: string };
 
+/** How many items the check accepts before it saves the state. */
+const STATE_SAVE_EVERY = 100;
+
 /**
- * The check on one item, with the key (the format document, section 9). Nothing to do for
- * an item the cache does not hold live, or that is the version already accepted. A version
- * is taken when it opens as a note, its save count has the document's form, and the count
- * is over the highest one synced for the item, or equals it in the very container that has
- * it. It then becomes the accepted version. Otherwise it is refused. A version of this
- * machine's own for the item is the accepted one, or an edit of it waiting in the outbox:
- * that goes back over the refused one, once per refused container. An item whose last
- * synced state is a tombstone has its copy in the trash and is never pushed over: the
- * refused version is ignored. With neither, the refused version is kept aside.
+ * The check on one item, with the key (the format document, section 9). `state` is the
+ * state as the caller holds it for its pass, and this function is the only one that
+ * changes it there: nothing to do for an item the cache does not hold live, or that is the
+ * version already accepted. A version is taken when it opens as a note, its save count has
+ * the document's form, and the count is over the highest one synced for the item, or equals
+ * it in the very container that has it. It then becomes the accepted version; its count is
+ * in `state`, for the caller to save. Otherwise it is refused. A version of this machine's
+ * own for the item is the accepted one, or an edit of it waiting in the outbox: that goes
+ * back over the refused one, once per refused container, and the entry that goes out is
+ * saved before this returns. An item whose last synced state is a tombstone has its copy in
+ * the trash and is never pushed over: the refused version is ignored. With neither, the
+ * refused version is kept aside.
  */
-async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string, now: () => Date): Promise<Verdict> {
+async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string, now: () => Date, state: VaultState): Promise<Verdict> {
   const held = cache.item(id);
   if (held?.kind !== "live") return { kind: "nothing" };
   const item = held.item;
   const accepted = cache.accepted(id);
+  // A run that stopped between two saves of the check leaves an accepted file without its count. The accepted
+  // version carries that count: it is read again and saved at once, so the highest count seen is never lost.
+  if (accepted !== null && state.counts[id] === undefined) {
+    const recovered = (await readStoredItem(accepted, account))?.saveCount ?? null;
+    if (recovered !== null) {
+      state.counts = { ...state.counts, [id]: recovered };
+      cache.saveState(state);
+    }
+  }
   // An item handed back at a revision this machine already synced is not a change.
   if (accepted !== null && accepted.revision === item.revision) return { kind: "nothing" };
   if (accepted === null && cache.refused(id)?.blob === item.blob) return { kind: "aside" };
-  const state = cache.state();
   const highest = state.counts[id] ?? 0;
   const hash = containerSha256(item);
   // An edit of the item that waits in the outbox is a version of this machine's own too: it is not dropped.
@@ -403,8 +417,8 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     cache.removeRefused(id);
     cache.removeTrash(id);
     // An entry that waited to push this machine's version back is no longer the check's: the server's version is good now.
-    const outbox = state.outbox.map((entry) => (entry.id === id && entry.answers !== undefined ? withoutAnswers({ ...entry, state: "conflict" }) : entry));
-    cache.saveState({ ...state, counts: { ...state.counts, [id]: count }, outbox });
+    state.counts = { ...state.counts, [id]: count };
+    state.outbox = state.outbox.map((entry) => (entry.id === id && entry.answers !== undefined ? withoutAnswers({ ...entry, state: "conflict" }) : entry));
     return { kind: "accepted" };
   }
 
@@ -436,7 +450,9 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     if (error instanceof NoteTooLargeError) return { kind: "unanswered" };
     throw error;
   }
-  cache.saveState({ ...cache.state(), outbox: withEntry(cache.state().outbox, entry) });
+  // The entry is on disk before the push sends it: saved with everything the pass holds.
+  state.outbox = withEntry(state.outbox, entry);
+  cache.saveState(state);
   return { kind: "pushing", path: ours.path };
 }
 
@@ -449,20 +465,38 @@ function withoutAnswers(entry: PendingChange): PendingChange {
 /**
  * The check on everything the cache holds, with the key: what a command runs after a pull,
  * under the lock of the vault's folder. It stages the push-backs and says which; sending
- * them is the push's part.
+ * them is the push's part. The state is read once and saved at most once per
+ * STATE_SAVE_EVERY accepted items, and once at the end of the pass. A run that stops
+ * between two saves loses nothing: an accepted file without its count is looked at again.
  */
 export async function verifyUnlocked(cache: VaultCache, account: UnlockedAccount, opts: SyncClock = {}): Promise<VerifyResult> {
   const now = opts.now ?? (() => new Date());
   const result: VerifyResult = { refused: [], aside: [], staged: [], unanswered: [], ignored: [] };
+  const state = cache.state();
+  /** Accepted items whose count is not saved yet. */
+  let unsaved = 0;
+  const save = (): void => {
+    if (unsaved === 0) return;
+    cache.saveState(state);
+    unsaved = 0;
+  };
   for (const id of cache.itemIds()) {
-    const verdict = await checkItem(cache, account, id, now);
-    if (verdict.kind === "nothing" || verdict.kind === "accepted") continue;
+    const verdict = await checkItem(cache, account, id, now, state);
+    if (verdict.kind === "nothing") continue;
+    if (verdict.kind === "accepted") {
+      unsaved += 1;
+      if (unsaved >= STATE_SAVE_EVERY) save();
+      continue;
+    }
+    // A push-back saved the whole state as it staged its entry, counts accepted in this pass included.
+    if (verdict.kind === "pushing") unsaved = 0;
     result.refused.push(id);
     if (verdict.kind === "aside") result.aside.push(id);
     else if (verdict.kind === "unanswered") result.unanswered.push(id);
     else if (verdict.kind === "ignored") result.ignored.push(id);
     else result.staged.push({ id, path: verdict.path });
   }
+  save();
   return result;
 }
 
@@ -715,7 +749,10 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           cache.saveItem(answered.current);
           if (answered.current.deleted) onTombstone(cache, entry.id, answered.current.updated_at);
           else {
-            const verdict = await checkItem(cache, await key(), entry.id, now);
+            // One item, checked on the state as it is on disk now; an accepted version's count is saved with it.
+            const held = cache.state();
+            const verdict = await checkItem(cache, await key(), entry.id, now, held);
+            if (verdict.kind === "accepted") cache.saveState(held);
             if (verdict.kind === "pushing") {
               paths.set(entry.id, verdict.path);
               stagedHere.add(entry.id);

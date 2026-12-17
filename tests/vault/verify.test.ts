@@ -496,3 +496,47 @@ describe("where the check runs", () => {
     }
   });
 });
+
+describe("a run that stopped between two saves of the check", () => {
+  /** What such a run leaves: the accepted files are there, and the state has lost the counts of some of them. */
+  const loseCounts = (cache: VaultCache, ...ids: string[]): void => {
+    const held = cache.state();
+    cache.saveState({ ...held, counts: Object.fromEntries(Object.entries(held.counts).filter(([id]) => !ids.includes(id))) });
+  };
+
+  it("an accepted file without its count in the state is checked again: the count is back, and nothing else happens", async () => {
+    await start();
+    try {
+      for (const n of [1, 2, 3]) await api.seal(VAULT_1, note(`${n}.md`, `Note ${n}.`, 5), { id: itemId(n) });
+      const { cache } = await opened();
+      expect(state(cache).counts).toEqual({ [itemId(1)]: 5, [itemId(2)]: 5, [itemId(3)]: 5 });
+      loseCounts(cache, itemId(2), itemId(3));
+      expect(Object.keys(cache.state().counts)).toEqual([itemId(1)]);
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(state(cache).counts).toEqual({ [itemId(1)]: 5, [itemId(2)]: 5, [itemId(3)]: 5 });
+      expect(pushes()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("after such a stop, an older version the server hands back at a new revision is refused: the accepted version still counts as the highest seen", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "Third.", 3), { id: itemId(1) });
+      const { cache } = await opened();
+      loseCounts(cache, itemId(1));
+      await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+      await pullUnlocked(cache);
+      const found = await verifyUnlocked(cache, account);
+      expect(found).toMatchObject({ refused: [itemId(1)], staged: [{ id: itemId(1), path: "a.md" }] });
+      // Ours is still the note, and the push-back that waits carries a count one over the highest seen.
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Third.\n");
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", save_count: 4 })]);
+      expect(state(cache).counts).toEqual({ [itemId(1)]: 3 });
+      expect(pushes()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+});
