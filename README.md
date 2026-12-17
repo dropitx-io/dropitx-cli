@@ -127,7 +127,7 @@ Any MCP client that launches stdio servers works:
 }
 ```
 
-See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the fourteen tools: the ten page and comment tools, and `vault_search`, `vault_read`, `vault_write` and `vault_backlinks` for encrypted notes.
+See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the fourteen tools: the ten page and comment tools, and `vault_search`, `vault_read`, `vault_write` and `vault_backlinks` for encrypted notes. There is no tool for the trash.
 
 ### Encrypt before uploading
 
@@ -260,6 +260,8 @@ Usage: dropitx vault list
        dropitx vault get [vault] <path>
        dropitx vault search [vault] <query> [--tag <tag>] [--limit <n>]
        dropitx vault backlinks [vault] <path>
+       dropitx vault trash [vault]
+       dropitx vault restore <vault> <id>
 ```
 
 An encrypted vault holds notes: Markdown with a YAML front matter, sealed on your machine with your account key before anything is sent. The server stores ciphertext only: it never sees a path, a title, a tag or the text. It needs an API key and an account key (`dropitx key init`). `<vault>` is a vault's id or its exact name; leave it out when the account has one vault.
@@ -272,13 +274,17 @@ dropitx vault search "storage limits"      # title, path, tags and body
 dropitx vault search "" --tag work         # every note with a tag
 dropitx vault backlinks ideas/plan.md      # the notes that link to it
 dropitx vault status                       # cursor, notes, waiting writes, storage
+dropitx vault trash                        # deleted notes, kept for 30 days
+dropitx vault restore <vault id> <item id> # brings one of them back
 ```
 
-- **The note.** The file is the whole note text, as `get` prints it: a front matter with `path`, and `title`, `tags` and your own keys when you want them. A file without front matter gets its `path`. A file whose front matter names another path is refused. Every save writes `dx-save-count`. A path is relative, uses `/`, ends in `.md`, and follows the DropItX web app's vault item format (`docs/vault-item-format.md` in its repository), so a note reads the same there.
-- **Nothing is lost.** A save is sealed and staged on this machine first, then sent with the revision it is based on. When the note changed on the server in the meantime, the server's note stays and your text becomes a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`. Run `dropitx vault pull` before the first `put` on a machine, so it knows the note's revision.
+- **The note.** The file is the whole note text, as `get` prints it: a front matter with `path`, and `title`, `tags` and your own keys when you want them. A file without front matter gets its `path`. A file whose front matter names another path is refused. Every save writes `dx-save-count`, one over the highest count this machine has seen for the note. A path is relative, uses `/`, ends in `.md`, and follows the DropItX web app's vault item format (`docs/vault-item-format.md` in its repository), so a note reads the same there.
+- **Nothing is lost.** A save is sealed and staged on this machine first, then sent with the revision it is based on. When the note changed on the server in the meantime, the two texts are merged line by line if they changed different lines, and both changes become one note. When they changed the same line, the server's note stays and your text becomes a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`. An edit of a note that was deleted on another device puts the note back. Run `dropitx vault pull` before the first `put` on a machine, so it knows the note's revision.
+- **What the server answers is checked.** Each version the server hands back is opened with your key before it is shown or searched. Its `dx-save-count` must be there, must not be lower than the highest count this machine has seen for the note, and must not equal it in another container. A version that fails is refused. When this machine has a version of its own, that one is saved again over it and the command says so: `The server had an older version of ideas/plan.md; your version was saved again as revision 12.` When it has none, the version is kept aside, shown under `Unsorted/<item id>.md`, and nothing is sent. `dropitx vault status` says how many notes have a bad or older version on the server. A pull needs no key, so the check runs in the next command that has one.
+- **The trash.** The last version of a deleted note is kept for 30 days, as ciphertext. `dropitx vault trash` lists the notes in the trash, and `dropitx vault restore <vault> <id>` brings one back as a new version of the same note. When the note changed on the server after its delete, it is not brought back and stays in the trash.
 - **When the server refuses a write** (storage full, an item or a limit, too many writes in a minute), the note stays on this machine and `dropitx vault push` sends it later. The message says so, with the numbers.
-- **The passphrase** comes as for every encrypted command: `--key-stdin`, `DROPITX_PASSPHRASE`, or the hidden prompt. A command asks for it only when a step needs it. `pull` and `status` never ask.
-- **On this machine** the cache is `~/.dropitx/vaults/<vault id>/`: ciphertext only, one file per item named by its item id. Search and backlinks run over the notes decrypted in memory; nothing decrypted is written to disk.
+- **The passphrase** comes as for every encrypted command: `--key-stdin`, `DROPITX_PASSPHRASE`, or the hidden prompt. A command asks for it only when a step needs it. `pull`, `status` and `trash` never ask. With a passphrase given to `pull` or `push` without a prompt, what the server answered is checked at once.
+- **On this machine** the cache is `~/.dropitx/vaults/<vault id>/`, ciphertext only: `items/` holds what the server answered last, `accepted/` the versions that passed the check (the only ones shown and searched), `refused/` the versions kept aside, `trash/` the deleted notes, and `state.json` the cursor and the writes waiting to be sent. Search and backlinks run over the notes decrypted in memory; nothing decrypted is written to disk.
 
 #### Links and tags the CLI reads differently from the web app
 

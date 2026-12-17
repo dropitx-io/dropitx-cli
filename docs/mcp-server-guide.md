@@ -166,7 +166,7 @@ If you installed with `npm install -g dropitx`:
 
 ### Vault tools
 
-Four tools read and write notes of an encrypted vault. The notes are sealed and opened on the machine that runs the server, with the account key; the server stores ciphertext only. It needs an account key (`dropitx key init`) and the account passphrase, as the encrypted pages do (see [Encrypted pages](#encrypted-pages)). The search index lives in memory and is never written to disk.
+Four tools read and write notes of an encrypted vault. The notes are sealed and opened on the machine that runs the server, with the account key; the server stores ciphertext only. It needs an account key (`dropitx key init`) and the account passphrase, as the encrypted pages do (see [Encrypted pages](#encrypted-pages)). The search index lives in memory and is never written to disk. Each version the server hands back is opened and checked before a tool shows it, so a server that repeats an old version of a note cannot pass it for the current one; a note the server has a bad version of is saved again from this machine's copy. The trash of deleted notes has no tool: it is `dropitx vault trash` and `dropitx vault restore` on the command line.
 
 **`vault_search`** - Find text in the notes of a vault
 - **Parameters:**
@@ -193,10 +193,13 @@ Four tools read and write notes of an encrypted vault. The notes are sealed and 
   - `tags` (optional): A list of at most 100 tags. Omitted, the note keeps its own
   - `properties` (optional): An object of other front matter keys (at most 64 KiB as YAML). It cannot hold `path`, `title`, `tags` or a key that starts with `dx-`. Omitted, the note keeps its own
   - `expected_revision` (optional): The revision this write is based on, as `vault_read` answered it. Omitted, the revision of the note on this machine is sent
-- **Returns:** `{path, item_id, revision, pushed}`. With `pushed: false`, `error` says why, and:
+- **Returns:** `{path, item_id, revision, pushed}`. With `pushed: true`:
+  - `merged: true` when the note had changed on another device on other lines: both changes are now one note, at `revision`
+  - `restored_after_delete: true` when the note had been deleted on another device: this write put it back under its own id
+  With `pushed: false`, `error` says why, and:
   - a conflict also has `conflict: true`, `conflict_copy_path` (where this text is now) and `current_revision` (the server's)
   - a write the server refused (storage full, a limit) is kept on this machine for `dropitx vault push`
-- **Conflict:** an `expected_revision` is always sent. When the note changed on the server since that revision, the server's note stays and this text is saved as a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`. Read the note again, merge the two, and write once more with the new revision.
+- **Conflict:** an `expected_revision` is always sent. When the note changed on the server since that revision, the two texts are merged line by line when they changed different lines. When they changed the same line, the server's note stays and this text is saved as a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`. Read the note again, merge the two, and write once more with the new revision.
 - **Use case:** Save an agent's notes where only the owner can read them
 - **Note:** A path cannot be both a file and a folder: `a.md` and `a.md/b.md` cannot both be notes.
 

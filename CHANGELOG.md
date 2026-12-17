@@ -12,33 +12,57 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Encrypted vaults: notes sealed on your machine with your account key and synced with the
   server's vault routes. The server stores ciphertext only: it never sees a path, a title,
   a tag, the text or a vault's name.
-- `dropitx vault list|create|pull|push|status|put|get|search|backlinks`. `put` saves a note
-  from a file (or stdin) and `get` prints it as it is stored; `search` finds text in the
-  title, the path, the tags and the body; `backlinks` lists the notes that link to one.
-  `<vault>` is a vault's id or its exact name, and is left out when the account has one.
-- Conflict copies. A save is sealed and staged on the machine first, then sent with the
-  revision it is based on. A write based on an old revision never overwrites the server's
-  note: the local text becomes a conflict copy, `plan (conflict copy 2026-12-17 143005 UTC).md`.
-  When the two texts are the same, nothing is copied.
+- `dropitx vault list|create|pull|push|status|put|get|search|backlinks|trash|restore`. `put`
+  saves a note from a file (or stdin) and `get` prints it as it is stored; `search` finds
+  text in the title, the path, the tags and the body; `backlinks` lists the notes that link
+  to one; `trash` lists the deleted notes, whose last version is kept for 30 days; `restore
+  <vault> <id>` brings one of them back as a new version of the same note. `<vault>` is a
+  vault's id or its exact name, and is left out when the account has one.
+- Merges and conflict copies. A save is sealed and staged on the machine first, then sent
+  with the revision it is based on. A write based on an old revision never overwrites the
+  server's note: when the two changed different lines, they are merged line by line into
+  one note; when they changed the same line, the local text becomes a conflict copy,
+  `plan (conflict copy 2026-12-17 143005 UTC).md`. When the two texts are the same, nothing
+  is copied.
+- An edit of a note that was deleted on another device puts the note back under its own id,
+  instead of becoming a conflict copy.
+- The save count. Every version carries `dx-save-count`, one over the highest count the
+  machine has seen for the note. What the server answers is opened and checked before it
+  is shown or searched: a version whose count is missing, has another form, fell behind, or
+  equals the highest count in another container is refused. With a version of its own for
+  the note, the CLI saves that one again over it and says so; with none, it keeps the
+  refused version aside under `Unsorted/<item id>.md` and sends nothing.
+- The item format follows the web app's third draft, checked against the web app's own test
+  vectors (`tests/vault/web-vectors.json`, copied unchanged). Links and tags are found line
+  by line, not with a Markdown parser: the README lists where that reads differently from
+  the web app, and `tests/vault/link-differences.test.ts` pins each case.
 - MCP server: `vault_search`, `vault_read`, `vault_write` and `vault_backlinks`.
-  `vault_write` always sends an `expected_revision` and names the conflict copy it made.
+  `vault_write` always sends an `expected_revision` and names the conflict copy it made. It
+  answers `merged: true` when it merged a change made on another device, and
+  `restored_after_delete: true` when it put a deleted note back. There is no tool for the
+  trash.
 - `src/vault/format.ts`, the web app's vault item format in one module, with a generated
-  table for full Unicode case folding (`src/vault/casefold.generated.ts`) and the `yaml`
-  package for the front matter.
+  table for full Unicode case folding (`src/vault/casefold.generated.ts`), the `yaml`
+  package for the front matter, and `mergeNotes`, the line merge of two edits.
 
 ### Security
 
-- The vault cache in `~/.dropitx/vaults/` holds ciphertext only, one file per item named by
-  its item id; new files are 0600 and new folders 0700, and every write goes through a
-  temp file and a rename. Two tests search every byte of it, and every part of every
+- The vault cache in `~/.dropitx/vaults/` holds ciphertext only: `items/` (what the server
+  answered last), `accepted/` (the versions that passed the check), `refused/` and `trash/`,
+  one file per item named by its item id, and `state.json`; new files are 0600 and new
+  folders 0700, and every write goes through a temp file and a rename. Two tests search every byte of it, and every part of every
   request the API receives, for note text, the vault name and the passphrase.
-- The account passphrase is asked for only when a step needs it. `vault pull` and
-  `vault status` never ask; `vault list` and `vault status` read vault names and note
-  paths only when the passphrase is given with `--key-stdin` or `DROPITX_PASSPHRASE`.
+- The account passphrase is asked for only when a step needs it. `vault pull`, `vault
+  status` and `vault trash` never ask; `vault list`, `vault status` and `vault trash` read
+  vault names and note paths only when the passphrase is given with `--key-stdin` or
+  `DROPITX_PASSPHRASE`.
+- A version the server answers is not shown, searched or merged until the key has checked
+  its save count, so a server that repeats an old version, or loses one, cannot pass it for
+  the note. A refused version of a deleted note is ignored: nothing is ever sent over it.
 - One process syncs a vault at a time: a lock file made with `O_EXCL` names its owner, a
   dead owner's lock is taken over, and the lock is released after a failure too.
-- A path, title, tag or line that `vault search`, `backlinks`, `list`, `pull` and `push`
-  print goes through `terminalSafe`, and a zero-width or bidirectional character in it is
+- A path, title, tag or line that `vault search`, `backlinks`, `list`, `pull`, `push`,
+  `trash` and `restore` print goes through `terminalSafe`, and a zero-width or bidirectional character in it is
   shown as a visible escape.
 - A front matter with a key twice, a tag outside the YAML core schema, an anchor, an alias,
   a value more than 32 levels deep, or a block over 64 KiB is not read, and none of it
