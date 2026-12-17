@@ -40,7 +40,7 @@ import type { CliIO } from "../program.js";
 import { terminalSafe } from "../terminal.js";
 import { VaultCache } from "./cache.js";
 import { createVault, getAccount, listVaults } from "./client.js";
-import { isItemId, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, vaultNameProblem, visibleEscapes } from "./format.js";
+import { isItemId, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, tagFilterProblem, vaultNameProblem, visibleEscapes } from "./format.js";
 import { buildIndex, type NoteRecord, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
@@ -454,7 +454,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     .usage("[vault] <query>")
     .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
     .argument("[query]", "The text to find, or \"\" to list every note")
-    .option("--tag <tag>", "Only the notes with this tag, or one nested under it")
+    .option("--tag <tag>", "Only the notes with this tag, or one nested under it (a valid tag: at most 100 characters)")
     .addOption(new Option("--limit <n>", "At most this many notes").argParser(count))
     .option("--key-stdin", KEY_STDIN)
     .action(async (vaultArg: string | undefined, queryArg: string | undefined, flags: KeyFlags & { tag?: string; limit?: number }) => {
@@ -462,6 +462,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       const wanted = vaultOf([vaultArg, queryArg], "Usage: dropitx vault search [vault] <query>");
       const query = wanted === undefined ? vaultArg : queryArg;
       if (query === undefined) return ctx.failUsage("Error: search needs the query (an empty one lists every note).", "Usage: dropitx vault search [vault] <query>");
+      // A tag filter is a tag: at most 100 code points. A longer one is refused before it reaches the notes' tags, and it is not echoed.
+      if (flags.tag !== undefined) {
+        const problem = tagFilterProblem(flags.tag);
+        if (problem !== null) return ctx.failUsage(`Error: ${problem}`, "Usage: dropitx vault search [vault] <query>");
+      }
       await withKey(flags, async (key) => {
         const target = await resolveVault(wanted, key);
         const account = await key.get();

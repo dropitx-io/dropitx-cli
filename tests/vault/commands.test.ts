@@ -807,6 +807,18 @@ describe("vault search", () => {
     expect(outLines(none.io)).toEqual([]);
   });
 
+  it("a --tag over 100 characters, or one that is not a valid tag, is a usage error said in short, and nothing is asked of the server", async () => {
+    const before = api.state.log.length;
+    for (const tag of ["t".repeat(101), "not a tag", "t".repeat(1024 * 1024)]) {
+      const { code, err } = await withKey(["search", "", "--tag", tag]);
+      expect(code, tag.slice(0, 12)).toBe(2);
+      // The argument is not echoed: a long one would flood the terminal.
+      expect(err.length, tag.slice(0, 12)).toBeLessThan(500);
+      expect(err, tag.slice(0, 12)).toMatch(/Error: (A tag is at most 100 characters \([0-9]+\)\.|That is not a valid tag\.)\nUsage: dropitx vault search \[vault\] <query>\n$/);
+    }
+    expect(api.state.log.length).toBe(before);
+  });
+
   it("when the pull fails on the network it searches the local copy and says so on stderr", async () => {
     api.setOverride((req) => (req.path.endsWith("/changes") ? { status: 0, drop: true } : undefined));
     const offline = await withKey(["search", "risk"]);

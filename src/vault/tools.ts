@@ -19,7 +19,7 @@ import { z } from "zod";
 import { type UnlockedAccount } from "../account-key.js";
 import { utf8Encode } from "../crypto/index.js";
 import { VaultCache } from "./cache.js";
-import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, PROPERTY_KEY_MAX_CODE_POINTS, serializeNote, titleProblem } from "./format.js";
+import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, PROPERTY_KEY_MAX_CODE_POINTS, serializeNote, tagFilterProblem, titleProblem } from "./format.js";
 import { type NoteRecord, type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, VaultChoiceError, findVaultId, openVault, planSave } from "./service.js";
@@ -154,7 +154,8 @@ export function registerVaultTools(server: McpServer, options: VaultToolOptions)
         vault: Optional vault id or exact name. Left out when the account has one vault.
         query: Text to find, case-insensitively, in the title, the path, the tags and
             the body (at most 1,024 characters). An empty query lists every note.
-        tag: Only the notes with this tag, or one nested under it.
+        tag: Only the notes with this tag, or one nested under it (a valid tag:
+            at most 100 characters).
         limit: At most this many notes (1 to 100, default 20).
 
     Returns:
@@ -172,6 +173,9 @@ ${helpers.notice}
       helpers.json("vault_search", async () => {
         limited("vault", a.vault, TEXT_MAX);
         limited("query", a.query, TEXT_MAX);
+        // A tag filter is a tag: at most 100 code points. A longer one is refused before it reaches the notes' tags.
+        const refused = a.tag === undefined ? null : tagFilterProblem(a.tag);
+        if (refused !== null) throw new Error(refused);
         const vault = await which(a.vault);
         if ("ask" in vault) return vault.ask;
         const { index, syncError: sync } = await opened(vault.vaultId);

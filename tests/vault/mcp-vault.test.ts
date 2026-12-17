@@ -161,6 +161,31 @@ describe("vault_search", () => {
     }
   });
 
+  it("a tag filter over 100 characters, or one that is not a valid tag, is refused at once, before any request: a long one never reaches the notes' tags", async () => {
+    // Notes with tags: a filter that is not refused is folded against each of their tags.
+    for (const n of [1, 2, 3]) await call("vault_write", { path: `notes/${n}.md`, body: "Body.", tags: ["work", "project/alpha", "idea"] });
+    const before = api.state.log.length;
+    const started = performance.now();
+    const huge = await call("vault_search", { query: "", tag: "t".repeat(1024 * 1024) });
+    const elapsedMs = performance.now() - started;
+    expect(huge.isError).toBe(true);
+    // The filter is not echoed: a long one would flood the answer.
+    expect(text(huge)).toBe("Error executing tool vault_search: A tag is at most 100 characters (1048576).");
+    for (const [tag, sentence] of [
+      ["t".repeat(101), "A tag is at most 100 characters (101)."],
+      ["not a tag", "That is not a valid tag."],
+      ["2026", "That is not a valid tag."],
+      ["/lead", "That is not a valid tag."],
+      ["trail/", "That is not a valid tag."],
+      ["a//b", "That is not a valid tag."],
+    ] as const) {
+      const result = await call("vault_search", { query: "", tag });
+      expect(text(result), tag).toBe(`Error executing tool vault_search: ${sentence}`);
+    }
+    expect(api.state.log.length).toBe(before);
+    expect(elapsedMs, `${elapsedMs.toFixed(0)} ms`).toBeLessThan(2000);
+  });
+
   it("when the pull fails on the network it answers from the local copy and says so in sync_error", async () => {
     await call("vault_search", { query: "" });
     api.setOverride((request) => (request.path.endsWith("/changes") ? { status: 0, drop: true } : undefined));

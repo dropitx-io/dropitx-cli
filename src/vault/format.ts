@@ -381,6 +381,19 @@ export function isTag(tag: string): boolean {
   return isValidTag(tag).valid;
 }
 
+/**
+ * Why a string cannot be a search's tag filter, in a sentence, or null when it can be one:
+ * it is a valid tag, so at most 100 code points (document, section 6). The length comes
+ * first, so a long filter is refused before it is compared with the tag of any note, and
+ * it is never echoed.
+ */
+export function tagFilterProblem(filter: string): string | null {
+  const tag = filter.normalize("NFC");
+  const count = codePointCount(tag);
+  if (count > MAX_TAG_CODE_POINTS) return `A tag is at most ${MAX_TAG_CODE_POINTS} characters (${count}).`;
+  return isValidTag(tag).valid ? null : "That is not a valid tag.";
+}
+
 const sameTag = (left: string, right: string): boolean => pathKey(left) === pathKey(right);
 
 /** The most code points a property key may have (document, section 6: "A key is at most 200 code points"). */
