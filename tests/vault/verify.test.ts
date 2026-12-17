@@ -10,7 +10,7 @@ import { b64urlDecode, utf8Decode } from "../../src/crypto/index.js";
 import { CONTAINERS_KEPT, containerSha256, VaultCache, type VaultState, withContainer } from "../../src/vault/cache.js";
 import { buildIndex } from "../../src/vault/index.js";
 import { openVault } from "../../src/vault/service.js";
-import { openEntry, pullUnlocked, pushPulled, pushUnlocked, stageWrite, verifyUnlocked, type PushDependencies, type VerifyResult } from "../../src/vault/sync.js";
+import { openEntry, pullVault, pullUnlocked, pushPulled, pushUnlocked, stageWrite, verifyUnlocked, type PushDependencies, type VerifyResult } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 import { atItemLimit } from "./fixtures.js";
@@ -81,15 +81,37 @@ describe("what the check accepts", () => {
     }
   });
 
-  it("the same container handed back at another revision is the version already synced: it is accepted, and the count does not move", async () => {
+  it("the same container handed back at another revision is a replay: it is not a change, the note is marked, and the revision is remembered", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First.", 3), { id: itemId(1) });
+      const { cache } = await opened();
+      const first = hashOfServer(itemId(1));
+      api.handBack(VAULT_1, itemId(1));
+      await pullUnlocked(cache);
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      // The accepted version is the same container, at the revision the server reports now: the next push uses it without a 409.
+      expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2, blob: serverItem(itemId(1)).container!.toString("base64") });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: [first] }, marks: { [itemId(1)]: ["replayed-version"] }, outbox: [] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "First.\n", revision: 2, marks: ["replayed-version"] });
+      expect(pushes()).toEqual([]);
+      // The next edit goes out on that revision.
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 2, content: note("a.md", "Second.", 4) });
+      expect((await pushPulled(cache, deps(), [itemId(1)])).pushed).toEqual([{ id: itemId(1), revision: 3 }]);
+      expect(pushes()).toEqual(["2"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("the same container handed back at another revision is a replay: the note keeps its count", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First.", 3), { id: itemId(1) });
       const { cache } = await opened();
       api.handBack(VAULT_1, itemId(1));
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
-      expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
+      await verifyUnlocked(cache, account);
       expect(state(cache).counts).toEqual({ [itemId(1)]: 3 });
     } finally {
       await stop();
@@ -150,6 +172,103 @@ describe("what the state remembers of an item", () => {
   });
 });
 
+describe("a replay", () => {
+  /** An old container of the item, one this device synced and that is no longer the accepted one. */
+  async function syncedThenMovedOn(): Promise<{ cache: VaultCache; old: { container: Uint8Array; dekWrapped: string } }> {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    const { cache } = await opened();
+    const old = serverVersion(itemId(1));
+    await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Second.", 2) });
+    await pushPulled(cache, deps(), [itemId(1)]);
+    return { cache, old };
+  }
+
+  it("an old container the device synced, handed back at a new revision: nothing changes, the note is marked, nothing is sent, and the next push uses that revision", async () => {
+    await start();
+    try {
+      const { cache, old } = await syncedThenMovedOn();
+      const accepted = cache.accepted(itemId(1));
+      api.handBack(VAULT_1, itemId(1), old);
+      await pullUnlocked(cache);
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      // Ours is still the note: the old text was never shown, and nothing went back over it.
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", revision: 3, marks: ["replayed-version"] });
+      expect(cache.accepted(itemId(1))).toMatchObject({ blob: accepted!.blob, revision: 3 });
+      expect(pushes()).toEqual(["1"]);
+      expect(cache.state().containers[itemId(1)]).toHaveLength(2);
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 3, content: note("a.md", "Third.", 3) });
+      expect((await pushPulled(cache, deps(), [itemId(1)])).pushed).toEqual([{ id: itemId(1), revision: 4 }]);
+      expect(pushes()).toEqual(["1", "3"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("with an edit of ours waiting: the entry takes the replay's revision as its base and is sent on it, as the edit it is, with no merge and no 409", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Second.", 2) });
+      // The server hands the version the edit started from back at a new revision.
+      api.handBack(VAULT_1, itemId(1));
+      const pulled = await pullVault(VAULT_1, me, { keyAtHand: async () => account, now: () => NOW });
+      // The pull alone, which has no key, saw the revision move and called it a conflict; the check knew the container.
+      expect(pulled.conflicts).toBe(1);
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "pending", base_revision: 2 })]);
+      const pushed = await pushPulled(cache, deps(), [itemId(1)]);
+      expect([pushed.pushed, pushed.merged, pushed.conflictCopies]).toEqual([[{ id: itemId(1), revision: 3 }], [], []]);
+      expect(pushes()).toEqual(["2"]);
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version"] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("an edit made over a delete, and the server makes the item live with the container this device had: that is no change, the edit is still sent on that revision, and the note is back with it", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      const before = serverVersion(itemId(1));
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Second.", 2) });
+      // Deleted on another device: the edit puts the note back.
+      api.tombstone(VAULT_1, itemId(1));
+      await pullUnlocked(cache);
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore" })]);
+      // Then the server brings the item back with the container this device had before the delete.
+      api.handBack(VAULT_1, itemId(1), before);
+      const pulled = await pullVault(VAULT_1, me, { keyAtHand: async () => account, now: () => NOW });
+      expect(pulled.conflicts).toBe(1);
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 3 })]);
+      const pushed = await pushPulled(cache, deps(), [itemId(1)]);
+      expect([pushed.pushed, pushed.restored, pushed.conflictCopies, pushed.merged]).toEqual([[{ id: itemId(1), revision: 4 }], [{ id: itemId(1), revision: 4 }], [], []]);
+      expect(pushes()).toEqual(["3"]);
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version"] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("met in a 409 body while an edit of ours is sent: the entry takes the replay's revision and is sent again on it, at once", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Second.", 2) });
+      // No pull in between: the push learns of the new revision from the 409 answer.
+      api.handBack(VAULT_1, itemId(1));
+      const pushed = await pushPulled(cache, deps(), [itemId(1)]);
+      expect([pushed.pushed, pushed.merged, pushed.conflictCopies, pushed.failure]).toEqual([[{ id: itemId(1), revision: 3 }], [], [], undefined]);
+      // The edit goes out as it was, on the replay's revision: its own count, and no 409 for the push to stop at.
+      expect(pushes()).toEqual(["1", "2"]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Second.", 2));
+    } finally {
+      await stop();
+    }
+  });
+});
+
 describe("what the check refuses", () => {
   /** The server hands item 1 back its next version in a container sealed elsewhere, with a meta that is not a note's (section 3); the item it was sealed for is gone. */
   const foreignVersion = async (meta: { mime?: string; kind?: "text" | "binary" }): Promise<void> => {
@@ -159,13 +278,14 @@ describe("what the check refuses", () => {
   };
 
   /** Each makes the server hold a refused version of item 1, whose accepted version here is revision 2 with count 2. */
-  const refused: [string, () => Promise<unknown>][] = [
-    ["a lower count", () => api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 })],
-    ["a missing count", () => api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null })],
-    ["a count in another form", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null })],
-    ["a count over the largest one", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 9007199254740992\n---\nToo large.\n", { saveCount: null })],
-    ["the same count with another text", () => api.replace(VAULT_1, itemId(1), note("a.md", "Another text.", 2), { saveCount: 2 })],
-    ["the same count with the same text in another container", () => api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 })],
+  /** Each row: what makes the server hold a refused version of item 1, whose accepted version here is revision 2 with count 2, and how that container is met when the server hands it back after it was answered: one that cannot be read was answered and gets nothing; a valid one is in the list of the id, so it is a replay. */
+  const refused: [string, () => Promise<unknown>, "unanswered" | "replayed"][] = [
+    ["a lower count", () => api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 }), "replayed"],
+    ["a missing count", () => api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null }), "unanswered"],
+    ["a count in another form", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null }), "unanswered"],
+    ["a count over the largest one", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 9007199254740992\n---\nToo large.\n", { saveCount: null }), "unanswered"],
+    ["the same count with another text", () => api.replace(VAULT_1, itemId(1), note("a.md", "Another text.", 2), { saveCount: 2 }), "replayed"],
+    ["the same count with the same text in another container", () => api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 }), "replayed"],
     [
       "a version that does not open",
       async () => {
@@ -174,14 +294,15 @@ describe("what the check refuses", () => {
         bytes[bytes.length - 1] ^= 0xff;
         serverItem(itemId(1)).container = bytes;
       },
+      "unanswered",
     ],
     // Rule 4 looks at all three keys of the meta (section 3): a text container of another mime is not a note either.
-    ["a version whose meta has the mime text/plain", () => foreignVersion({ mime: "text/plain" })],
-    ["a version whose meta has the mime application/json", () => foreignVersion({ mime: "application/json" })],
-    ["a version whose kind is binary", () => foreignVersion({ mime: "application/octet-stream", kind: "binary" })],
+    ["a version whose meta has the mime text/plain", () => foreignVersion({ mime: "text/plain" }), "unanswered"],
+    ["a version whose meta has the mime application/json", () => foreignVersion({ mime: "application/json" }), "unanswered"],
+    ["a version whose kind is binary", () => foreignVersion({ mime: "application/octet-stream", kind: "binary" }), "unanswered"],
   ];
 
-  it.each(refused)("%s: refused, our version stays, and it is pushed back once with the next count", async (_name, makeBad) => {
+  it.each(refused)("%s: refused, our version stays, and it is pushed back once with the next count", async (_name, makeBad, metAgain) => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
@@ -213,14 +334,16 @@ describe("what the check refuses", () => {
       expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", revision: badRevision + 1 });
 
-      // The server hands the same refused container back once more: it was answered, so nothing is sent again.
+      // The server hands the same container back once more: it was answered, so nothing is sent again. One that cannot be read is met as answered; a valid one is in the list of the id, so it is a replay.
       api.handBack(VAULT_1, itemId(1), bad);
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
+      const again = await verifyUnlocked(cache, account);
+      if (metAgain === "unanswered") expect(again).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
+      else expect(again).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toHaveLength(2);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n" });
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: metAgain === "unanswered" ? ["refused-version"] : ["refused-version", "replayed-version"] }, outbox: [] });
     } finally {
       await stop();
     }

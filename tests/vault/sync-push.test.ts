@@ -944,6 +944,8 @@ describe("the merge before a conflict copy", () => {
         ...local.state(),
         cursor: api.state.vaults.get(VAULT_1)!.cursor,
         counts: { [itemId(1)]: 2 },
+        // A machine that never got the answer does not remember the copy's container either.
+        containers: Object.fromEntries(Object.entries(local.state().containers).filter(([id]) => id !== copyId)),
         outbox: [{ id: copyId, base_revision: 0, dek_wrapped: onServer.dekWrapped!, blob: onServer.container!.toString("base64"), sealed_at: NOW.toISOString(), state: "pending", save_count: 1 }],
       });
       // The create is a 409 that carries the item, and it holds the same text: nothing is copied again.

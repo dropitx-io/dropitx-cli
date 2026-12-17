@@ -374,7 +374,7 @@ export interface VerifyResult {
 }
 
 /** What the check decided on one item. */
-type Verdict = { kind: "nothing" } | { kind: "accepted" } | { kind: "aside" } | { kind: "ignored" } | { kind: "unanswered" } | { kind: "pushing"; path: string };
+type Verdict = { kind: "nothing" } | { kind: "accepted" } | { kind: "replayed" } | { kind: "aside" } | { kind: "ignored" } | { kind: "unanswered" } | { kind: "pushing"; path: string };
 
 /** How many items the check accepts before it saves the state. */
 const STATE_SAVE_EVERY = 100;
@@ -419,7 +419,10 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
 
   const note = await readStoredItem(item, account);
   const count = note?.saveCount ?? null;
-  const takes = count !== null && hash !== null && (count > highest || (count === highest && accepted !== null && containerSha256(accepted) === hash));
+  const known = hash !== null && (state.containers[id] ?? []).includes(hash);
+  // A replay comes before anything else that can be done with a version that can be read (section 9).
+  if (note !== null && count !== null && known) return replay(cache, id, item, state);
+  const takes = count !== null && hash !== null && count > highest;
   if (takes) {
     cache.saveAccepted(item);
     cache.removeRefused(id);
@@ -432,7 +435,7 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
   }
 
   // A refused container this machine answered already gets nothing (section 9).
-  if (own && hash !== null && (state.containers[id] ?? []).includes(hash)) return { kind: "unanswered" };
+  if (own && known) return { kind: "unanswered" };
 
   if (!own) {
     // An item whose last synced state is a tombstone is never pushed over by this rule: the trash copy stays.
@@ -474,6 +477,41 @@ function withMark(marks: readonly Mark[] | undefined, mark: Mark): Mark[] {
   return marks?.includes(mark) === true ? [...marks] : [...(marks ?? []), mark];
 }
 
+/**
+ * A replay (format document, section 9): a container this machine already synced, handed
+ * back at another revision. It gets nothing: it is never shown and never merged. The
+ * revision is remembered, so that this machine's next push for the id uses it: the accepted
+ * version, which is that text or a later one, takes that revision, and an entry of the
+ * outbox takes it as its base and keeps its state. The pull has no key, so it called an
+ * entry of the id a conflict as soon as the revision moved. When the server holds no change
+ * the entry has not seen, it is what it was: an edit again when the accepted version is the
+ * one the edit started from, and an edit over a delete when the note is in the trash.
+ */
+function replay(cache: VaultCache, id: string, item: VaultItem, state: VaultState): Verdict {
+  const accepted = cache.accepted(id);
+  if (accepted !== null && accepted.revision !== item.revision) cache.saveAccepted({ ...accepted, revision: item.revision, seq: item.seq, updated_at: item.updated_at });
+  state.marks = { ...state.marks, [id]: withMark(state.marks[id], "replayed-version") };
+  state.outbox = state.outbox.map((entry) => {
+    if (entry.id !== id || entry.state === "kept") return entry;
+    const again = conflictUndone(entry, accepted, cache.trash(id) !== null);
+    return { ...entry, base_revision: item.revision, ...(again === null ? {} : { state: again }) };
+  });
+  cache.saveState(state);
+  return { kind: "replayed" };
+}
+
+/**
+ * What an entry the pull called a conflict is again, now that the server holds a replay
+ * and so no change the entry has not seen: null when it stays a conflict. With no accepted
+ * version and the note in the trash, it was an edit over a delete. With an accepted version
+ * that is the one the edit started from, it was an edit.
+ */
+function conflictUndone(entry: PendingChange, accepted: VaultItem | null, trashed: boolean): PendingChange["state"] | null {
+  if (entry.state !== "conflict") return null;
+  if (accepted === null) return trashed ? "restore" : null;
+  return entry.base_blob !== undefined && accepted.blob === entry.base_blob ? "pending" : null;
+}
+
 /** An entry without the refused containers it answered. */
 function withoutAnswers(entry: PendingChange): PendingChange {
   const { answers: _answered, ...rest } = entry;
@@ -500,7 +538,8 @@ export async function verifyUnlocked(cache: VaultCache, account: UnlockedAccount
   };
   for (const id of cache.itemIds()) {
     const verdict = await checkItem(cache, account, id, now, state);
-    if (verdict.kind === "nothing") continue;
+    // A replay saved what it had to the state itself.
+    if (verdict.kind === "nothing" || verdict.kind === "replayed") continue;
     if (verdict.kind === "accepted") {
       unsaved += 1;
       if (unsaved >= STATE_SAVE_EVERY) save();
@@ -783,6 +822,16 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         }
         const marked = markedFromCache(cache, entry);
         entry = marked.entry;
+        // The check met a replay and gave the entry the revision the server reports: the entry goes out again on it, at most RESTORE_SENDS times.
+        if (entry.state === "pending" && entry.base_revision !== sentBase && entry.base_revision === cachedRevision(cache.item(entry.id))) {
+          if (sends < RESTORE_SENDS) {
+            state = { ...state, outbox: withEntry(state.outbox, entry) };
+            cache.saveState(state);
+            continue;
+          }
+          failure = CHANGED_AGAIN;
+          break settle;
+        }
         if (entry.state === "restore" && entry.base_revision !== sentBase) {
           if (sends < RESTORE_SENDS) {
             state = { ...state, outbox: withEntry(state.outbox, entry) };
