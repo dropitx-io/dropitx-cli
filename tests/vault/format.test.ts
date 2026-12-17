@@ -241,10 +241,11 @@ describe("section 4: reading the note text", () => {
     expect(note.properties).toEqual({ yes: "yes", num: 3, ratio: 1.5, on: true, off: false, none: null, date: "2026-12-17", list: [1, "two"], nested: { a: 1 } });
   });
 
-  it("the front matter is over 65,536 bytes: the body only, under Unsorted", () => {
+  it("the front matter is over 65,536 bytes: its end line is outside them, so there is no block and the whole text is the body, under Unsorted", () => {
     const big = `long: "${"x".repeat(70_000)}"\n`;
-    const note = parseNote(withFrontMatter(`path: a.md\n${big}`, "Body.\n"), ID);
-    expect(note).toMatchObject({ path: `Unsorted/${ID}.md`, title: ID, body: "Body.\n", unsorted: true, tags: [], properties: {}, saveCount: null });
+    const content = withFrontMatter(`path: a.md\n${big}`, "Body.\n");
+    const note = parseNote(content, ID);
+    expect(note).toMatchObject({ path: `Unsorted/${ID}.md`, title: ID, body: content, unsorted: true, tags: [], properties: {}, saveCount: null, problems: ["front-matter-unreadable"], marked: true });
   });
 });
 
@@ -260,8 +261,9 @@ describe("section 8: reading a note that breaks a rule", () => {
     unsorted("", "");
   });
 
-  it("a byte order mark before the front matter means there is none", () => {
-    unsorted(`\uFEFF${withFrontMatter("path: a.md\n", "Body.\n")}`, `\uFEFF${withFrontMatter("path: a.md\n", "Body.\n")}`);
+  it("a byte order mark at the start is removed before the block is looked for, so the front matter after it is read", () => {
+    const content = withFrontMatter("path: a.md\ndx-save-count: 1\n", "Body.\n");
+    expect(parseNote(`\uFEFF${content}`, ID)).toMatchObject({ path: "a.md", title: "a", body: "Body.\n", content, unsorted: false, saveCount: 1, problems: [] });
   });
 
   it("the front matter is not a YAML mapping: the body only", () => {
@@ -328,9 +330,15 @@ describe("section 8: reading a note that breaks a rule", () => {
   });
 
   it("dx-save-count missing or not a whole number of 1 or more: the note opens without one", () => {
-    for (const count of ["", `${SAVE_COUNT_KEY}: 0\n`, `${SAVE_COUNT_KEY}: -1\n`, `${SAVE_COUNT_KEY}: 1.5\n`, `${SAVE_COUNT_KEY}: "4"\n`, `${SAVE_COUNT_KEY}: four\n`]) {
+    for (const count of ["", `${SAVE_COUNT_KEY}: 0\n`, `${SAVE_COUNT_KEY}: -1\n`, `${SAVE_COUNT_KEY}: 1.5\n`, `${SAVE_COUNT_KEY}: 04\n`, `${SAVE_COUNT_KEY}: 1_000\n`, `${SAVE_COUNT_KEY}: 1e3\n`, `${SAVE_COUNT_KEY}: four\n`]) {
       expect(parseNote(withFrontMatter(`path: a.md\n${count}`), ID).saveCount, count).toBeNull();
+      expect(parseNote(withFrontMatter(`path: a.md\n${count}`), ID).problems, count).toContain("save-count-invalid");
     }
+    // Over the largest count a version may carry.
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 9007199254740992\n`), ID).saveCount).toBeNull();
+    // A quoted "4" reads as 4, as in the web app: its library looks at the scalar's text, quotes or not. The
+    // document does not say which it is; the two clients agree, and change together.
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: "4"\n`), ID)).toMatchObject({ saveCount: 4, problems: [] });
     expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 12\n${CONFLICT_COPY_OF_KEY}: ${itemId(9)}\n`), ID)).toMatchObject({ saveCount: 12, conflictCopyOf: itemId(9) });
   });
 
@@ -483,13 +491,13 @@ describe("section 9: the name of a conflict copy", () => {
     expect(copy.content.split("\n").slice(0, 7)).toEqual(["---", `path: ${copy.path}`, "title: Alpha plan (conflict copy)", "tags: [work, project/alpha]", "dx-save-count: 1", `dx-conflict-copy-of: ${ID}`, "owner: Dana"]);
   });
 
-  it("when that path is taken, add ` 2`, ` 3` and so on after UTC", () => {
+  it("when that path is taken, add ` 2`, ` 3` and so on after UTC, inside the brackets", () => {
     const note = parseNote(DOC_NOTE, ID);
-    const taken = new Set(["projects/alpha/plan (conflict copy 2026-12-17 143005 UTC).md", "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 2.md"]);
-    expect(conflictCopy(note, ID, NOW, (path) => taken.has(path)).path).toBe("projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 3.md");
+    const taken = new Set(["projects/alpha/plan (conflict copy 2026-12-17 143005 UTC).md", "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC 2).md"]);
+    expect(conflictCopy(note, ID, NOW, (path) => taken.has(path)).path).toBe("projects/alpha/plan (conflict copy 2026-12-17 143005 UTC 3).md");
     // The same path after NFC and full case folding is taken too.
     expect(conflictCopy(note, ID, NOW, (path) => path.toUpperCase() === taken.values().next().value!.toUpperCase()).path).toBe(
-      "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 2.md",
+      "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC 2).md",
     );
   });
 
@@ -633,7 +641,8 @@ describe("section 7: links and backlinks", () => {
   it.each([
     ["[[plan]]", "plan"],
     ["[[projects/alpha/plan]]", "projects/alpha/plan"],
-    ["[[projects/alpha/plan.md]]", "projects/alpha/plan.md"],
+    // One trailing .md is removed from the target.
+    ["[[projects/alpha/plan.md]]", "projects/alpha/plan"],
     ["[[plan|the plan]]", "plan"],
     ["[[plan#Monday]]", "plan"],
     ["[[plan#^abc123]]", "plan"],
@@ -644,19 +653,19 @@ describe("section 7: links and backlinks", () => {
     expect(linksIn(written).map((link) => link.target)).toContain(target);
   });
 
-  it("gives the line of each link, and the whitespace at a target's ends is removed", () => {
+  it("gives each link its line, its label, its part and whether it is an embed, and the whitespace at a target's ends is removed", () => {
     expect(linksIn("first\nsee [[a|one]] and [[ b#h ]]\n![[c]]\n")).toEqual([
-      { target: "a", line: 2 },
-      { target: "b", line: 2 },
-      { target: "c", line: 3 },
+      { target: "a", label: "one", part: null, embed: false, line: 2 },
+      { target: "b", label: null, part: "h ", embed: false, line: 2 },
+      { target: "c", label: null, part: null, embed: true, line: 3 },
     ]);
   });
 
   it("[[ inside a code block or an inline code span is not a link, a \\ right before it turns the link off, and a Markdown link stays text", () => {
     const body = ["```", "[[fenced]]", "```", "`[[inline]]` [[real]]", "\\[[off]]", "[[unclosed", "[text](plan.md)", "~~~", "[[tilded]]", "~~~", "x `a [[b]] c` [[last]]"].join("\n");
     expect(linksIn(body)).toEqual([
-      { target: "real", line: 4 },
-      { target: "last", line: 11 },
+      { target: "real", label: null, part: null, embed: false, line: 4 },
+      { target: "last", label: null, part: null, embed: false, line: 11 },
     ]);
   });
 

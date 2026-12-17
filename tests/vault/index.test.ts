@@ -257,10 +257,10 @@ describe("backlinks", () => {
       const index = await indexed();
       expect(index.backlinks("dup.md")).toEqual([]);
       expect(index.noteAt("dup.md")!.id).toBe(itemId(2));
-      // A link by full path is ambiguous too.
+      // A link by full path is ambiguous too. (The target is shown without its one trailing .md.)
       expect(index.linksOf(itemId(3)).map((link) => [link.target, link.to])).toEqual([
         ["dup", null],
-        ["dup.md", null],
+        ["dup", null],
       ]);
     } finally {
       await stop();

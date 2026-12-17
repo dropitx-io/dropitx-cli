@@ -402,8 +402,8 @@ describe("the conflict path", () => {
       await stageWrite(local, account, { id: itemId(1), baseRevision: 2, content: note("a/plan.md", "edited again") });
       await api.replace(VAULT_1, itemId(1), note("a/plan.md", "fourth one"));
       const again = await pushUnlocked(local, deps());
-      // The first copy is live now, so the second copy of the same note in the same second takes ` 2`.
-      expect(again.conflictCopies.map((copy) => copy.path)).toEqual([`a/plan (conflict copy ${STAMP}) 2.md`]);
+      // The first copy is live now, so the second copy of the same note in the same second takes ` 2` after UTC.
+      expect(again.conflictCopies.map((copy) => copy.path)).toEqual([`a/plan (conflict copy ${STAMP} 2).md`]);
     } finally {
       await stop();
     }
