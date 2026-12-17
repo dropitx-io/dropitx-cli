@@ -431,14 +431,14 @@ describe("vault push", () => {
 const pushes = (): string[] => api.state.log.filter((request) => request.method === "PUT").map((request) => request.parts.find((part) => part.name === "expected_revision")?.value ?? "");
 
 describe("vault status", () => {
-  it("counts the notes with a bad or older version on the server, says how many were pushed back, lists the ones kept aside, and says each push-back", async () => {
+  it("counts the notes with a bad version on the server, says how many were pushed back, lists the ones kept aside, and says each push-back", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await api.seal(VAULT_1, "---\npath: b.md\n---\nNo count.\n", { id: itemId(2), saveCount: null });
     await vault(["pull"]);
     // With the key, the check accepts a.md and keeps the count-less b.md aside.
     const first = await withKey(["status"]);
     expect(first.code).toBe(0);
-    expect(outLines(first.io)).toContain("1 note has a bad or older version on the server; none pushed back.");
+    expect(outLines(first.io)).toContain("1 note has a bad version on the server; none pushed back.");
     expect(outLines(first.io)).toContain(`Kept aside, with no version of this machine to put back: ${itemId(2)}`);
     expect(pushes()).toEqual([]);
 
@@ -448,14 +448,14 @@ describe("vault status", () => {
     const second = await withKey(["status"]);
     expect(second.code).toBe(0);
     const lines = outLines(second.io);
-    expect(lines).toContain("2 notes have a bad or older version on the server; 1 pushed back.");
+    expect(lines).toContain("2 notes have a bad version on the server; 1 pushed back.");
     expect(lines).toContain(`Kept aside, with no version of this machine to put back: ${itemId(2)}`);
     expect(lines).toContain("The server had an older version of a.md; your version was saved again as revision 3.");
     expect(pushes()).toEqual(["2"]);
 
     // Without a passphrase, the same is read from disk, and nothing is sent.
     const third = await vault(["status"]);
-    expect(outLines(third.io)).toContain("2 notes have a bad or older version on the server; 1 pushed back.");
+    expect(outLines(third.io)).toContain("2 notes have a bad version on the server; 1 pushed back.");
     expect(pushes()).toEqual(["2"]);
   });
 
@@ -920,7 +920,7 @@ describe("vault trash", () => {
     await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 1), { saveCount: 1 });
     await vault(["pull"]);
     const { out } = await withKey(["status"]);
-    expect(out).toContain("1 note has a bad or older version on the server; none pushed back.");
+    expect(out).toContain("1 note has a bad version on the server; none pushed back.");
     expect(pushes()).toEqual([]);
     expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
   });

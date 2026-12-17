@@ -34,9 +34,9 @@
 import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
-import { CacheError, type CachedItem, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type VaultState } from "./cache.js";
+import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type VaultState, withContainer } from "./cache.js";
 import { KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
-import { ITEM_MAX_CONTAINER_BYTES, conflictCopy, containerBytes, mergeNotes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
+import { ITEM_MAX_CONTAINER_BYTES, type Mark, conflictCopy, containerBytes, mergeNotes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
 import { buildIndex, readStoredItem } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 
@@ -116,7 +116,8 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
     if (page.has_more && page.cursor <= since) {
       throw new VaultClientError(`The server says there are more changes but its cursor does not move (after ${since} it answers ${page.cursor}). The pull stopped after that page. Run \`dropitx vault pull\` again.`, "bad_answer");
     }
-    state = { ...state, cursor: page.cursor, pulled_at: now().toISOString() };
+    // The state is read again: a tombstone of the page remembered the container this machine had before the delete.
+    state = { ...cache.state(), cursor: page.cursor, pulled_at: now().toISOString() };
     cache.saveState(state);
     result.cursor = page.cursor;
     if (!page.has_more) break;
@@ -162,11 +163,17 @@ const TRASH_MS = TRASH_DAYS * 24 * 60 * 60 * 1000;
 /**
  * What a tombstone leaves of an item: the last version this machine synced goes to the
  * trash, with the tombstone's time, and nothing of the item is a live note. A version kept
- * aside goes too: the server dropped the item.
+ * aside goes too: the server dropped the item. The container this machine had is remembered
+ * for the id: handed back by the server, it is a replay and never brings the note back by
+ * itself (section 9).
  */
 function onTombstone(cache: VaultCache, id: string, deletedAt: string): void {
   const accepted = cache.accepted(id);
-  if (accepted !== null) cache.saveTrash({ item: accepted, deletedAt });
+  if (accepted !== null) {
+    cache.saveTrash({ item: accepted, deletedAt });
+    const state = cache.state();
+    cache.saveState({ ...state, containers: { ...state.containers, [id]: withContainer(state.containers[id], containerSha256(accepted) ?? "") } });
+  }
   cache.removeAccepted(id);
   cache.removeRefused(id);
 }
@@ -392,11 +399,12 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
   const item = held.item;
   const accepted = cache.accepted(id);
   // A run that stopped between two saves of the check leaves an accepted file without its count. The accepted
-  // version carries that count: it is read again and saved at once, so the highest count seen is never lost.
+  // version carries the count and the container: both are read again and saved at once, so nothing seen is lost.
   if (accepted !== null && state.counts[id] === undefined) {
     const recovered = (await readStoredItem(accepted, account))?.saveCount ?? null;
     if (recovered !== null) {
       state.counts = { ...state.counts, [id]: recovered };
+      state.containers = { ...state.containers, [id]: withContainer(state.containers[id], containerSha256(accepted) ?? "") };
       cache.saveState(state);
     }
   }
@@ -408,7 +416,6 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
   // An edit of the item that waits in the outbox is a version of this machine's own too: it is not dropped.
   const waiting = state.outbox.find((entry) => entry.id === id && entry.answers === undefined && (entry.state === "restore" || entry.base_revision > 0));
   const own = accepted !== null || waiting !== undefined;
-  if (own && hash !== null && (state.repaired[id] ?? []).includes(hash)) return { kind: "unanswered" };
 
   const note = await readStoredItem(item, account);
   const count = note?.saveCount ?? null;
@@ -419,9 +426,13 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     cache.removeTrash(id);
     // An entry that waited to push this machine's version back is no longer the check's: the server's version is good now.
     state.counts = { ...state.counts, [id]: count };
+    state.containers = { ...state.containers, [id]: withContainer(state.containers[id], hash) };
     state.outbox = state.outbox.map((entry) => (entry.id === id && entry.answers !== undefined ? withoutAnswers({ ...entry, state: "conflict" }) : entry));
     return { kind: "accepted" };
   }
+
+  // A refused container this machine answered already gets nothing (section 9).
+  if (own && hash !== null && (state.containers[id] ?? []).includes(hash)) return { kind: "unanswered" };
 
   if (!own) {
     // An item whose last synced state is a tombstone is never pushed over by this rule: the trash copy stays.
@@ -451,10 +462,16 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     if (error instanceof NoteTooLargeError) return { kind: "unanswered" };
     throw error;
   }
-  // The entry is on disk before the push sends it: saved with everything the pass holds.
+  // The entry is on disk before the push sends it: saved with everything the pass holds, and the note is marked from now on.
   state.outbox = withEntry(state.outbox, entry);
+  state.marks = { ...state.marks, [id]: withMark(state.marks[id], "refused-version") };
   cache.saveState(state);
   return { kind: "pushing", path: ours.path };
+}
+
+/** A list of marks with `mark` in it, once. */
+function withMark(marks: readonly Mark[] | undefined, mark: Mark): Mark[] {
+  return marks?.includes(mark) === true ? [...marks] : [...(marks ?? []), mark];
 }
 
 /** An entry without the refused containers it answered. */
@@ -595,8 +612,9 @@ async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds
 
 /**
  * The server took an entry: the item it holds is now the accepted version, the count of
- * that version is one this machine synced, and the refused containers the entry answered
- * are recorded. Returns the state without the entry.
+ * that version is one this machine synced, and the container this machine pushed and the
+ * refused containers the entry answered are remembered for the id. Returns the state
+ * without the entry.
  */
 function recordTaken(cache: VaultCache, entry: PendingChange, meta: VaultItemMeta): VaultState {
   const item: VaultItem = { ...meta, deleted: false, dek_wrapped: entry.dek_wrapped, blob: entry.blob };
@@ -608,8 +626,9 @@ function recordTaken(cache: VaultCache, entry: PendingChange, meta: VaultItemMet
   const state = cache.state();
   const counts = { ...state.counts };
   if (entry.save_count !== null && entry.save_count > (counts[entry.id] ?? 0)) counts[entry.id] = entry.save_count;
-  const repaired = entry.answers?.length ? { ...state.repaired, [entry.id]: [...new Set([...(state.repaired[entry.id] ?? []), ...entry.answers])] } : state.repaired;
-  const next = { ...state, counts, repaired, outbox: withoutEntry(state.outbox, entry.id) };
+  // The refused containers the entry answered come first: this machine met them before it pushed the answer.
+  const containers = { ...state.containers, [entry.id]: withContainer(state.containers[entry.id], ...(entry.answers ?? []), containerSha256(entry) ?? "") };
+  const next = { ...state, counts, containers, outbox: withoutEntry(state.outbox, entry.id) };
   cache.saveState(next);
   return next;
 }

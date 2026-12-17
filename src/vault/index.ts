@@ -13,8 +13,8 @@
  *
  * A note carries its marks (src/vault/format.ts): the problems of its own text, and the two
  * that need the whole vault, a path another live note has and a path that cannot exist
- * beside another note (rule 7). A note stays marked once the server held a refused version
- * of it that this machine's version went back over.
+ * beside another note (rule 7). A note stays marked with what the state remembers of its
+ * item: a refused, a replayed or a concurrent version on the server, or a return after a delete.
  *
  * A conflict copy that is never sent (the server refused its create, or it is too large to
  * sync) is kept as a note of this machine (the format
@@ -250,15 +250,15 @@ export async function readStoredItem(item: { id: string; blob: string; dek_wrapp
 export async function buildIndex(cache: VaultCache, account: UnlockedAccount): Promise<VaultIndex> {
   const notes: NoteRecord[] = [];
   let unreadable = 0;
-  // Section 9: a note stays marked once the server held a refused version of it that this machine's version went back over.
-  const answered = new Set(Object.entries(cache.state().repaired).filter(([, hashes]) => hashes.length > 0).map(([id]) => id));
-  const record = (item: VaultItem, note: Note, extra: readonly Mark[] = []): NoteRecord => ({ ...note, marks: [...note.marks, ...extra], id: item.id, revision: item.revision, seq: item.seq, updatedAt: item.updated_at, duplicate: false, refused: false, links: [] });
+  // Section 9: the marks the state keeps for an item, from the day this machine met a refused, a replayed or a concurrent version of it, or the note came back after a delete.
+  const remembered = cache.state().marks;
+  const record = (item: VaultItem, note: Note, extra: readonly Mark[] = []): NoteRecord => ({ ...note, marks: [...note.marks, ...(remembered[item.id] ?? []), ...extra], id: item.id, revision: item.revision, seq: item.seq, updatedAt: item.updated_at, duplicate: false, refused: false, links: [] });
   for (const id of cache.acceptedIds()) {
     const item = cache.accepted(id);
     if (item === null) continue;
     const note = await readStoredItem(item, account);
     if (note === null) unreadable += 1;
-    else notes.push(record(item, note, answered.has(id) ? ["refused-version"] : []));
+    else notes.push(record(item, note));
   }
   for (const id of cache.refusedIds()) {
     const item = cache.refused(id);

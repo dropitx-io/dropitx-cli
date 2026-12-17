@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode } from "../../src/crypto/index.js";
+import { containerSha256 } from "../../src/vault/cache.js";
 import { isItemId } from "../../src/vault/format.js";
 import { type FakeApi, type FakeLoggedRequest, type FakeVaultItem, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
 import { type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
@@ -179,6 +180,7 @@ describe("no plain text on disk", () => {
     const aside = await api.seal(VAULT_2, "---\npath: loose.md\ntitle: Quixotic hushproject\n---\nWobbly lantern.\n", { saveCount: null });
     // The server loses the plan's version: this machine's goes back over it, which is a push of its own.
     await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: 1 });
+    const lost = containerSha256({ blob: Buffer.from(api.state.vaults.get(VAULT_2)!.items.get(serverItem.id)!.container!).toString("base64") });
     const repaired = await cli(["search", VAULT_NAME, "quixotic"]);
     expect(repaired.stdout()).toContain(`The server had an older version of ${PATH}; your version was saved again`);
     // A note deleted on another device: its last version moves to the trash.
@@ -198,12 +200,12 @@ describe("no plain text on disk", () => {
       expect(foundIn(Buffer.from(path.split("/").at(-1) ?? "")), path).toEqual([]);
       expect(foundIn(readFileSync(path)), path).toEqual([]);
     }
-    const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"), "utf8")) as { vault_id: string; outbox: unknown[]; repaired: Record<string, string[]> };
+    const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"), "utf8")) as { vault_id: string; outbox: unknown[]; containers: Record<string, string[]> };
     expect(state.vault_id).toBe(VAULT_2);
     expect(state.outbox).toEqual([]);
-    // The refused container is remembered by its hash.
-    expect(Object.keys(state.repaired)).toEqual([serverItem.id]);
-    expect(state.repaired[serverItem.id]).toHaveLength(1);
+    // Every container this machine synced is remembered for its item: the two notes and their conflict copy; among the plan's is the refused one.
+    expect(Object.keys(state.containers).filter((id) => id !== serverItem.id && id !== linkItem.id)).toHaveLength(1);
+    expect(state.containers[serverItem.id]).toContain(lost);
   });
 
   it("a write that waits in the outbox is ciphertext on disk too", async () => {

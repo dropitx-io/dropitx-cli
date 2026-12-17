@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
 import { b64urlDecode, utf8Decode } from "../../src/crypto/index.js";
-import { containerSha256, VaultCache, type VaultState } from "../../src/vault/cache.js";
+import { CONTAINERS_KEPT, containerSha256, VaultCache, type VaultState, withContainer } from "../../src/vault/cache.js";
 import { buildIndex } from "../../src/vault/index.js";
 import { openVault } from "../../src/vault/service.js";
 import { openEntry, pullUnlocked, pushPulled, pushUnlocked, stageWrite, verifyUnlocked, type PushDependencies, type VerifyResult } from "../../src/vault/sync.js";
@@ -60,9 +60,9 @@ async function serverText(id: string): Promise<string | null> {
   return utf8Decode((await openOwnerItem(new Uint8Array(item.container!), b64urlDecode(item.dekWrapped!), account)).plaintext);
 }
 
-const state = (cache: VaultCache): Pick<VaultState, "counts" | "repaired" | "outbox"> => {
-  const { counts, repaired, outbox } = cache.state();
-  return { counts, repaired, outbox };
+const state = (cache: VaultCache): Pick<VaultState, "counts" | "containers" | "marks" | "outbox"> => {
+  const { counts, containers, marks, outbox } = cache.state();
+  return { counts, containers, marks, outbox };
 };
 
 describe("what the check accepts", () => {
@@ -107,6 +107,43 @@ describe("what the check accepts", () => {
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
       expect(state(cache).counts).toEqual({ [itemId(1)]: 5 });
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Second.\n");
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("what the state remembers of an item", () => {
+  it("the list of containers holds the container with the highest count, the ones this machine pushed and the server took, the refused ones it answered, and the one it had before a delete", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      const first = hashOfServer(itemId(1));
+      expect(cache.state().containers).toEqual({ [itemId(1)]: [first] });
+      // This machine's edit, pushed and taken.
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Second.", 2) });
+      await pushPulled(cache, deps());
+      const second = hashOfServer(itemId(1));
+      expect(cache.state().containers[itemId(1)]).toEqual([first, second]);
+      expect(cache.state().marks).toEqual({});
+      // A refused version (a count in another form), answered with this machine's own.
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
+      await pullUnlocked(cache);
+      const refused = hashOfServer(itemId(1));
+      expect((await verifyUnlocked(cache, account)).staged).toHaveLength(1);
+      // The mark is on the note from the moment the answer is staged.
+      expect(cache.state().marks).toEqual({ [itemId(1)]: ["refused-version"] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toEqual(["refused-version"]);
+      const pushed = await pushPulled(cache, deps(), [itemId(1)]);
+      expect(pushed.pushed.map((taken) => taken.id)).toEqual([itemId(1)]);
+      const answer = containerSha256(cache.accepted(itemId(1))!);
+      expect(cache.state().containers[itemId(1)]).toEqual([first, second, refused, answer]);
+      // A delete: the container this machine had before it stays in the list.
+      api.tombstone(VAULT_1, itemId(1));
+      await pullUnlocked(cache);
+      expect(cache.state().containers[itemId(1)]).toEqual([first, second, refused, answer]);
+      expect(containerSha256(cache.trash(itemId(1))!.item)).toBe(answer);
     } finally {
       await stop();
     }
@@ -173,7 +210,7 @@ describe("what the check refuses", () => {
       expect(pushed.restored).toEqual([]);
       expect(pushed.conflictCopies).toEqual([]);
       expect(await serverText(itemId(1))).toBe(note("a.md", "Second.", 3));
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, repaired: { [itemId(1)]: [badHash] }, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", revision: badRevision + 1 });
 
       // The server hands the same refused container back once more: it was answered, so nothing is sent again.
@@ -183,7 +220,7 @@ describe("what the check refuses", () => {
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toHaveLength(2);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n" });
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, repaired: { [itemId(1)]: [badHash] }, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
     } finally {
       await stop();
     }
@@ -251,7 +288,7 @@ describe("what the check refuses", () => {
       expect(index.find("no count").map((found) => found.note.path)).toEqual([`Unsorted/${itemId(2)}.md`]);
       expect(pushes()).toEqual([]);
       expect(cache.state().outbox).toEqual([]);
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 1 }, repaired: {}, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 1 }, containers: { [itemId(1)]: [hashOfServer(itemId(1))] }, marks: {}, outbox: [] });
     } finally {
       await stop();
     }
@@ -327,7 +364,7 @@ describe("what the check refuses", () => {
       await pullUnlocked(cache);
       expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, repaired: {}, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, containers: { [itemId(1)]: [expect.any(String), hashOfServer(itemId(1))] }, marks: {}, outbox: [] });
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Quoted.\n", marks: [] });
       expect(pushes()).toEqual([]);
     } finally {
@@ -350,7 +387,7 @@ describe("what the check refuses", () => {
       expect(result.sameText).toBe(0);
       expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
       expect(pushes()).toEqual(["1", "2"]);
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, repaired: { [itemId(1)]: [badHash] }, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
     } finally {
       await stop();
     }
@@ -372,11 +409,14 @@ describe("what the check refuses", () => {
       expect(dropped.failure).toMatch(/could not be reached|network|fetch|connect/i);
       expect(dropped.waiting).toBe(1);
       expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", answers: [badHash] })]);
-      expect(state(cache).repaired).toEqual({});
+      // The container this machine accepted is the only one remembered so far, and the note is marked from the moment the answer is staged.
+      expect(state(cache).containers[itemId(1)]).toHaveLength(1);
+      expect(state(cache).marks).toEqual({ [itemId(1)]: ["refused-version"] });
       api.setOverride(() => undefined);
       const later = await pushUnlocked(cache, deps());
       expect(later.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
-      expect(state(cache).repaired).toEqual({ [itemId(1)]: [badHash] });
+      expect(state(cache).containers[itemId(1)]).toContain(badHash);
+      expect(state(cache).marks).toEqual({ [itemId(1)]: ["refused-version"] });
     } finally {
       await stop();
     }
@@ -461,7 +501,7 @@ describe("where the check runs", () => {
       await verifyUnlocked(cache, account);
       await pushPulled(cache, deps());
       const later = new VaultCache(VAULT_1);
-      expect(state(later)).toEqual({ counts: { [itemId(1)]: 2 }, repaired: { [itemId(1)]: [badHash] }, outbox: [] });
+      expect(state(later)).toEqual({ counts: { [itemId(1)]: 2 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
     } finally {
       await stop();
     }

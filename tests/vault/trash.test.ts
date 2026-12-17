@@ -291,7 +291,7 @@ describe("a deleted note and a refused version of it", () => {
       expect(cache.accepted(itemId(1))).toBeNull();
       expect(cache.refused(itemId(1))).toBeNull();
       expect((await buildIndex(cache, account)).notes).toEqual([]);
-      expect(cache.state()).toMatchObject({ counts: { [itemId(1)]: 2 }, repaired: {} });
+      expect(cache.state()).toMatchObject({ counts: { [itemId(1)]: 2 }, containers: {}, marks: {} });
     } finally {
       await stop();
     }

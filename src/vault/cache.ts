@@ -14,7 +14,7 @@
  *   days, with the time of its tombstone.
  * - `state.json`: the cursor, the time of the last pull, the outbox (the writes this
  *   machine made that the server has not accepted yet, each sealed), the highest save count
- *   synced for each item, and the refused containers this machine answered already.
+ *   synced for each item, the last containers synced for each item, and the marks.
  *
  * New folders are 0700 and new files 0600. Every write goes to a temp file in the same
  * folder and is then renamed over its target, so a run that stops midway leaves either
@@ -26,7 +26,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { toVaultChange, type VaultChange, type VaultItem } from "./client.js";
-import { isItemId } from "./format.js";
+import { isItemId, type Mark, STATE_MARKS } from "./format.js";
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -98,8 +98,29 @@ export interface VaultState {
   outbox: PendingChange[];
   /** For each item id, the highest save count among the versions this machine synced: pulled and accepted, or pushed and accepted. */
   counts: Record<string, number>;
-  /** For each item id, the SHA-256 of every refused container this machine answered with a push of its own version. */
-  repaired: Record<string, string[]>;
+  /**
+   * For each item id, the SHA-256 of the last containers this machine synced for it: the one
+   * that has the highest count, the ones this machine pushed and the server took, the refused
+   * ones it answered, and the one it had before a delete. At most CONTAINERS_KEPT of them:
+   * when the list is full, the oldest goes. A container of the list that the server hands
+   * back is a replay (format document, section 9).
+   */
+  containers: Record<string, string[]>;
+  /** For each item id, the marks of section 9 that outlive a command: names from STATE_MARKS. */
+  marks: Record<string, Mark[]>;
+}
+
+/** The most containers the state remembers for one item (format document, section 9: at least the last 128). */
+export const CONTAINERS_KEPT = 128;
+
+/**
+ * A list of containers with the given ones at its end, each once, keeping the last
+ * CONTAINERS_KEPT: when the list is full, the oldest goes.
+ */
+export function withContainer(hashes: readonly string[] | undefined, ...added: readonly string[]): string[] {
+  const next = [...(hashes ?? [])];
+  for (const hash of added) if (!next.includes(hash)) next.push(hash);
+  return next.length > CONTAINERS_KEPT ? next.slice(next.length - CONTAINERS_KEPT) : next;
 }
 
 /** A deleted note as the trash keeps it: the last version this machine synced for the item, and when the server deleted it. Ciphertext only. */
@@ -181,16 +202,28 @@ function toCounts(raw: unknown): Record<string, number> {
   return counts;
 }
 
-/** `repaired` from JSON: an item id and a list of SHA-256 each. Absent reads as empty. */
-function toRepaired(raw: unknown): Record<string, string[]> {
+/** `containers` from JSON: an item id and a list of SHA-256 each, of which the last CONTAINERS_KEPT are kept. Absent reads as empty. */
+function toHashes(raw: unknown): Record<string, string[]> {
   if (raw === undefined) return {};
   if (!isObject(raw)) throw new Error("shape");
-  const repaired: Record<string, string[]> = {};
+  const lists: Record<string, string[]> = {};
   for (const [id, hashes] of Object.entries(raw)) {
     if (!isItemId(id) || !Array.isArray(hashes) || !hashes.every((hash) => isText(hash) && SHA256.test(hash))) throw new Error("shape");
-    repaired[id] = hashes as string[];
+    lists[id] = (hashes as string[]).slice(-CONTAINERS_KEPT);
   }
-  return repaired;
+  return lists;
+}
+
+/** `marks` from JSON: an item id and a list of the marks of section 9 each. Absent reads as empty. */
+function toMarks(raw: unknown): Record<string, Mark[]> {
+  if (raw === undefined) return {};
+  if (!isObject(raw)) throw new Error("shape");
+  const marks: Record<string, Mark[]> = {};
+  for (const [id, names] of Object.entries(raw)) {
+    if (!isItemId(id) || !Array.isArray(names) || !names.every((name) => isText(name) && STATE_MARKS.includes(name as Mark))) throw new Error("shape");
+    marks[id] = names as Mark[];
+  }
+  return marks;
 }
 
 /** Writes a file whole: into a temp file in the same folder, then renamed over the target. A failed write leaves the target as it was. */
@@ -239,14 +272,14 @@ export class VaultCache {
     try {
       text = readFileSync(file, "utf8");
     } catch (error) {
-      if (isMissing(error)) return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+      if (isMissing(error)) return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
       throw new CacheError(`The local state of this vault cannot be read: ${file} (${errorCode(error)}). Nothing was changed. The writes this machine staged wait in that file, so do not delete it: make it readable, then run the command again.`);
     }
     try {
       const raw: unknown = JSON.parse(text);
       if (!isObject(raw) || raw.v !== 1 || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
-      return { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), repaired: toRepaired(raw.repaired) };
+      return { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
     } catch {
       throw new CacheError(`The local state of this vault cannot be read: ${file}.`);
     }
@@ -261,15 +294,17 @@ export class VaultCache {
       throw new CacheError("The outbox has an entry that cannot be stored.");
     }
     let counts: Record<string, number>;
-    let repaired: Record<string, string[]>;
+    let containers: Record<string, string[]>;
+    let marks: Record<string, Mark[]>;
     try {
       counts = toCounts(state.counts);
-      repaired = toRepaired(state.repaired);
+      containers = toHashes(state.containers);
+      marks = toMarks(state.marks);
     } catch {
-      throw new CacheError("The counts of this vault cannot be stored.");
+      throw new CacheError("The counts, the containers or the marks of this vault cannot be stored.");
     }
     mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, repaired });
+    const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks });
     writeFileAtomic(join(this.dir, STATE_FILE), json);
   }
 

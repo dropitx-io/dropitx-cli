@@ -843,13 +843,16 @@ function editableDocument(block: string | null): ParsedDocument | null {
  * after this machine's version went back over it, or while the refused one is kept aside;
  * and a conflict copy this machine keeps as a note that is not pushed.
  */
-export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "kept-not-pushed";
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "replayed-version" | "back-after-delete" | "concurrent-edit" | "kept-not-pushed";
 
 /** The problems that mark a note. */
 const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid"]);
 
-/** The marks in the order the format names what they mean: section 8's rows, then section 9. */
-export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", "refused-version", "kept-not-pushed"];
+/** The marks of section 9 that a device keeps in its state for an item, in the order the section names them. They stay. */
+export const STATE_MARKS: readonly Mark[] = ["refused-version", "replayed-version", "back-after-delete", "concurrent-edit"];
+
+/** The marks in the order the format names what they mean: section 8's rows, then section 9, then this package's own. */
+export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", ...STATE_MARKS, "kept-not-pushed"];
 
 /** What a mark means, in words. */
 export const MARK_TEXT: Readonly<Record<Mark, string>> = {
@@ -861,6 +864,9 @@ export const MARK_TEXT: Readonly<Record<Mark, string>> = {
   "meta-path-mismatch": "a path that differs from the one in its container",
   "save-count-invalid": "no valid save count",
   "refused-version": "a refused version on the server",
+  "replayed-version": "a version the server handed back, one this device already had",
+  "back-after-delete": "back after a delete",
+  "concurrent-edit": "a version made on a device that had not seen this one, kept as a conflict copy",
   "kept-not-pushed": "kept on this machine, not pushed",
 };
 

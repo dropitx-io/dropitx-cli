@@ -357,8 +357,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
             const aside = cache.refusedIds();
             const trashed = cache.trashIds().length;
             const pushingBack = held.outbox.filter((entry) => entry.answers !== undefined).map((entry) => entry.id);
-            // A refused version met now counts too, as one ignored for a deleted note does: its copy is in the trash.
-            const bad = new Set([...Object.keys(held.repaired), ...aside, ...pushingBack, ...refusedNow]);
+            // A version met now counts too, as one ignored for a deleted note does: its copy is in the trash.
+            const bad = new Set([...Object.keys(held.marks), ...aside, ...pushingBack, ...refusedNow]);
             return { state: held, live, deleted, trashed, cache, bad, aside, repaired };
           });
         });
@@ -371,8 +371,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         line(`Notes: ${state.live} live, ${state.deleted} deleted, ${state.trashed} in the trash`);
         line(`Local changes: ${state.state.outbox.length - conflicts - restores - kept} waiting, ${conflicts} in conflict, ${restores} to restore${kept > 0 ? `, ${kept} kept, not pushed` : ""}`);
         if (state.bad.size > 0) {
-          const back = Object.values(state.state.repaired).filter((hashes) => hashes.length > 0).length;
-          line(`${state.bad.size === 1 ? "1 note has" : `${state.bad.size} notes have`} a bad or older version on the server; ${back === 0 ? "none" : back} pushed back.`);
+          const answered = Object.entries(state.state.marks).filter(([id, marks]) => marks.includes("refused-version") && !state.state.outbox.some((entry) => entry.id === id && entry.answers !== undefined)).length;
+          line(`${state.bad.size === 1 ? "1 note has" : `${state.bad.size} notes have`} a bad version on the server; ${answered === 0 ? "none" : answered} pushed back.`);
         }
         if (state.aside.length > 0) line(`Kept aside, with no version of this machine to put back: ${state.aside.join(", ")}`);
         reportRepaired(state.repaired);

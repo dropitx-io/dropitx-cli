@@ -2,14 +2,14 @@
  * The local cache of a vault (src/vault/cache.ts): ciphertext only. `items/` holds what
  * the server answered last, one file per item named by the item id; `accepted/` the
  * versions that passed the check; `refused/` the versions kept aside. `state.json` holds
- * the outbox, the counts and the answered containers. Every write goes through a temp
+ * the outbox, the counts, the last containers and the marks. Every write goes through a temp
  * file and a rename; new files are 0600 and new folders 0700.
  */
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { CacheError, containerSha256, type PendingChange, VaultCache, vaultDir, vaultsRoot } from "../../src/vault/cache.js";
+import { CacheError, CONTAINERS_KEPT, containerSha256, type PendingChange, VaultCache, vaultDir, vaultsRoot, withContainer } from "../../src/vault/cache.js";
 import { type VaultItem } from "../../src/vault/client.js";
 import { itemId, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
@@ -74,41 +74,45 @@ describe("where the cache lives", () => {
 
 describe("state", () => {
   it("is read before it exists: cursor 0, no pull time, an empty outbox, no counts, and nothing is written for a read", () => {
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} });
+    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} });
     expect(existsSync(vaultsRoot())).toBe(false);
   });
 
-  it("round-trips through state.json, which holds exactly the seven keys and the sealed outbox entries", () => {
+  it("round-trips through state.json, which holds exactly the eight keys and the sealed outbox entries", () => {
     const back: PendingChange = { ...pending(3, "restore"), base_revision: 2, save_count: 6, answers: ["a".repeat(64)] };
-    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, repaired: { [itemId(3)]: ["b".repeat(64)] } });
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, containers: { [itemId(3)]: ["b".repeat(64)] }, marks: { [itemId(3)]: ["refused-version"] } });
     const saved = JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8"));
-    expect(Object.keys(saved)).toEqual(["v", "vault_id", "cursor", "pulled_at", "outbox", "counts", "repaired"]);
+    expect(Object.keys(saved)).toEqual(["v", "vault_id", "cursor", "pulled_at", "outbox", "counts", "containers", "marks"]);
     expect(saved.outbox[0]).toEqual({ id: itemId(1), base_revision: 0, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending", save_count: 1 });
     // An entry that waits to put a deleted note back keeps the tombstone's revision as the one it is based on,
     // the count of the version it holds, and the containers it answers.
     expect(saved.outbox[2]).toEqual({ id: itemId(3), base_revision: 2, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "restore", save_count: 6, answers: ["a".repeat(64)] });
     expect(saved.counts).toEqual({ [itemId(3)]: 5 });
-    expect(saved.repaired).toEqual({ [itemId(3)]: ["b".repeat(64)] });
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, repaired: { [itemId(3)]: ["b".repeat(64)] } });
+    expect(saved.containers).toEqual({ [itemId(3)]: ["b".repeat(64)] });
+    expect(saved.marks).toEqual({ [itemId(3)]: ["refused-version"] });
+    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, containers: { [itemId(3)]: ["b".repeat(64)] }, marks: { [itemId(3)]: ["refused-version"] } });
   });
 
-  it("a state file without `counts` and `repaired` reads as empty ones", () => {
+  it("a state file without `counts`, `containers` and `marks` reads as empty ones", () => {
     mkdirSync(vaultDir(VAULT_1), { recursive: true });
     writeFileSync(
       join(vaultDir(VAULT_1), "state.json"),
       JSON.stringify({ v: 1, vault_id: VAULT_1, cursor: 3, pulled_at: null, outbox: [{ id: itemId(1), base_revision: 0, dek_wrapped: "A".repeat(80), blob: "QUJD", sealed_at: "2026-12-17T15:00:00.000Z", state: "pending", save_count: 1 }] }),
     );
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 3, pulled_at: null, outbox: [pending(1)], counts: {}, repaired: {} });
+    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 3, pulled_at: null, outbox: [pending(1)], counts: {}, containers: {}, marks: {} });
   });
 
-  it("a count that is not a whole number of 1 or more, and a container hash that is not a SHA-256, are not a state: not to write, not to read", () => {
-    const base = { v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+  it("a count that is not a whole number of 1 or more, a container hash that is not a SHA-256, and a mark that is not one of section 9's names are not a state: not to write, not to read", () => {
+    const base = { v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
     const bad: unknown[] = [
       { ...base, counts: { [itemId(1)]: 0 } },
       { ...base, counts: { [itemId(1)]: 1.5 } },
       { ...base, counts: { "../x": 1 } },
-      { ...base, repaired: { [itemId(1)]: ["abc"] } },
-      { ...base, repaired: { [itemId(1)]: "a".repeat(64) } },
+      { ...base, containers: { [itemId(1)]: ["abc"] } },
+      { ...base, containers: { [itemId(1)]: "a".repeat(64) } },
+      { ...base, marks: { [itemId(1)]: ["invented"] } },
+      { ...base, marks: { [itemId(1)]: "refused-version" } },
+      { ...base, marks: { "../x": ["refused-version"] } },
     ];
     mkdirSync(vaultDir(VAULT_1), { recursive: true });
     for (const state of bad) {
@@ -118,8 +122,23 @@ describe("state", () => {
     }
   });
 
+  it("a list of containers keeps the last 128 of an item: when it is full, the oldest goes", () => {
+    const hash = (n: number): string => n.toString(16).padStart(64, "0");
+    expect(CONTAINERS_KEPT).toBe(128);
+    let list: string[] = [];
+    for (let n = 0; n < 130; n += 1) list = withContainer(list, hash(n));
+    expect(list).toHaveLength(CONTAINERS_KEPT);
+    expect([list[0], list.at(-1)]).toEqual([hash(2), hash(129)]);
+    // A container that is in the list is not put in twice.
+    expect(withContainer(list, hash(129))).toEqual(list);
+    // A state handed in with a longer list is stored with its last 128.
+    const long = Array.from({ length: 130 }, (_, n) => hash(n));
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: { [itemId(1)]: long }, marks: {} });
+    expect(cache.state().containers[itemId(1)]).toEqual(long.slice(2));
+  });
+
   it("an outbox entry whose save count is missing, or whose answered containers are not SHA-256, is not an entry", () => {
-    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
     const entry = { ...pending(1) } as Record<string, unknown>;
     delete entry.save_count;
     expect(() => cache.saveState({ ...base, outbox: [entry as never] })).toThrow(CacheError);
@@ -128,7 +147,7 @@ describe("state", () => {
   });
 
   it("an entry may keep the version its edit started from, sealed: both of its fields together and well formed. A kept copy is a state of its own", () => {
-    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
     const withBase: PendingChange = { ...pending(1), base_blob: "QUJD", base_dek_wrapped: "B".repeat(80) };
     cache.saveState({ ...base, outbox: [withBase, pending(2, "kept")] });
     expect(cache.state().outbox).toEqual([withBase, pending(2, "kept")]);
@@ -138,7 +157,7 @@ describe("state", () => {
   });
 
   it("a kept entry may say why it is kept, and only as one known reason; an entry that is not kept says nothing of the kind", () => {
-    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
     const tooLarge: PendingChange = { ...pending(1, "kept"), kept_because: "too-large" };
     cache.saveState({ ...base, outbox: [tooLarge] });
     expect(cache.state().outbox).toEqual([tooLarge]);
@@ -155,7 +174,7 @@ describe("state", () => {
   });
 
   it.skipIf(asRoot)("a state file that is there but cannot be read is an error that names it: never an empty state, and nothing is written over the staged writes", () => {
-    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 4, pulled_at: null, outbox: [pending(1)], counts: {}, repaired: {} });
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 4, pulled_at: null, outbox: [pending(1)], counts: {}, containers: {}, marks: {} });
     const file = join(vaultDir(VAULT_1), "state.json");
     const before = readFileSync(file);
     chmodSync(file, 0o000);
@@ -294,7 +313,7 @@ describe("the hash of a container", () => {
 
 describe("files on disk", () => {
   it("new folders are 0700 and new files 0600, and a write leaves no temp file behind", () => {
-    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 1, pulled_at: null, outbox: [pending(3)], counts: {}, repaired: {} });
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 1, pulled_at: null, outbox: [pending(3)], counts: {}, containers: {}, marks: {} });
     cache.saveItem(stored(itemId(3)));
     cache.saveAccepted(stored(itemId(3)));
     expect(mode(vaultsRoot())).toBe(0o700);
@@ -309,14 +328,14 @@ describe("files on disk", () => {
   it("a file that was already there with wider permissions is replaced by a 0600 one", () => {
     mkdirSync(vaultDir(VAULT_1), { recursive: true, mode: 0o700 });
     writeFileSync(join(vaultDir(VAULT_1), "state.json"), "{}", { mode: 0o644 });
-    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} });
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} });
     expect(mode(join(vaultDir(VAULT_1), "state.json"))).toBe(0o600);
   });
 
   it("a write that fails leaves the old file as it was", () => {
-    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 5, pulled_at: null, outbox: [], counts: {}, repaired: {} });
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 5, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} });
     const before = readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8");
-    expect(() => cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 6, pulled_at: null, outbox: [{ ...pending(1), blob: 7 as unknown as string }], counts: {}, repaired: {} })).toThrow(CacheError);
+    expect(() => cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 6, pulled_at: null, outbox: [{ ...pending(1), blob: 7 as unknown as string }], counts: {}, containers: {}, marks: {} })).toThrow(CacheError);
     expect(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).toBe(before);
     expect(readdirSync(vaultDir(VAULT_1)).filter((name) => name.includes("tmp"))).toEqual([]);
   });
