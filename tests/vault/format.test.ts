@@ -1,0 +1,616 @@
+/**
+ * Fixtures for src/vault/format.ts. Every example here is a table row or a sample of
+ * dropitx-io/dropitx `docs/vault-item-format.md` (PR #51, commit be28f2c): the section
+ * is named in each test, so a reader can check the expectation against the document.
+ */
+import { describe, expect, it, vi } from "vitest";
+import {
+  CONFLICT_COPY_OF_KEY,
+  SAVE_COUNT_KEY,
+  bodyTags,
+  conflictCopy,
+  containerBytes,
+  fileNameOf,
+  isItemId,
+  isNotePath,
+  isTag,
+  linksIn,
+  newItemId,
+  normalizeTags,
+  normalizeVaultName,
+  noteMeta,
+  notePathProblem,
+  parseNote,
+  pathKey,
+  preparePutText,
+  resolveLink,
+  samePath,
+  serializeNote,
+  tagMatches,
+  VAULT_NAME_CONTAINER_MAX_BYTES,
+  VAULT_NAME_META,
+  vaultNameProblem,
+} from "../../src/vault/format.js";
+import { itemId } from "../fake-api.js";
+
+const ID = itemId(1);
+
+/** Section 4, "The note text". */
+const DOC_NOTE = `---
+path: projects/alpha/plan.md
+title: Alpha plan
+tags: [work, project/alpha]
+dx-save-count: 4
+owner: Dana
+estimate-days: 3
+---
+# Alpha plan
+
+First line of the body.
+
+See [[projects/alpha/risks|the risks]] and [[Standup#Monday]].
+
+Status: #project/alpha #wip
+`;
+const DOC_BODY = DOC_NOTE.slice(DOC_NOTE.indexOf("---\n", 4) + 4);
+
+const withFrontMatter = (frontMatter: string, body = "Body.\n") => `---\n${frontMatter}---\n${body}`;
+
+describe("section 1 and 3: the item id and the container meta", () => {
+  it("a new id is a UUID version 4, lowercase with hyphens, 36 characters, and never derived from the note", () => {
+    const id = newItemId();
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(id).toHaveLength(36);
+    expect(newItemId()).not.toBe(id);
+    expect(isItemId(id)).toBe(true);
+  });
+
+  it("an id is accepted only in that shape: nothing else becomes a file name on this machine", () => {
+    for (const bad of ["", "plan.md", "../../etc/passwd", "state.json", "lock", "10000000-0000-4000-8000-00000000000", "10000000-0000-4000-8000-0000000000011", "10000000-0000-4000-8000-00000000000G", "10000000-0000-4000-8000-000000000001\n", " 10000000-0000-4000-8000-000000000001"]) {
+      expect(isItemId(bad), JSON.stringify(bad)).toBe(false);
+    }
+    expect(isItemId("10000000-0000-4000-8000-000000000001")).toBe(true);
+  });
+
+  it("the meta of a note is exactly the document's: the path as the name, Markdown, text", () => {
+    const meta = noteMeta("projects/alpha/plan.md");
+    expect(JSON.stringify(meta)).toBe('{"v":1,"name":"projects/alpha/plan.md","mime":"text/markdown","kind":"text"}');
+    expect(meta).toEqual({ v: 1, name: "projects/alpha/plan.md", mime: "text/markdown", kind: "text" });
+  });
+
+  it("a container is 16 + plain_len + 32 x count bytes, with plain_len = 4 + the meta + the text", () => {
+    // 4 + 62 bytes of meta + 10 bytes of text = 76; one chunk.
+    expect(containerBytes(10, noteMeta("plan.md"))).toBe(16 + 4 + JSON.stringify(noteMeta("plan.md")).length + 10 + 32);
+    // Just over one chunk makes a second chunk: 1,048,576 + 1 bytes of plain text.
+    const over = containerBytes(1048576 + 1 - 4 - JSON.stringify(noteMeta("plan.md")).length, noteMeta("plan.md"));
+    expect(over).toBe(16 + 1048577 + 64);
+  });
+
+  it("the vault name's meta is exactly the document's", () => {
+    expect(JSON.stringify(VAULT_NAME_META)).toBe('{"v":1,"name":"vault","mime":"text/plain","kind":"text"}');
+    expect(VAULT_NAME_CONTAINER_MAX_BYTES).toBe(4096);
+  });
+});
+
+describe("section 5: the path", () => {
+  it.each(["plan.md", "projects/alpha/plan.md", "projects alpha/Plan 2.md", "a/b/c/d/e/f/g.md", "ti\u1ebfng-vi\u1ec7t.md", "x".repeat(252) + ".md", Array.from({ length: 5 }, () => "y".repeat(203)).join("/") + ".md"])("the table and the rules say %s is valid", (path) => {
+    expect(notePathProblem(path)).toBeNull();
+    expect(isNotePath(path)).toBe(true);
+  });
+
+  it.each([
+    ["/plan.md", "a slash at the start"],
+    ["plan.md/", "a slash at the end"],
+    ["projects//plan.md", "an empty segment"],
+    ["projects/../plan.md", "a segment that starts with a dot"],
+    [".hidden/plan.md", "a segment that starts with a dot"],
+    ["ideas/what?.md", "?"],
+    ['ideas/what".md', '"'],
+    ["ideas/what*.md", "*"],
+    ["ideas/what:.md", ":"],
+    ["ideas/what<>.md", "< >"],
+    ["ideas/what|.md", "|"],
+    ["ideas/what\\.md", "a backslash"],
+    ["ideas/what#.md", "#"],
+    ["ideas/what^.md", "^"],
+    ["ideas/[draft].md", "[ and ]"],
+    ["notes/plan.markdown", "not .md"],
+    ["notes/Plan.MD", ".md in capitals"],
+    ["notes/.md", "no name before .md"],
+    ["aux.md", "a Windows device name"],
+    ["CON.md", "a Windows device name"],
+    ["Lpt9.md", "a Windows device name"],
+    ["", "empty"],
+    [" plan.md", "whitespace at an end"],
+    ["plan.md ", "whitespace at an end"],
+    ["a\u0000b.md", "a control character"],
+    ["a\u007fb.md", "DEL"],
+    ["x".repeat(253) + ".md", "a segment over 255 bytes"],
+    ["é".repeat(128) + ".md", "a segment over 255 bytes"],
+    [Array.from({ length: 5 }, () => "y".repeat(210)).join("/") + ".md", "over 1,024 code points"],
+    ["e\u0301tude.md", "not in NFC"],
+  ])("the table and the rules say %s is not valid (%s)", (path) => {
+    expect(notePathProblem(path), path).not.toBeNull();
+    expect(isNotePath(path)).toBe(false);
+  });
+
+  it("a device name is refused in any mix of cases, and only as the whole name", () => {
+    for (const name of ["con", "PRN", "Aux", "nul", "com1", "COM9", "lpt1", "LPT9"]) expect(isNotePath(`${name}.md`), name).toBe(false);
+    for (const fine of ["conclusion.md", "auxiliary.md", "con/plan.md", "aux/plan.md", "com10.md", "con.1.md", "console.md", "lpt.md", "com.md"]) expect(notePathProblem(fine), fine).toBeNull();
+  });
+
+  it("two paths are the same path when they are equal after NFC and lower-casing", () => {
+    expect(samePath("Plan.md", "plan.md")).toBe(true);
+    expect(samePath("Projects/plan.md", "projects/plan.md")).toBe(true);
+    expect(samePath("e\u0301tude.md", "\u00e9tude.md")).toBe(true);
+    expect(pathKey("\u00e9tude.md")).toBe(pathKey("E\u0301tude.md"));
+    expect(samePath("plan.md", "plans.md")).toBe(false);
+    expect(samePath("a/plan.md", "b/plan.md")).toBe(false);
+  });
+
+  it("the file name of a path is its last segment without .md", () => {
+    expect(fileNameOf("projects/alpha/plan.md")).toBe("plan");
+    expect(fileNameOf("plan.md")).toBe("plan");
+  });
+});
+
+describe("section 6: title, tags and properties", () => {
+  it.each(["work", "project/alpha", "_draft", "a-b", "việt-nam", "café", "3/4", "a".repeat(100), "2026a"])("%s is a valid tag", (tag) => {
+    expect(isTag(tag), tag).toBe(true);
+  });
+
+  it.each([
+    ["", "empty"],
+    ["/a", "an empty part"],
+    ["a/", "an empty part"],
+    ["a//b", "an empty part"],
+    ["2026", "only digits"],
+    ["00", "only digits"],
+    ["a b", "a space"],
+    ["a#b", "#"],
+    ["a.b", "a dot"],
+    ["a:b", "a colon"],
+    ["a".repeat(101), "over 100 code points"],
+    ["e\u0301", "not in NFC"],
+    ["a\\b", "a backslash"],
+  ])("%s is not a valid tag (%s)", (tag) => {
+    expect(isTag(tag), tag).toBe(false);
+  });
+
+  it("the list keeps valid tags only, removes duplicates after NFC and lower-casing, keeps their order, and stops at 100", () => {
+    // A tag that is not in NFC is not valid (section 6), so it is left out.
+    expect(normalizeTags(["Work", "work", "WORK", "project/alpha", "cafe\u0301", "caf\u00e9", "2026", "a b", "/x", "ok"])).toEqual(["Work", "project/alpha", "caf\u00e9", "ok"]);
+    expect(normalizeTags(["tag", "TAG"])).toEqual(["tag"]);
+    const many = Array.from({ length: 130 }, (_, i) => `t${i}`);
+    const kept = normalizeTags(many);
+    expect(kept).toHaveLength(100);
+    expect(kept.at(-1)).toBe("t99");
+    // A duplicate does not use up a place.
+    expect(normalizeTags([...many.slice(0, 99), "t1", "t99", "t100"])).toHaveLength(100);
+  });
+
+  it("a search for a tag also matches the tags nested under it, and not the other way round", () => {
+    expect(tagMatches("project/alpha", "project")).toBe(true);
+    expect(tagMatches("project", "project")).toBe(true);
+    expect(tagMatches("project/alpha/plan", "project")).toBe(true);
+    expect(tagMatches("project", "project/alpha")).toBe(false);
+    expect(tagMatches("projects", "project")).toBe(false);
+    expect(tagMatches("Project/Alpha", "PROJECT")).toBe(true);
+  });
+
+  it("the tags of the document's body example: # at the start of a line or after whitespace, and the rules that leave one out", () => {
+    expect(bodyTags("Status: #project/alpha #wip. Not tags: #2026, a#b, \\#x.")).toEqual(["project/alpha", "wip"]);
+    expect(bodyTags("#at-line-start\n\t#after-a-tab\nword#not\nx #yes")).toEqual(["at-line-start", "after-a-tab", "yes"]);
+  });
+
+  it("a # inside a code block, an inline code span or the like is not a tag", () => {
+    const body = ["```md", "#inside-fence", "```", "", "`#inline` after `x` #real", "~~~", "#tilde-fence", "~~~", "~~ #not-a-fence", "`` a # b ``", "#last"].join("\n");
+    expect(bodyTags(body)).toEqual(["real", "not-a-fence", "last"]);
+  });
+});
+
+describe("section 4: reading the note text", () => {
+  it("parses the document's example: path, title, tags, the two dx-free properties, the body and the save count", () => {
+    const note = parseNote(DOC_NOTE, ID);
+    expect(note).toMatchObject({
+      path: "projects/alpha/plan.md",
+      title: "Alpha plan",
+      titleIsSet: true,
+      tags: ["work", "project/alpha", "wip"],
+      properties: { owner: "Dana", "estimate-days": 3 },
+      saveCount: 4,
+      conflictCopyOf: null,
+      unsorted: false,
+      content: DOC_NOTE,
+    });
+    expect(note.body).toBe(DOC_BODY);
+  });
+
+  it("a single tags string is a list of one, and a value the core schema reads keeps its type", () => {
+    const note = parseNote(
+      withFrontMatter("path: a.md\ntags: work\nyes: yes\nnum: 3\nratio: 1.5\non: true\noff: false\nnone: null\ndate: 2026-12-17\nlist: [1, two]\nnested:\n  a: 1\n"),
+      ID,
+    );
+    expect(note.tags).toEqual(["work"]);
+    expect(note.properties).toEqual({ yes: "yes", num: 3, ratio: 1.5, on: true, off: false, none: null, date: "2026-12-17", list: [1, "two"], nested: { a: 1 } });
+  });
+
+  it("the front matter is over 65,536 bytes: the body only, under Unsorted", () => {
+    const big = `long: "${"x".repeat(70_000)}"\n`;
+    const note = parseNote(withFrontMatter(`path: a.md\n${big}`, "Body.\n"), ID);
+    expect(note).toMatchObject({ path: `Unsorted/${ID}.md`, title: ID, body: "Body.\n", unsorted: true, tags: [], properties: {}, saveCount: null });
+  });
+});
+
+describe("section 8: reading a note that breaks a rule", () => {
+  const unsorted = (content: string, body: string) => {
+    const note = parseNote(content, ID);
+    expect(note).toMatchObject({ path: `Unsorted/${ID}.md`, title: ID, titleIsSet: false, body, tags: [], properties: {}, saveCount: null, conflictCopyOf: null, unsorted: true, content });
+    return note;
+  };
+
+  it("no front matter at byte 0: the note is body text under Unsorted/<id>.md", () => {
+    unsorted("# Just a title\n\nSome text.\n", "# Just a title\n\nSome text.\n");
+    unsorted("", "");
+  });
+
+  it("a byte order mark before the front matter means there is none", () => {
+    unsorted(`\uFEFF${withFrontMatter("path: a.md\n", "Body.\n")}`, `\uFEFF${withFrontMatter("path: a.md\n", "Body.\n")}`);
+  });
+
+  it("the front matter is not a YAML mapping: the body only", () => {
+    unsorted(withFrontMatter("- a\n- b\n"), "Body.\n");
+    unsorted(withFrontMatter("just text\n"), "Body.\n");
+    unsorted("---\n---\nBody.\n", "Body.\n");
+  });
+
+  it("a key that appears twice, a tag outside the core schema, an anchor or an alias make the front matter invalid", () => {
+    unsorted(withFrontMatter("path: a.md\npath: b.md\n"), "Body.\n");
+    unsorted(withFrontMatter("path: a.md\nwho: !who Dana\n"), "Body.\n");
+    unsorted(withFrontMatter("path: a.md\nwho: !!who Dana\n"), "Body.\n");
+    unsorted(withFrontMatter("path: a.md\nwhen: !!timestamp 2026-12-17\n"), "Body.\n");
+    unsorted(withFrontMatter("path: a.md\na: &x 1\nb: *x\n"), "Body.\n");
+    unsorted(withFrontMatter("path: a.md\na: &x [1, 2]\n"), "Body.\n");
+    unsorted(withFrontMatter("path: a.md\na: &x {k: v}\n"), "Body.\n");
+  });
+
+  it("a core-schema tag is inside the core schema", () => {
+    expect(parseNote(withFrontMatter("path: a.md\nn: !!str 1\n"), ID)).toMatchObject({ path: "a.md", unsorted: false, properties: { n: "1" } });
+  });
+
+  it("reading a broken front matter prints nothing: not a tag name, not a key, not a value", () => {
+    const emitWarning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const text of [
+        withFrontMatter("path: a.md\nsecret-path-value: !secret-tag secret-value\n"),
+        withFrontMatter("path: a.md\nsecret-path-value: 1\nsecret-path-value: 2\n"),
+        withFrontMatter("path: a.md\n\tsecret-path-value: 1\n"),
+      ]) {
+        expect(parseNote(text, ID).unsorted).toBe(true);
+      }
+      expect(emitWarning).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      emitWarning.mockRestore();
+      log.mockRestore();
+      error.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("path missing, not a string, or not valid: the same as no front matter", () => {
+    unsorted(withFrontMatter("title: No path\n"), "Body.\n");
+    unsorted(withFrontMatter("path: [a, b]\n"), "Body.\n");
+    unsorted(withFrontMatter("path: 7\n"), "Body.\n");
+    unsorted(withFrontMatter("path: /leading-slash.md\n"), "Body.\n");
+    unsorted(withFrontMatter("path: notes/plan.MD\n"), "Body.\n");
+  });
+
+  it("title missing, empty, not a string, over 255 code points or on two lines: the last segment without .md", () => {
+    for (const title of ["title:\n", "title: ''\n", "title: 7\n", "title: [a]\n", `title: "${"t".repeat(256)}"\n`, 'title: "two\\nlines"\n']) {
+      expect(parseNote(withFrontMatter(`path: projects/alpha/plan.md\n${title}`), ID).title, title).toBe("plan");
+    }
+    const set = parseNote(withFrontMatter(`path: projects/alpha/plan.md\ntitle: "${"t".repeat(255)}"\n`), ID);
+    expect(set.title).toBe("t".repeat(255));
+    expect(set.titleIsSet).toBe(true);
+  });
+
+  it("dx-save-count missing or not a whole number of 1 or more: the note opens without one", () => {
+    for (const count of ["", `${SAVE_COUNT_KEY}: 0\n`, `${SAVE_COUNT_KEY}: -1\n`, `${SAVE_COUNT_KEY}: 1.5\n`, `${SAVE_COUNT_KEY}: "4"\n`, `${SAVE_COUNT_KEY}: four\n`]) {
+      expect(parseNote(withFrontMatter(`path: a.md\n${count}`), ID).saveCount, count).toBeNull();
+    }
+    expect(parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 12\n${CONFLICT_COPY_OF_KEY}: ${itemId(9)}\n`), ID)).toMatchObject({ saveCount: 12, conflictCopyOf: itemId(9) });
+  });
+
+  it("a tag that is not valid is left out of the index; the text is not changed", () => {
+    const content = withFrontMatter("path: a.md\ntags: [work, 2026, a b, /x, project/alpha]\n", "See #ok and #2026 and a#b.\n");
+    const note = parseNote(content, ID);
+    expect(note.tags).toEqual(["work", "project/alpha", "ok"]);
+    expect(note.content).toBe(content);
+  });
+
+  it("dx- keys are kept apart from the user's properties, and are not properties", () => {
+    const note = parseNote(withFrontMatter(`path: a.md\n${SAVE_COUNT_KEY}: 2\n${CONFLICT_COPY_OF_KEY}: ${itemId(3)}\ndx-later: anything\nowner: Dana\n`), ID);
+    expect(note.properties).toEqual({ owner: "Dana" });
+    expect(note.saveCount).toBe(2);
+    expect(note.conflictCopyOf).toBe(itemId(3));
+  });
+});
+
+describe("section 4: how a client writes the front matter", () => {
+  it("writes the document's example: path, title, tags in flow style, the dx keys, then the properties in their order", () => {
+    const text = serializeNote(
+      { path: "projects/alpha/plan.md", title: "Alpha plan", tags: ["work", "project/alpha"], saveCount: 4, properties: { owner: "Dana", "estimate-days": 3 } },
+      DOC_BODY,
+    );
+    expect(text).toBe(DOC_NOTE);
+  });
+
+  it("the fixtures parse and serialize back to the same note", () => {
+    const note = parseNote(DOC_NOTE, ID);
+    const again = parseNote(
+      serializeNote({ path: note.path, title: note.title, tags: note.tags, saveCount: note.saveCount, properties: note.properties }, note.body),
+      ID,
+    );
+    // Body tags are read into the index and never copied into the front matter, so the text gains `wip` in `tags` and reads the same.
+    expect({ ...again, content: note.content }).toEqual(note);
+  });
+
+  it("title and tags are left out when they are not set, and a new note is never empty", () => {
+    expect(serializeNote({ path: "plan.md", saveCount: 1 }, "")).toBe("---\npath: plan.md\ndx-save-count: 1\n---\n");
+  });
+
+  it("a string is written plain only when YAML reads it back as that same string, and double-quoted otherwise", () => {
+    const note = serializeNote(
+      {
+        path: "plan.md",
+        title: "123",
+        tags: [],
+        properties: { plain: "yes", number: "3", flag: "true", nothing: "null", hash: "#x", colon: "the plan: part 2", quote: 'say "hi"', both: 'say "hi" then: go', multi: "one\ntwo", empty: "", lead: " x" },
+      },
+      "",
+    );
+    const front = note.slice(0, note.indexOf("\n---\n", 4));
+    expect(front).toBe(
+      [
+        "---",
+        "path: plan.md",
+        'title: "123"',
+        "plain: yes",
+        'number: "3"',
+        'flag: "true"',
+        'nothing: "null"',
+        'hash: "#x"',
+        'colon: "the plan: part 2"',
+        'quote: say "hi"',
+        'both: "say \\"hi\\" then: go"',
+        'multi: "one\\ntwo"',
+        'empty: ""',
+        'lead: " x"',
+      ].join("\n"),
+    );
+    expect(parseNote(note, ID).properties).toEqual({ plain: "yes", number: "3", flag: "true", nothing: "null", hash: "#x", colon: "the plan: part 2", quote: 'say "hi"', both: 'say "hi" then: go', multi: "one\ntwo", empty: "", lead: " x" });
+  });
+
+  it("no line folding: a long value stays on its line", () => {
+    const long = "word ".repeat(60).trim();
+    const text = serializeNote({ path: "plan.md", properties: { long, list: ["one two", "three four"] } }, "");
+    expect(text.split("\n").filter((line) => line.includes("word word"))).toHaveLength(1);
+    expect(parseNote(text, ID).properties).toEqual({ long, list: ["one two", "three four"] });
+  });
+
+  it("a nested value is written as it reads back", () => {
+    const properties = { nested: { a: 1, b: ["x", "y"] }, of: [1, true, null, "s"] };
+    const text = serializeNote({ path: "plan.md", properties }, "");
+    expect(parseNote(text, ID).properties).toEqual(properties);
+  });
+
+  it("when a client saves, CRLF and a lone CR become LF and nothing else in the text changes", () => {
+    expect(serializeNote({ path: "plan.md" }, "a\r\nb\rc\n")).toBe("---\npath: plan.md\n---\na\nb\nc\n");
+    // A U+FEFF inside the body is a character of the text, not a byte order mark.
+    expect(serializeNote({ path: "plan.md" }, "x\uFEFFy")).toBe("---\npath: plan.md\n---\nx\uFEFFy");
+  });
+});
+
+describe("the text a put saves", () => {
+  it("a file without front matter gets the path and the save count before its first line; its text is the body", () => {
+    const result = preparePutText("# Title\r\n\r\nText\r\n", "ideas/note.md", 1);
+    expect(result).toEqual({ content: "---\npath: ideas/note.md\ndx-save-count: 1\n---\n# Title\n\nText\n" });
+  });
+
+  it("a byte order mark at byte 0 is dropped, so the front matter is where it must start", () => {
+    expect(preparePutText(`\uFEFF${withFrontMatter("path: a.md\n", "Body.\r\n")}`, "a.md", 1)).toEqual({ content: "---\npath: a.md\ndx-save-count: 1\n---\nBody.\n" });
+  });
+
+  it("a file with front matter keeps it as it is (key order and comments too) and gets the new save count", () => {
+    const file = withFrontMatter(`# my notes\ntitle: First\npath: ideas/note.md\n${SAVE_COUNT_KEY}: 4\nowner: Dana # me\n`, "Body.\n");
+    const result = preparePutText(file, "ideas/note.md", 5);
+    expect(result).toEqual({
+      content: "---\n# my notes\ntitle: First\npath: ideas/note.md\ndx-save-count: 5\nowner: Dana # me\n---\nBody.\n",
+    });
+  });
+
+  it("a file whose front matter has no save count yet gets one", () => {
+    expect(preparePutText(withFrontMatter("path: a.md\n", "Body.\n"), "a.md", 1)).toEqual({
+      content: "---\npath: a.md\ndx-save-count: 1\n---\nBody.\n",
+    });
+  });
+
+  it("a different path in the file is a mismatch: the spelling may differ in case or Unicode form, the path may not", () => {
+    expect(preparePutText(withFrontMatter("path: Ideas/Note.md\n"), "ideas/note.md", 2)).toEqual({
+      content: "---\npath: Ideas/Note.md\ndx-save-count: 2\n---\nBody.\n",
+    });
+    expect(preparePutText(withFrontMatter("path: other.md\n"), "ideas/note.md", 2)).toEqual({ mismatch: "other.md" });
+    expect(preparePutText(withFrontMatter("path: ideas/note.md\n"), "other.md", 2)).toEqual({ mismatch: "ideas/note.md" });
+  });
+
+  it("a file whose front matter cannot be read is saved as body text under the given path", () => {
+    const file = withFrontMatter("path: a.md\npath: b.md\n", "Body.\n");
+    expect(preparePutText(file, "a.md", 1)).toEqual({ content: `---\npath: a.md\ndx-save-count: 1\n---\n${file}` });
+  });
+});
+
+describe("section 9: the name of a conflict copy", () => {
+  const NOW = new Date("2026-12-17T14:30:05Z");
+  const never = () => false;
+
+  it("inserts ` (conflict copy <date> <time> UTC)` before .md, read from the clock at the moment of the copy, and the title gets ` (conflict copy)`", () => {
+    const note = parseNote(DOC_NOTE, ID);
+    const copy = conflictCopy(note, ID, NOW, never);
+    expect(copy.path).toBe("projects/alpha/plan (conflict copy 2026-12-17 143005 UTC).md");
+    const parsed = parseNote(copy.content, itemId(50));
+    expect(parsed).toMatchObject({
+      path: copy.path,
+      title: "Alpha plan (conflict copy)",
+      titleIsSet: true,
+      tags: ["work", "project/alpha", "wip"],
+      properties: { owner: "Dana", "estimate-days": 3 },
+      saveCount: 1,
+      conflictCopyOf: ID,
+    });
+    expect(parsed.body).toBe(note.body);
+    // The reserved keys come first, in the document's order.
+    expect(copy.content.split("\n").slice(0, 7)).toEqual(["---", `path: ${copy.path}`, "title: Alpha plan (conflict copy)", "tags: [work, project/alpha]", "dx-save-count: 1", `dx-conflict-copy-of: ${ID}`, "owner: Dana"]);
+  });
+
+  it("when that path is taken, add ` 2`, ` 3` and so on after UTC", () => {
+    const note = parseNote(DOC_NOTE, ID);
+    const taken = new Set(["projects/alpha/plan (conflict copy 2026-12-17 143005 UTC).md", "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 2.md"]);
+    expect(conflictCopy(note, ID, NOW, (path) => taken.has(path)).path).toBe("projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 3.md");
+    // The same path after NFC and lower-casing is taken too.
+    expect(conflictCopy(note, ID, NOW, (path) => path.toUpperCase() === taken.values().next().value!.toUpperCase()).path).toBe(
+      "projects/alpha/plan (conflict copy 2026-12-17 143005 UTC) 2.md",
+    );
+  });
+
+  it("a note that had no title gets none, and one without valid front matter is written with its text as the body", () => {
+    const plain = parseNote(withFrontMatter("path: plan.md\n", "Body.\n"), ID);
+    const copy = conflictCopy(plain, ID, NOW, never);
+    expect(copy.content).toBe("---\npath: plan (conflict copy 2026-12-17 143005 UTC).md\ndx-save-count: 1\ndx-conflict-copy-of: 10000000-0000-4000-8000-000000000001\n---\nBody.\n");
+
+    const loose = parseNote("# No front matter\n\ntext\n", ID);
+    const looseCopy = conflictCopy(loose, ID, NOW, never);
+    expect(looseCopy.path).toBe(`Unsorted/${ID} (conflict copy 2026-12-17 143005 UTC).md`);
+    expect(looseCopy.content).toBe(`---\npath: ${looseCopy.path}\ndx-save-count: 1\ndx-conflict-copy-of: ${ID}\n---\n# No front matter\n\ntext\n`);
+  });
+
+  it("the copy is marked as the copy of the item it was split from, and its count starts at 1 even when the note had one", () => {
+    const note = parseNote(withFrontMatter(`path: plan.md\ntitle: T\n${SAVE_COUNT_KEY}: 9\n${CONFLICT_COPY_OF_KEY}: ${itemId(2)}\n`), ID);
+    const copy = parseNote(conflictCopy(note, itemId(77), NOW, never).content, itemId(50));
+    expect(copy).toMatchObject({ saveCount: 1, conflictCopyOf: itemId(77) });
+  });
+
+  it("a long name is cut so the copy's path is still a valid path", () => {
+    const note = parseNote(withFrontMatter(`path: ${"x".repeat(250)}.md\n`), ID);
+    const copy = conflictCopy(note, ID, NOW, never);
+    expect(notePathProblem(copy.path)).toBeNull();
+    expect(copy.path.startsWith("x".repeat(200))).toBe(true);
+    expect(copy.path.endsWith(" (conflict copy 2026-12-17 143005 UTC).md")).toBe(true);
+  });
+
+  it("comments and the user's own properties survive the copy", () => {
+    const note = parseNote(withFrontMatter("# plan notes\npath: plan.md\ntitle: Plan\nestimate: 3\nowner: Dana # who\n"), ID);
+    const copy = conflictCopy(note, ID, NOW, never);
+    expect(copy.content).toContain("# plan notes");
+    expect(copy.content).toContain("owner: Dana # who");
+  });
+});
+
+describe("section 7: links and backlinks", () => {
+  it.each([
+    ["[[plan]]", "plan"],
+    ["[[projects/alpha/plan]]", "projects/alpha/plan"],
+    ["[[projects/alpha/plan.md]]", "projects/alpha/plan.md"],
+    ["[[plan|the plan]]", "plan"],
+    ["[[plan#Monday]]", "plan"],
+    ["[[plan#^abc123]]", "plan"],
+    ["[[projects/alpha/plan#Monday|the plan]]", "projects/alpha/plan"],
+    ["![[plan]]", "plan"],
+    ["[[ plan ]]  [[other|a|b]]", "plan"],
+  ])("%s has the target the table names", (written, target) => {
+    expect(linksIn(written).map((link) => link.target)).toContain(target);
+  });
+
+  it("gives the line of each link, and the whitespace at a target's ends is removed", () => {
+    expect(linksIn("first\nsee [[a|one]] and [[ b#h ]]\n![[c]]\n")).toEqual([
+      { target: "a", line: 2 },
+      { target: "b", line: 2 },
+      { target: "c", line: 3 },
+    ]);
+  });
+
+  it("[[ inside a code block or an inline code span is not a link, a \\ right before it turns the link off, and a Markdown link stays text", () => {
+    const body = ["```", "[[fenced]]", "```", "`[[inline]]` [[real]]", "\\[[off]]", "[[unclosed", "[text](plan.md)", "~~~", "[[tilded]]", "~~~", "x `a [[b]] c` [[last]]"].join("\n");
+    expect(linksIn(body)).toEqual([
+      { target: "real", line: 4 },
+      { target: "last", line: 11 },
+    ]);
+  });
+
+  const live = [
+    { id: itemId(1), path: "plan.md" },
+    { id: itemId(2), path: "projects/alpha/plan.md" },
+    { id: itemId(3), path: "projects/alpha/risks.md" },
+    { id: itemId(4), path: "Standup.md" },
+  ];
+
+  it("resolves in the document's order: the path, the path after NFC and lower-casing, the file name, the file name after NFC and lower-casing", () => {
+    // 1. The path without .md, exactly. With the .md it is the same link.
+    expect(resolveLink("projects/alpha/plan", live)).toBe(itemId(2));
+    expect(resolveLink("projects/alpha/plan.md", live)).toBe(itemId(2));
+    expect(resolveLink("plan", live)).toBe(itemId(1));
+    // 2. The path after NFC and lower-casing.
+    expect(resolveLink("Projects/Alpha/Plan", live)).toBe(itemId(2));
+    // 3. A target without a / by its file name, exactly: no note is `Risks.md`.
+    expect(resolveLink("risks", live)).toBe(itemId(3));
+    // 4. The same after NFC and lower-casing.
+    expect(resolveLink("Standup", live)).toBe(itemId(4));
+    expect(resolveLink("STANDUP", live)).toBe(itemId(4));
+    // A target with a / is not resolved by its file name.
+    expect(resolveLink("elsewhere/plan", live)).toBeNull();
+    expect(resolveLink("alpha/risks", live)).toBeNull();
+  });
+
+  it("a link is unresolved when no note matches, or when two live notes match", () => {
+    expect(resolveLink("missing", live)).toBeNull();
+    // Two notes with one file name, and no note at that path: the file name is ambiguous.
+    const twins = [...live.filter((note) => note.id !== itemId(1)), { id: itemId(5), path: "archive/plan.md" }, { id: itemId(6), path: "backup/plan.md" }];
+    expect(resolveLink("plan", twins)).toBeNull();
+    // By full path there is still exactly one.
+    expect(resolveLink("archive/plan", twins)).toBe(itemId(5));
+    expect(resolveLink("projects/alpha/plan", twins)).toBe(itemId(2));
+    // The path comes first: with a note at `plan.md`, `[[plan]]` is that note.
+    expect(resolveLink("plan", [...live, { id: itemId(5), path: "archive/plan.md" }])).toBe(itemId(1));
+    // Two live items with one path: every link to it is ambiguous.
+    const doubled = [...live, { id: itemId(6), path: "plan.md" }];
+    expect(resolveLink("plan", doubled)).toBeNull();
+    expect(resolveLink("plan.md", doubled)).toBeNull();
+    // The same path in another case (section 5) is one more match after step 2.
+    const cased = [...live, { id: itemId(6), path: "PLAN.md" }];
+    expect(resolveLink("Plan", cased)).toBeNull();
+  });
+});
+
+describe("section 3: the vault name", () => {
+  it("1 to 100 code points, NFC, no line break and no control character, no whitespace at the ends", () => {
+    expect(normalizeVaultName("  Work\nnotes  \n")).toBe("Work\nnotes");
+    expect(normalizeVaultName("cafe\u0301")).toBe("café");
+    for (const good of ["a", "Work notes", "Ghi chú", "n".repeat(100), "x\u00a0y"]) expect(vaultNameProblem(good), good).toBeNull();
+    expect(vaultNameProblem("")).not.toBeNull();
+    expect(vaultNameProblem("n".repeat(101))).not.toBeNull();
+    expect(vaultNameProblem("two\nlines")).not.toBeNull();
+    expect(vaultNameProblem("two\r\nlines")).not.toBeNull();
+    expect(vaultNameProblem("two\u2028lines")).not.toBeNull();
+    expect(vaultNameProblem("tab\there")).not.toBeNull();
+    expect(vaultNameProblem("bell\u0007")).not.toBeNull();
+    expect(vaultNameProblem("c\u00851")).not.toBeNull();
+    expect(vaultNameProblem("cafe\u0301")).not.toBeNull();
+    expect(vaultNameProblem("\u00a0lead")).not.toBeNull();
+    expect(vaultNameProblem("trail\u3000")).not.toBeNull();
+  });
+});
