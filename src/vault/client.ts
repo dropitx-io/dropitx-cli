@@ -254,7 +254,7 @@ async function failure(resp: Response, what: { vault: boolean; item: boolean; va
 
   if (status === 401) return new VaultClientError(`Invalid or missing API key (${shown}). Run \`dropitx config set-key <key>\` or set DROPITX_API_KEY.`, "auth", base);
   if (status === 403 && code === "team_key_not_allowed") return new VaultClientError("A personal API key is needed: team keys cannot use vaults.", "team_key", base);
-  // In words: the key reads, it cannot write. The server's detail is not shown, it is a JSON object here.
+  // The server's detail is not shown: here it is a JSON object, not words.
   if (status === 403 && code === "insufficient_scope") return new VaultClientError("This API key can read but not write: a key with write access is needed for that.", "scope", base);
   if (status === 403 && code === "vault_limit_reached") {
     const numbers = numbersOf(facts, ["vault_limit", "vault_count"]);

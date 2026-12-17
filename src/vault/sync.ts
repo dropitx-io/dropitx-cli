@@ -324,7 +324,7 @@ export async function stageWrite(
     entry.base_dek_wrapped = accepted.dek_wrapped;
   }
   const state = cache.state();
-  // A save of a kept copy's path gives way to the copy it replaces: the copy is dropped with this write, in the same state.
+  // The kept copy this save replaces is dropped in the same state write as the new entry: the two are never on disk one without the other.
   const keptAside = write.replacing === undefined ? state.outbox : state.outbox.filter((other) => !(other.id === write.replacing && other.state === "kept"));
   cache.saveState({ ...state, outbox: withEntry(keptAside, entry) });
   return entry;
@@ -488,7 +488,7 @@ export interface PushResult {
   repaired: Repaired[];
   /** Of `pushed`, the ones that merged a local edit with a change made on another device: both are in the note. */
   merged: { id: string; path: string | null; revision: number }[];
-  /** Conflict copies the server would not take, kept on this machine and never pushed. */
+  /** Conflict copies that are never sent, kept on this machine: the server refused their create, or they are too large to sync. */
   kept: { id: string; path: string; because: "changed" | "path-taken" }[];
   /** The conflict copies made and accepted. `because` says why the local text became a copy: the note changed on the server, or a note with the same path was already there and this machine had not pulled it. */
   conflictCopies: { id: string; path: string; because: "changed" | "path-taken" }[];
@@ -524,6 +524,7 @@ const TOO_LARGE_COPY = (size: number): string => `The conflict copy is too large
  * waits in the outbox still waits, and `push` sends it when the server can be reached.
  */
 function networkStopped(error: VaultClientError): VaultClientError {
+  // Wrapped once already: the sentence is not said twice.
   if (error.message.includes(KEPT_NOTE_SENTENCE)) return error;
   return new VaultClientError(`${error.message.replace(/[.?!]?$/, ".")} ${KEPT_NOTE_SENTENCE}`, error.kind, {
     status: error.status,

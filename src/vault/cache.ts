@@ -64,8 +64,8 @@ export interface PendingChange {
    * `pending`: to send as it is. `restore`: the note was deleted on another device, and
    * sending the text on the tombstone's revision puts it back under its own id. `conflict`: the server
    * has another live version, and the push settles the two (a merge, or a conflict copy of the local
-   * text). `kept`: a conflict copy whose create the server refused because another note is under that
-   * id; it stays on this machine and is never sent.
+   * text). `kept`: a conflict copy that is never sent, because its create was refused (another note is
+   * under that id) or because it is too large to sync; it stays on this machine.
    */
   state: "pending" | "conflict" | "restore" | "kept";
   /**

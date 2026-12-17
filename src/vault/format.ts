@@ -325,7 +325,8 @@ const MAX_TITLE_CODE_POINTS = 255;
 /**
  * Why a string cannot be a note's title, in a sentence, or null when it can be one
  * (document, section 6): at most 255 code points, on one line, no whitespace at its ends,
- * and no character that rule 3 of section 5 forbids in a path.
+ * and no character that rule 3 of section 5 forbids in a path. The empty string answers
+ * null too: it is no title at all, and `vault_write` reads it as none.
  */
 export function titleProblem(title: string): string | null {
   if (title.includes("\n") || title.includes("\r")) return "The title has a line break in it: a title is one line.";
@@ -387,9 +388,7 @@ export function tagMatches(tag: string, filter: string): boolean {
   return key === wanted || key.startsWith(`${wanted}/`);
 }
 
-// Links and body tags: document, sections 6 and 7. Both are the web's own pass (`findLinks`
-// and `bodyTags` of src/vault/web/), so this package finds the same links and tags as the
-// web app, note for note: the corpus of the format is run in tests/vault/web-vectors.test.ts.
+// Links and body tags: document, sections 6 and 7.
 
 /** A link of a note's body, with the line of the body it is on (from 1). */
 export type NoteLink = Link & { line: number };
@@ -928,9 +927,9 @@ export function readNoteText(text: string, id: string, options: NoteReadOptions 
       shownPath = frontPath;
       const live = options.livePaths;
       if (live !== undefined && (!(live instanceof Array) || live.length > 0)) {
-        // The index the web prepares once for a vault, or the one prepared from the array here.
         if (!pathMeetsRule7(shownPath, "rule7" in live ? live.rule7 : prepareRule7Index(live))) problems.push("path-rule7");
         const ofThisPath = "rule7" in live ? (live.foldedCounts.get(foldCase(shownPath.normalize("NFC"))) ?? 0) : live.filter((path) => samePath(path, shownPath)).length;
+        // `livePaths` holds this note's own path too: one is the note itself, two are a duplicate.
         if (ofThisPath > 1) problems.push("duplicate-path");
       }
     } else {

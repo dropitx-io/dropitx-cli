@@ -163,7 +163,6 @@ describe("state", () => {
     chmodSync(file, 0o600);
     expect(error).toBeInstanceOf(CacheError);
     expect((error as Error).message).toContain(file);
-    // The staged write is still there, and the file is as it was.
     expect(readFileSync(file)).toEqual(before);
     expect(cache.state().outbox).toEqual([pending(1)]);
   });

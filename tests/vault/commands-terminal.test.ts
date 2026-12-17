@@ -1,9 +1,9 @@
 /**
  * A vault command prints everything through the terminal-safe and visible-escape steps
- * (src/terminal.ts), whoever's text it is. One sentence came to the terminal as it was:
- * the warning that the server could not be reached, which is built from the sentence of a
- * network error. Here the service that reads a vault is replaced, so that sentence is
- * whatever this test says, with a terminal escape and a bidirectional override in it.
+ * (src/terminal.ts), whoever's text it is. The warning that the server could not be
+ * reached is built from the sentence of a network error, which is text from outside too.
+ * Here the service that reads a vault is replaced, so that sentence is whatever this test
+ * says, with a terminal escape and a bidirectional override in it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../../src/program.js";

@@ -171,6 +171,7 @@ function acquire(dir: string, proc: ProcessView): { file: string; text: string }
       }
       if (inUse || attempt >= ATTEMPTS) throw new LockHeldError(holder?.pid ?? null, file);
       // Stale. It is moved away, never unlinked in place: unlinking could remove a lock another process just made.
+      // Its answer is not read: the next attempt meets either no file or another process's lock, and judges that.
       takeStale(file, seen);
     }
   }
@@ -180,7 +181,6 @@ function acquire(dir: string, proc: ProcessView): { file: string; text: string }
 export async function withLock<T>(dir: string, proc: ProcessView, work: () => Promise<T>): Promise<T> {
   if (heldHere.has(dir)) throw new LockHeldError(proc.pid, join(dir, "lock"), true);
   // The folders that are not there yet and that the lock makes (the vault's, and any that hold it), innermost first.
-  // A run that makes them for the lock alone leaves nothing of them behind: an unknown vault, or a server out of reach on a first pull.
   const made: string[] = [];
   for (let folder = dir; !existsSync(folder); folder = dirname(folder)) made.push(folder);
   const lock = acquire(dir, proc);
@@ -193,9 +193,10 @@ export async function withLock<T>(dir: string, proc: ProcessView, work: () => Pr
     try {
       if (lockText(lock.file) === lock.text) unlinkSync(lock.file);
     } catch {
-      // already gone
+      // Gone already, or it cannot be removed: the next run finds a dead owner there and takes the lock over.
     }
     for (const folder of made) {
+      // A folder that still holds something ends the removal: each folder above it holds that too.
       if (!removeIfEmpty(folder)) break;
     }
   }

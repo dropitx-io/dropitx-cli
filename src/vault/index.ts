@@ -13,10 +13,11 @@
  *
  * A note carries its marks (src/vault/format.ts): the problems of its own text, and the two
  * that need the whole vault, a path another live note has and a path that cannot exist
- * beside another note (rule 7). A refused version keeps its mark for as long as the server
- * holds one it answered.
+ * beside another note (rule 7). A note stays marked once the server held a refused version
+ * of it that this machine's version went back over.
  *
- * A conflict copy the server would not take is kept as a note of this machine (the format
+ * A conflict copy that is never sent (the server refused its create, or it is too large to
+ * sync) is kept as a note of this machine (the format
  * document, section 9: "keeps the copy as a note that is not pushed, and marks it"): it is
  * in the index at its path, marked, and can be read and saved again. It has no revision on
  * the server.
@@ -43,7 +44,7 @@ export interface NoteRecord extends Note {
   duplicate: boolean;
   /** True when the check refused this version and kept it aside: this machine has no version of its own for the item, and the text shows under `Unsorted/<id>.md`. */
   refused: boolean;
-  /** True for a conflict copy the server would not take: it is kept as a note on this machine only, and is never pushed (section 9). */
+  /** True for a conflict copy that is never sent (its create was refused, or it is too large to sync): it is kept as a note on this machine only (section 9). */
   kept?: true;
   links: ResolvedLink[];
 }
@@ -252,14 +253,13 @@ export async function buildIndex(cache: VaultCache, account: UnlockedAccount): P
     if (item === null) continue;
     const note = await readStoredItem(item, account);
     if (note === null) unreadable += 1;
-    // A version kept aside is marked: it is a refused version of an item this machine has no version of its own for.
     else notes.push({ ...record(item, note, ["refused-version"]), path: unsortedPath(id), title: note.titleIsSet ? note.title : id, unsorted: true, refused: true });
   }
-  // A conflict copy the server would not take is kept as a note on this machine, marked. It is the sealed write in the outbox.
   for (const entry of cache.state().outbox) {
     if (entry.state !== "kept") continue;
     const note = await readWaitingEntry(entry, account);
     if (note === null) unreadable += 1;
+    // A kept copy has nothing on the server: revision 0 and a seq below any the server gives, so a live note of the same path is the note of that path.
     else notes.push({ ...note, marks: [...note.marks, "kept-not-pushed"], id: entry.id, revision: 0, seq: -1, updatedAt: entry.sealed_at, duplicate: false, refused: false, kept: true, links: [] });
   }
   return VaultIndex.of(notes, unreadable);

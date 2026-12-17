@@ -1,7 +1,7 @@
 /**
  * Fixtures for src/vault/format.ts. Every example here is a table row or a sample of
  * dropitx-io/dropitx `docs/vault-item-format.md` (branch feat/vault-item-format-module, at
- * b7c41de; the earlier drafts were 7acdeb3 and 674c8d5). The examples that come from the
+ * b7c41de). The examples that come from the
  * document name their section, so a reader can check each one. The web's own vectors and
  * corpus, one test per vector, are in tests/vault/web-vectors.test.ts.
  */

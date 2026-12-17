@@ -200,7 +200,6 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
   const reportSave = (result: PushResult, path: string): void => {
     const copy = result.conflictCopies[0];
     if (copy) {
-      // Why the local text became a copy: the note changed on the server, or a note with this path was already there and this machine had not pulled it.
       line(
         copy.because === "path-taken"
           ? `A note with this path is already on the server (this machine had not pulled it). Your text is saved as a conflict copy: ${safe(copy.path)} (item ${copy.id}).`
@@ -280,6 +279,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     .action(async (wanted: string | undefined, flags: KeyFlags) => {
       ctx.refuseKeyStdinOnTerminal(flags);
       await withKey(flags, async (key) => {
+        // `keyGiven` is asked before the first `key.get()`: unlocking reads the passphrase out of the environment, and the look finds nothing after that.
         const target = await resolveVaultWithoutAsking(wanted, keyGiven(flags), key, "pull", "Usage: dropitx vault pull [vault]");
         // With a passphrase given without a prompt, what the pull brought is checked, and a refused version is pushed back over.
         const result = await orFail(() => pullVault(target, proc, keyGiven(flags) ? { keyAtHand: () => key.get() } : {}));
@@ -385,7 +385,6 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           const index = await orFail(async () => buildIndex(state.cache, await key.get()));
           line(`Duplicate paths: ${index.duplicates().length}`);
           line(`Unsorted notes: ${index.notes.filter((note) => note.unsorted).length}`);
-          // Each mark is counted once per note that has it.
           const counted = new Map<Mark, number>();
           for (const note of index.notes) for (const mark of note.marks) counted.set(mark, (counted.get(mark) ?? 0) + 1);
           const marks = MARKS.filter((mark) => counted.has(mark)).map((mark) => `${MARK_TEXT[mark]}: ${counted.get(mark)}`);
@@ -506,7 +505,6 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const index = await open(target, account);
         const { results, truncated } = index.search(query, { tag: flags.tag, limit: flags.limit });
         for (const { note, matches } of results) {
-          // A marked note shows what marks it, in words, on its first line.
           const head = `${safe(note.path)}  ${safe(note.title)}`;
           const mark = note.marked ? `  [marked: ${safe(marksText(note.marks))}]` : "";
           if (matches.length === 0) line(`${head}${mark}`);

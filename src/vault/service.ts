@@ -158,7 +158,7 @@ export interface SavePlan {
   baseRevision: number;
   /** The save count the version is sealed with: the highest count synced for the item, plus one. */
   saveCount: number;
-  /** Set when the path is a kept copy's (a conflict copy the server would not take): the note is saved as a new one, and the kept copy gives way to the save. */
+  /** Set when the path is a kept copy's (a conflict copy that is never sent): the note is saved as a new one, and the kept copy gives way to the save. */
   replacesKept?: string;
 }
 

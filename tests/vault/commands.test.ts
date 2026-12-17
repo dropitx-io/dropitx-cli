@@ -623,7 +623,6 @@ describe("vault status", () => {
     const status = (await withKey(["status"])).out;
     expect(status).toContain("Local changes: 0 waiting, 0 in conflict, 0 to restore, 1 kept, not pushed\n");
     expect(status).toContain("Marks: kept on this machine, not pushed: 1\n");
-    // Nothing is sent for it again.
     api.setOverride(() => undefined);
     expect(outLines((await withKey(["push", VAULT_1])).io)).toEqual(["Nothing to push.", "Still waiting: 0."]);
     // Saving its path again gets the note to the server under that path, as a new note: the kept copy gives way to it.
