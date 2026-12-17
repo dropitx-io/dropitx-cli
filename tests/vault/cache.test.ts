@@ -137,6 +137,15 @@ describe("state", () => {
     expect(() => cache.saveState({ ...base, outbox: [{ ...withBase, base_blob: "not base64!" }] })).toThrow(CacheError);
   });
 
+  it("a kept entry may say why it is kept, and only as one known reason; an entry that is not kept says nothing of the kind", () => {
+    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, repaired: {} };
+    const tooLarge: PendingChange = { ...pending(1, "kept"), kept_because: "too-large" };
+    cache.saveState({ ...base, outbox: [tooLarge] });
+    expect(cache.state().outbox).toEqual([tooLarge]);
+    expect(() => cache.saveState({ ...base, outbox: [{ ...pending(1), kept_because: "too-large" }] })).toThrow(CacheError);
+    expect(() => cache.saveState({ ...base, outbox: [{ ...pending(1, "kept"), kept_because: "another reason" }] as never })).toThrow(CacheError);
+  });
+
   it("a state file that cannot be read is an error that says where it is, never a silent empty state", () => {
     cache.saveState(cache.state());
     writeFileSync(join(vaultDir(VAULT_1), "state.json"), "{not json");

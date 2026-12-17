@@ -37,8 +37,10 @@ import {
   visibleEscapes,
 } from "../../src/vault/format.js";
 import { itemId } from "../fake-api.js";
+import { atItemLimit } from "./fixtures.js";
 
 const ID = itemId(1);
+
 
 /** Section 4, "The note text". */
 const DOC_NOTE = `---
@@ -729,6 +731,22 @@ describe("section 9: the line merge", () => {
     const lines = Array.from({ length: 3000 }, (_, i) => `line ${i}`);
     const shuffled = [...lines].reverse();
     expect(mergeNotes(long(`${lines.join("\n")}\n`), long(`${shuffled.join("\n")}\n`), long(`${lines.join("\n")}\nlast\n`), 2)).toEqual({ merged: false, reason: "too-complex" });
+  });
+
+  it("a merged text whose container would be over the limit for one item is not merged (rule 5): a copy is the safe answer", () => {
+    const long = (body: string, count = 1): string => `---\npath: a.md\ndx-save-count: ${count}\n---\n${body}`;
+    const base = long("one\ntwo\n");
+    const ours = long("one and more\ntwo\n", 2);
+    // Theirs fills the note to the limit exactly, on its own line. Each side fits alone; both together do not, by nine bytes.
+    const theirs = atItemLimit(long("one\ntwo\n"), "a.md");
+    const over = mergeNotes(base, ours, theirs, 3);
+    expect(over.merged).toBe(false);
+    expect(over.merged ? "" : over.reason).toBe("too-large");
+    // Theirs nine bytes under the limit: the merged text fits exactly and is merged.
+    const under = `${theirs.slice(0, -10)}\n`;
+    const fits = mergeNotes(base, ours, under, 3);
+    expect(fits.merged).toBe(true);
+    expect(fits.merged && fits.text === under.replace("one\n", "one and more\n").replace("dx-save-count: 1\n", "dx-save-count: 3\n")).toBe(true);
   });
 });
 

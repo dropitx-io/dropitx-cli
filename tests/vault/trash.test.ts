@@ -14,6 +14,7 @@ import { buildIndex } from "../../src/vault/index.js";
 import { pullUnlocked, pushUnlocked, restoreTrashed, stageWrite, verifyUnlocked, type PushDependencies } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
+import { atItemLimit } from "./fixtures.js";
 
 useIsolatedHome();
 
@@ -229,6 +230,25 @@ describe("restore", () => {
       await stop();
     }
   });
+
+  it("a note whose next version would be over the limit is not brought back (rule 5): nothing is sent, and it stays in the trash", async () => {
+    await start();
+    try {
+      // The note fills the limit exactly with count 9: brought back, the count has one more digit.
+      const { cache, id } = await trashed(atItemLimit(note("a.md", "Nine.\n", 9), "a.md"));
+      const outcome = await restoreTrashed(cache, account, id, deps());
+      expect(outcome.kind).toBe("failed");
+      if (outcome.kind === "failed") {
+        expect(outcome.message).toMatch(/^The note is over the limit of 10485760 bytes once saved again with its next save count \(10485761 bytes\), so it was not brought back\. /);
+        expect(outcome.message).toContain("stays in the trash");
+      }
+      expect(pushes()).toEqual([]);
+      expect(cache.trash(id)).not.toBeNull();
+      expect(cache.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  }, 60_000);
 
   it("when the server cannot be reached the entry stays, to be brought back later", async () => {
     await start();

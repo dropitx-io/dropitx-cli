@@ -1205,7 +1205,7 @@ export const MERGE_MAX_LINES = 50_000;
 /** The most cells of the table that finds the lines two texts share. Beyond it the texts are not merged: a copy is the safe answer. */
 const MERGE_MAX_CELLS = 4_000_000;
 
-export type NoteMerge = { merged: true; text: string } | { merged: false; reason: "too-long" | "too-complex" | "clash" | "not-a-note" };
+export type NoteMerge = { merged: true; text: string } | { merged: false; reason: "too-long" | "too-complex" | "clash" | "not-a-note" | "too-large" };
 
 /** A stretch of the base lines that one side replaced: lines `start` to `end` (the end not included) became `lines`. An insertion has `start === end`. */
 interface Change {
@@ -1298,7 +1298,9 @@ function clashes(left: Change, right: Change): boolean {
  * the merged text gets `dx-save-count: saveCount` where ours has it. Changes that touch
  * the same base lines, or that are both insertions at one place, are a clash, unless
  * they are the same change: then it counts once. A merged text that is not a note with a
- * valid path and that count is not a merge. Any `false` means the caller makes a conflict copy.
+ * valid path and that count is not a merge, nor is one whose container would be over the
+ * limit for one item (rule 5: the size is computed before anything is sealed). Any `false`
+ * means the caller makes a conflict copy.
  */
 export function mergeNotes(base: string, ours: string, theirs: string, saveCount: number): NoteMerge {
   const baseLines = base.split("\n");
@@ -1345,6 +1347,7 @@ export function mergeNotes(base: string, ours: string, theirs: string, saveCount
   const text = merged.join("\n");
   const note = parseNote(text, "");
   if (note.unsorted || note.saveCount !== saveCount) return { merged: false, reason: "not-a-note" };
+  if (containerBytes(utf8Length(text), noteMeta(note.path)) > ITEM_MAX_CONTAINER_BYTES) return { merged: false, reason: "too-large" };
   return { merged: true, text };
 }
 

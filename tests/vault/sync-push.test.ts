@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
 import { b64urlDecode, utf8Decode } from "../../src/crypto/index.js";
+import { ITEM_MAX_CONTAINER_BYTES } from "../../src/vault/format.js";
 import { type PendingChange, VaultCache, vaultDir } from "../../src/vault/cache.js";
 import { LockHeldError } from "../../src/vault/lock.js";
 import { buildIndex } from "../../src/vault/index.js";
@@ -16,6 +17,7 @@ import { planSave } from "../../src/vault/service.js";
 import { createVault, KEPT_NOTE_SENTENCE, type VaultClientError } from "../../src/vault/client.js";
 import { openEntry, pullUnlocked, pushUnlocked, pushVault, stageWrite, verifyUnlocked, type PushDependencies, type PushResult } from "../../src/vault/sync.js";
 import { type FakeApi, type FakeVaultItem, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
+import { atItemLimit } from "./fixtures.js";
 import { useIsolatedHome } from "../helpers.js";
 
 useIsolatedHome();
@@ -85,6 +87,7 @@ async function pulled(): Promise<VaultCache> {
 }
 
 const summary = (result: PushResult) => ({ pushed: result.pushed, copies: result.conflictCopies, same: result.sameText, waiting: result.waiting, failure: result.failure });
+
 
 describe("staging", () => {
   it("a write is sealed before anything is sent: the outbox holds a container, and the server saw nothing", async () => {
@@ -322,6 +325,41 @@ describe("the conflict path", () => {
       await stop();
     }
   });
+
+  it("(rule 5) a conflict copy whose container would be over the limit is never sent: it is kept on this machine, and the push says it is too large to sync, with no promise of a later push", async () => {
+    await start();
+    try {
+      const path = "ideas/plan.md";
+      await api.seal(VAULT_1, note(path, "First line.\nSecond line.\n"), { id: itemId(1) });
+      const local = await pulled();
+      // The local edit fills its container to the limit exactly. The copy adds a longer path, in the text and in the meta, and its own key: it is over.
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: atItemLimit(note(path, "Edited here.\nSecond line.\n", 2), path) });
+      await api.replace(VAULT_1, itemId(1), note(path, "Edited elsewhere.\nSecond line.\n"));
+      const result = await pushUnlocked(local, deps());
+      expect(result.pushed).toEqual([]);
+      expect(result.conflictCopies).toEqual([]);
+      expect(result.kept.map((kept) => kept.path)).toEqual([`ideas/plan (conflict copy ${STAMP}).md`]);
+      expect(result.failure).toContain("too large to sync");
+      expect(result.failure).toContain("kept on this machine");
+      expect(result.failure).not.toContain("later");
+      // The pull saw the divergence, so the local edit was never sent and no copy was either: the server saw no PUT, and its item is as the other device left it.
+      expect(pushes()).toEqual([]);
+      expect(liveIds()).toEqual([itemId(1)]);
+      expect(await serverText(itemId(1))).toBe(note(path, "Edited elsewhere.\nSecond line.\n", 2));
+      const kept = local.state().outbox;
+      expect(kept).toHaveLength(1);
+      expect(kept[0]).toMatchObject({ state: "kept", base_revision: 0, save_count: 1, kept_because: "too-large" });
+      expect(kept[0]!.id).not.toBe(itemId(1));
+      const copy = await openEntry(kept[0]!, account);
+      expect([copy.path, copy.conflictCopyOf, copy.body.slice(0, 13)]).toEqual([`ideas/plan (conflict copy ${STAMP}).md`, itemId(1), "Edited here.\n"]);
+      // A later push sends nothing for it.
+      const later = await pushUnlocked(local, deps());
+      expect([later.failure, later.pushed]).toEqual([undefined, []]);
+      expect(pushes()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  }, 60_000);
 
   it("(e) the server has a tombstone for the note: the local edit puts the note back under its own id and path, and no copy is made", async () => {
     await start();
@@ -823,6 +861,29 @@ describe("the merge before a conflict copy", () => {
       await stop();
     }
   });
+
+  it("(rule 5) a merged text that would be over the limit is not a merge: the local text becomes a conflict copy, as after any other merge that cannot be made", async () => {
+    await start();
+    try {
+      const path = "ideas/plan.md";
+      await api.seal(VAULT_1, note(path, "First line.\nSecond line.\n"), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note(path, "Edited here, with more words than before.\nSecond line.\n", 2) });
+      // The other device fills the note to the limit exactly, on the other line: each text fits alone, the merged one does not.
+      await api.replace(VAULT_1, itemId(1), atItemLimit(note(path, "First line.\nSecond line.\n", 2), path));
+      const result = await pushUnlocked(local, deps());
+      expect(result.merged).toEqual([]);
+      expect(result.conflictCopies.map((copy) => copy.path)).toEqual([`ideas/plan (conflict copy ${STAMP}).md`]);
+      expect(result.kept).toEqual([]);
+      expect(result.failure).toBeUndefined();
+      const copy = result.conflictCopies[0]!;
+      expect((await serverText(copy.id))!.startsWith(`---\npath: ideas/plan (conflict copy ${STAMP}).md\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(1)}\n---\nEdited here, with more words than before.\n`)).toBe(true);
+      expect(containerLength(itemId(1))).toBe(ITEM_MAX_CONTAINER_BYTES);
+      expect(local.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  }, 60_000);
 
   it("(i) a conflict copy is made once: when its create gets a 409 for another text, the copy is kept on this machine and never pushed again", async () => {
     await start();

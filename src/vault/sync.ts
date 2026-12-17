@@ -217,6 +217,24 @@ function withSaveCount(content: string, path: string, count: number): string {
 }
 
 /**
+ * The byte length of the container a note text takes once sealed under the meta of its
+ * path. Rule 5 of the format: the size is computed before anything is sealed, everywhere
+ * a text is sealed.
+ */
+const sealedSize = (content: string, path: string): number => containerBytes(utf8Encode(content).length, noteMeta(path));
+
+/** A note text whose container would be over the API's limit for one item: refused before it is sealed (rule 5). `size` is what the container would be. */
+export class NoteTooLargeError extends Error {
+  constructor(
+    message: string,
+    readonly size: number,
+  ) {
+    super(message);
+    this.name = "NoteTooLargeError";
+  }
+}
+
+/**
  * Seals one version and makes it the outbox entry for it. Every version this machine seals
  * carries `dx-save-count`: the highest count it has synced for the item, plus one. A text
  * whose count is missing or lower than that gets it written in. A note whose container
@@ -233,9 +251,9 @@ async function sealEntry(
   const count = parsed.saveCount !== null && parsed.saveCount > highest ? parsed.saveCount : highest + 1;
   const content = count === parsed.saveCount ? write.content : withSaveCount(write.content, parsed.path, count);
   const meta = noteMeta(parsed.path);
-  const size = containerBytes(utf8Encode(content).length, meta);
+  const size = sealedSize(content, parsed.path);
   if (size > ITEM_MAX_CONTAINER_BYTES) {
-    throw new Error(`The note is over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes once sealed (${size} bytes), so it was not saved. Shorten it and save it again.`);
+    throw new NoteTooLargeError(`The note is over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes once sealed (${size} bytes), so it was not saved. Shorten it and save it again.`, size);
   }
   const sealed = await sealItem(utf8Encode(content), meta, account);
   try {
@@ -325,7 +343,7 @@ export interface VerifyResult {
   aside: string[];
   /** Of those, the ones whose push-back was staged now: this machine's version goes back over the refused one. The path is that version's. */
   staged: { id: string; path: string }[];
-  /** Of those, the ones met with nothing to send: the refused container was answered already, or the server reports no revision to replace. */
+  /** Of those, the ones met with nothing to send: the refused container was answered already, the server reports no revision to replace, or this machine's version is over the limit once saved again (rule 5). */
   unanswered: string[];
   /** Of those, the ones ignored because the note's last synced state is a tombstone: the trash copy stays, and nothing is sent. */
   ignored: string[];
@@ -387,13 +405,20 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
   const answers = [...new Set([...(state.outbox.find((entry) => entry.id === id)?.answers ?? []), hash])];
   const existing = state.outbox.find((entry) => entry.id === id);
   let entry: PendingChange;
-  if (existing === undefined) {
-    entry = await sealEntry(cache, account, { id, baseRevision: item.revision, state: "restore", answers, content: ours.content }, now);
-  } else if (existing.save_count === highest + 1) {
-    // The entry's count is already one over the highest seen: it goes back as it is.
-    entry = { ...existing, state: "restore", base_revision: item.revision, answers };
-  } else {
-    entry = await sealEntry(cache, account, { id, baseRevision: item.revision, state: "restore", answers, content: ours.content, sealedAt: existing.sealed_at }, now);
+  try {
+    if (existing === undefined) {
+      entry = await sealEntry(cache, account, { id, baseRevision: item.revision, state: "restore", answers, content: ours.content }, now);
+    } else if (existing.save_count === highest + 1) {
+      // The entry's count is already one over the highest seen: it goes back as it is.
+      entry = { ...existing, state: "restore", base_revision: item.revision, answers };
+    } else {
+      entry = await sealEntry(cache, account, { id, baseRevision: item.revision, state: "restore", answers, content: ours.content, sealedAt: existing.sealed_at }, now);
+    }
+  } catch (error) {
+    // Rule 5: this machine's version, saved again with its next count, would be over the limit. Nothing
+    // goes back over the refused one, and one such note does not stop the check: the others are still looked at.
+    if (error instanceof NoteTooLargeError) return { kind: "unanswered" };
+    throw error;
   }
   cache.saveState({ ...cache.state(), outbox: withEntry(cache.state().outbox, entry) });
   return { kind: "pushing", path: ours.path };
@@ -473,6 +498,8 @@ const CHANGED_AGAIN = `The note changed again on the server while it was being p
 const CHANGED_WHILE_MERGING = `The note changed again on the server while it was being merged; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`;
 /** Why a push stops when the server would not take the create of a conflict copy. */
 const COPY_KEPT = "The conflict copy was not saved: the server already holds another note under that item. It is kept on this machine and is not pushed again.";
+/** Why a push stops at a conflict copy that cannot be synced: its container would be over the limit for one item (rule 5). */
+const TOO_LARGE_COPY = (size: number): string => `The conflict copy is too large to sync: once sealed it would be ${size} bytes, over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes for one item. It is kept on this machine and is not pushed.`;
 
 /** Sends one entry with the revision it is based on. A 429 is waited for and tried once more. */
 async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds: number) => Promise<void>): Promise<Sent> {
@@ -726,6 +753,9 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       }
       const isTaken = (path: string): boolean => live.hasPath(path) || taken.has(pathKey(path));
       const copy = conflictCopy(local, entry.id, now(), isTaken);
+      // The size comes first, as before any save (rule 5). The copy is longer than the local text: its path, in the text and in the meta, and its own key. Over the limit it is never sent: it is kept, sealed, as a note that is not pushed.
+      const size = sealedSize(copy.content, copy.path);
+      const tooLarge = size > ITEM_MAX_CONTAINER_BYTES;
       const sealed = await sealItem(utf8Encode(copy.content), noteMeta(copy.path), account);
       let copyEntry: PendingChange;
       try {
@@ -735,8 +765,9 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           dek_wrapped: b64urlEncode(sealed.dekWrapped),
           blob: Buffer.from(sealed.container).toString("base64"),
           sealed_at: now().toISOString(),
-          state: "pending",
+          state: tooLarge ? "kept" : "pending",
           save_count: 1,
+          ...(tooLarge ? { kept_because: "too-large" as const } : {}),
         };
       } finally {
         wipe(sealed.dataKey);
@@ -744,6 +775,11 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       // The entry becomes the copy before the copy is sent: if that fails, the next push sends this copy, not a new one.
       state = { ...state, outbox: withEntry(withoutEntry(state.outbox, entry.id), copyEntry) };
       cache.saveState(state);
+      if (tooLarge) {
+        result.kept.push({ id: copyEntry.id, path: copy.path });
+        failure = TOO_LARGE_COPY(size);
+        break;
+      }
       const created = await sendEntry(cache, copyEntry, wait);
       if (created.outcome === "pushed") {
         state = recordTaken(cache, copyEntry, created.meta);
@@ -816,7 +852,16 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   if (held.kind !== "deleted") return { kind: "changed", revision: held.item.revision };
   const note = await readStoredItem(trashed.item, account);
   if (note === null) return { kind: "failed", message: `The trashed copy of the note cannot be opened, so it was not brought back. ${STAYS_IN_TRASH}` };
-  const entry = await sealEntry(cache, account, { id, baseRevision: held.revision, state: "restore", content: note.content }, now);
+  let entry: PendingChange;
+  try {
+    entry = await sealEntry(cache, account, { id, baseRevision: held.revision, state: "restore", content: note.content }, now);
+  } catch (error) {
+    // Rule 5: saved again with its next count, the note would be over the limit for one item.
+    if (error instanceof NoteTooLargeError) {
+      return { kind: "failed", message: `The note is over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes once saved again with its next save count (${error.size} bytes), so it was not brought back. ${STAYS_IN_TRASH}` };
+    }
+    throw error;
+  }
   const sent = await sendEntry(cache, entry, wait);
   if (sent.outcome === "conflict") {
     // The item is not at its tombstone's revision any more: the cache holds what it is now.

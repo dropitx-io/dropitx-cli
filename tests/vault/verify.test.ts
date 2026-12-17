@@ -13,6 +13,7 @@ import { openVault } from "../../src/vault/service.js";
 import { openEntry, pullUnlocked, pushPulled, pushUnlocked, stageWrite, verifyUnlocked, type PushDependencies, type VerifyResult } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
+import { atItemLimit } from "./fixtures.js";
 
 useIsolatedHome();
 
@@ -245,6 +246,30 @@ describe("what the check refuses", () => {
       await stop();
     }
   });
+
+  it("rule 5: a push-back whose version would be over the limit is neither staged nor sent; the check goes on, the note counts as met with nothing to send, and the vault is still read", async () => {
+    await start();
+    try {
+      // The note fills the limit exactly with count 9: saved again, the count has one more digit.
+      await api.seal(VAULT_1, atItemLimit(note("a.md", "Nine.\n", 9), "a.md"), { id: itemId(1) });
+      await api.seal(VAULT_1, note("b.md", "Good."), { id: itemId(2) });
+      const { cache, found } = await opened();
+      expect(found.refused).toEqual([]);
+      expect(cache.state().counts[itemId(1)]).toBe(9);
+      // The server hands an older version back.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Old.\n", 3), { saveCount: 3 });
+      await pullUnlocked(cache);
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
+      expect(cache.state().outbox).toEqual([]);
+      expect(pushes()).toEqual([]);
+      // A read command is not stopped by it: the note is still this machine's version.
+      const read = await openVault(VAULT_1, account, me);
+      expect([read.repaired, read.index.noteAt("a.md")?.body.slice(0, 5), read.index.noteAt("a.md")?.saveCount]).toEqual([[], "Nine.", 9]);
+      expect(pushes()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  }, 60_000);
 
   it("a refused version met in a 409 body: our version goes back over it before any same-text rule or conflict copy", async () => {
     await start();
