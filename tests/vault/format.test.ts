@@ -24,6 +24,7 @@ import {
   pathKey,
   preparePutText,
   resolveLink,
+  sameNoteText,
   samePath,
   serializeNote,
   tagMatches,
@@ -217,6 +218,7 @@ describe("section 4: reading the note text", () => {
       title: "Alpha plan",
       titleIsSet: true,
       tags: ["work", "project/alpha", "wip"],
+      frontTags: ["work", "project/alpha"],
       properties: { owner: "Dana", "estimate-days": 3 },
       saveCount: 4,
       conflictCopyOf: null,
@@ -353,12 +355,10 @@ describe("section 4: how a client writes the front matter", () => {
 
   it("the fixtures parse and serialize back to the same note", () => {
     const note = parseNote(DOC_NOTE, ID);
-    const again = parseNote(
-      serializeNote({ path: note.path, title: note.title, tags: note.tags, saveCount: note.saveCount, properties: note.properties }, note.body),
-      ID,
-    );
-    // Body tags are read into the index and never copied into the front matter, so the text gains `wip` in `tags` and reads the same.
-    expect({ ...again, content: note.content }).toEqual(note);
+    // The front matter's own tags go back into the front matter; body tags stay in the body.
+    const again = parseNote(serializeNote({ path: note.path, title: note.title, tags: note.frontTags, saveCount: note.saveCount, properties: note.properties }, note.body), ID);
+    expect(again).toEqual(note);
+    expect(serializeNote({ path: note.path, title: note.title, tags: note.frontTags, saveCount: note.saveCount, properties: note.properties }, note.body)).toBe(DOC_NOTE);
   });
 
   it("title and tags are left out when they are not set, and a new note is never empty", () => {
@@ -518,6 +518,24 @@ describe("section 9: the name of a conflict copy", () => {
     const copy = conflictCopy(note, ID, NOW, never);
     expect(copy.content).toContain("# plan notes");
     expect(copy.content).toContain("owner: Dana # who");
+  });
+});
+
+describe("the same text, for a conflict", () => {
+  it("two texts are the same text when they differ only in the save count each save writes", () => {
+    expect(sameNoteText("---\npath: a.md\ndx-save-count: 3\n---\nBody.\n", "---\npath: a.md\ndx-save-count: 9\n---\nBody.\n")).toBe(true);
+    expect(sameNoteText("---\npath: a.md\n---\nBody.\n", "---\npath: a.md\ndx-save-count: 2\n---\nBody.\n")).toBe(true);
+    expect(sameNoteText("---\npath: a.md\ntitle: T\ndx-save-count: 1\nowner: Dana\n---\nBody.\n", "---\npath: a.md\ntitle: T\ndx-save-count: 4\nowner: Dana\n---\nBody.\n")).toBe(true);
+  });
+
+  it.each([
+    ["a character of the body", "---\npath: a.md\n---\nBody.\n", "---\npath: a.md\n---\nBody."],
+    ["the path", "---\npath: a.md\n---\nBody.\n", "---\npath: b.md\n---\nBody.\n"],
+    ["a comment", "---\npath: a.md\n# mine\n---\nBody.\n", "---\npath: a.md\n---\nBody.\n"],
+    ["a body line that starts like the key", "---\npath: a.md\n---\ndx-save-count: 5.\n", "---\npath: a.md\n---\ndx-save-count: 6.\n"],
+    ["text without front matter", "dx-save-count: 1\n", "dx-save-count: 2\n"],
+  ])("not the same text when they differ in %s", (_why, left, right) => {
+    expect(sameNoteText(left, right)).toBe(false);
   });
 });
 

@@ -15,7 +15,7 @@
  * This module never touches `process`: it works through the `CliIO` and the few helpers
  * `program.ts` hands it (how to fail, how to unlock the account key).
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { InvalidArgumentError, Option, type Command } from "commander";
 import {
@@ -34,17 +34,13 @@ import { type Paint, formatTable } from "../output.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import type { CliIO } from "../program.js";
 import { terminalSafe } from "../terminal.js";
-import { VaultCache, vaultsRoot } from "./cache.js";
-import { type VaultSummary, VaultClientError, createVault, getAccount, listVaults } from "./client.js";
-import { VAULT_NAME_META, isItemId, newItemId, normalizeVaultName, notePathProblem, preparePutText, samePath, vaultNameProblem } from "./format.js";
+import { VaultCache } from "./cache.js";
+import { createVault, getAccount, listVaults } from "./client.js";
+import { VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, vaultNameProblem } from "./format.js";
 import { buildIndex, type NoteRecord, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
-import { type PushResult, openEntry, pullUnlocked, pullVault, pushUnlocked, pushVault, stageWrite } from "./sync.js";
-
-/** The account key of one command: unlocked the first time a step needs it. */
-interface KeySource {
-  get(): Promise<UnlockedAccount>;
-}
+import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
+import { type PushResult, pullVault, pushUnlocked, pushVault, stageWrite } from "./sync.js";
 
 /** What `program.ts` hands the vault commands, so this module never touches `process`. */
 export interface VaultCommandContext {
@@ -117,70 +113,36 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     }
   };
 
-  /** The name of a vault, opened with the account key: null for a vault without one, or one this key cannot open. */
-  const vaultName = async (vault: VaultSummary, account: UnlockedAccount): Promise<string | null> => {
-    const container = vault.name === null ? null : decodeStrictBase64(vault.name);
-    if (container === null || vault.name_dek_wrapped === null) return null;
-    try {
-      return utf8Decode((await openOwnerItem(container, b64urlDecode(vault.name_dek_wrapped), account)).plaintext);
-    } catch {
-      return null;
+  /** Says a failure of the service the CLI's way: a bad argument exits 2, and when the caller must choose a vault the vaults are listed. */
+  const sayIt = (error: unknown): never => {
+    if (error instanceof VaultChoiceError) {
+      return ctx.failUsage(`Error: ${error.message}`, ...error.vaults.map((vault) => (vault.name === null ? `  ${vault.id}` : `  ${vault.id}  ${safe(vault.name)}`)));
     }
+    if (error instanceof VaultUsageError) return ctx.failUsage(`Error: ${error.message}`);
+    return ctx.fail(`Error: ${describe(error)}`);
   };
 
-  /** The vaults this machine has pulled: their folders under ~/.dropitx/vaults with a state file. */
-  const localVaultIds = (): string[] => {
-    try {
-      return readdirSync(vaultsRoot()).filter((id) => isItemId(id) && existsSync(join(vaultsRoot(), id, "state.json")));
-    } catch {
-      return [];
-    }
-  };
-
-  /**
-   * The id of the vault the caller named, or of the account's one vault. An id needs no
-   * lookup. Without one, and with the server out of reach, the one vault this machine
-   * has pulled is used (the key may already be unlocked in a long-lived process).
-   */
+  /** The id of the vault the caller named, or of the account's one vault. */
   const resolveVault = async (wanted: string | undefined, key: KeySource | null): Promise<string> => {
-    if (wanted !== undefined && isItemId(wanted)) return wanted;
-    let vaults: VaultSummary[];
     try {
-      ({ vaults } = await listVaults());
+      return await findVaultId(wanted, key);
     } catch (error) {
-      const local = localVaultIds();
-      if (error instanceof VaultClientError && error.kind === "network" && wanted === undefined && local.length === 1) return local[0]!;
-      return ctx.fail(`Error: ${describe(error)}`);
+      return sayIt(error);
     }
-    if (wanted === undefined) {
-      if (vaults.length === 1) return vaults[0]!.id;
-      if (vaults.length === 0) return ctx.fail("Error: The account has no vault yet.", "Create one with `dropitx vault create <name>`.");
-      return ctx.fail(`Error: The account has ${vaults.length} vaults: name the one you mean, by its id or its exact name.`, ...vaults.map((vault) => `  ${vault.id}`), "The names are in `dropitx vault list`.");
-    }
-    // A name is sealed: only the key can read it.
-    if (key === null) {
-      return ctx.fail(`Error: "${safe(wanted)}" is not a vault id.`, "To name a vault by its name, pass the passphrase: this command does not ask for it.");
-    }
-    const account = await key.get();
-    for (const vault of vaults) if ((await vaultName(vault, account)) === wanted) return vault.id;
-    return ctx.fail(`Error: No vault has the name "${safe(wanted)}".`);
   };
 
-  /** Pulls (under the lock of the vault) and reads its notes. When the server cannot be reached and a local copy exists, that copy is read and a warning says so. */
-  const syncedIndex = async (vaultId: string, account: UnlockedAccount): Promise<VaultIndex> => {
-    const cache = new VaultCache(vaultId);
+  /** Pulls the vault and reads its notes. When the pull fails on the network, the local copy is read and a warning says so on stderr. */
+  const open = async (vaultId: string, account: UnlockedAccount): Promise<VaultIndex> => {
+    let opened: OpenedVault;
     try {
-      return await withLock(cache.dir, proc, async () => {
-        await pullUnlocked(cache);
-        return buildIndex(cache, account);
-      });
+      opened = await openVault(vaultId, account, proc);
     } catch (error) {
-      if (error instanceof VaultClientError && error.kind === "network" && existsSync(join(cache.dir, "state.json"))) {
-        io.err(`${p.yellow(`Warning: the server could not be reached (${error.message}); this is the local copy as of the last pull.`)}\n`);
-        return buildIndex(cache, account);
-      }
-      throw error;
+      return sayIt(error);
     }
+    if (opened.syncError !== null) {
+      io.err(`${p.yellow(`Warning: the server could not be reached (${opened.syncError}); this is the local copy as of the last pull.`)}\n`);
+    }
+    return opened.index;
   };
 
   /** The note a path names, or the command's error. */
@@ -191,14 +153,14 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
   };
 
   /**
-   * The arguments of a command whose vault may be left out: `<vault>` first when it is
-   * named, and the account's one vault when it is not. `rest` is how many arguments
-   * follow the vault.
+   * The vault of a command whose vault may be left out. Commander fills the arguments
+   * from the left, so with one missing the vault is the last one given: `[vault] [path]
+   * [file]` given two is a path and a file, and the account's one vault is used.
    */
-  const splitVault = (args: string[], rest: number, usage: string): { wanted: string | undefined; rest: string[] } => {
-    if (args.length === rest) return { wanted: undefined, rest: args };
-    if (args.length === rest + 1) return { wanted: args[0], rest: args.slice(1) };
-    return ctx.failUsage(`Error: ${rest + 1} arguments at most: the vault, then ${rest}.`, usage);
+  const vaultOf = (given: (string | undefined)[], usage: string): string | undefined => {
+    if (given.at(-1) === undefined) return undefined;
+    if (given[0] === undefined) return ctx.failUsage(`Error: That command needs ${given.length - 1} arguments after the vault, when the vault is named.`, usage);
+    return given[0];
   };
 
   /** What a save became, in one line. */
@@ -344,13 +306,17 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     .command("put")
     .description("Save a note and send it. The file is the whole note text, as `get` prints it; without front matter the path is added. `-` reads stdin.")
     .usage("[vault] <path> <file>")
-    .argument("[args...]", "The vault (an id or its exact name; left out when the account has one vault), the note's path like ideas/plan.md, and the file with its text or - for stdin")
+    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .argument("[path]", "The note's path, like ideas/plan.md")
+    .argument("[file]", "The file with the note's text, or - for stdin")
     .option("--key-stdin", KEY_STDIN)
-    .action(async (args: string[], flags: KeyFlags) => {
+    .action(async (vaultArg: string | undefined, pathArg: string | undefined, fileArg: string | undefined, flags: KeyFlags) => {
       ctx.refuseKeyStdinOnTerminal(flags);
       const usage = "Usage: dropitx vault put [vault] <path> <file>";
-      const { wanted, rest } = splitVault(args, 2, usage);
-      const [path, file] = rest as [string, string];
+      const wanted = vaultOf([vaultArg, pathArg, fileArg], usage);
+      const path = wanted === undefined ? vaultArg : pathArg;
+      const file = wanted === undefined ? pathArg : fileArg;
+      if (path === undefined || file === undefined) return ctx.failUsage("Error: put needs the path and the file.", usage);
       if (flags.keyStdin && file === "-") return ctx.failUsage("Error: With --key-stdin, stdin carries the passphrase: give a file argument instead.", usage);
       const notePath = path.normalize("NFC");
       const problem = notePathProblem(notePath);
@@ -369,7 +335,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const outcome = await orFail(() =>
           withLock(cache.dir, proc, async (): Promise<PutOutcome> => {
             const index = await buildIndex(cache, account);
-            const plan = await planWrite(cache, index, account, notePath);
+            const plan = await planSave(cache, index, account, notePath);
             const prepared = preparePutText(bytes.toString("utf8"), notePath, plan.saveCount);
             if ("mismatch" in prepared) return { kind: "mismatch", path: prepared.mismatch };
             const entry = await stageWrite(cache, account, { id: plan.id, baseRevision: plan.baseRevision, content: prepared.content });
@@ -388,16 +354,18 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     .command("get")
     .description("Print a note's stored text as it is, to stdout.")
     .usage("[vault] <path>")
-    .argument("[args...]", "The vault (an id or its exact name; left out when the account has one vault) and the note's path")
+    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .argument("[path]", "The note's path")
     .option("--key-stdin", KEY_STDIN)
-    .action(async (args: string[], flags: KeyFlags) => {
+    .action(async (vaultArg: string | undefined, pathArg: string | undefined, flags: KeyFlags) => {
       ctx.refuseKeyStdinOnTerminal(flags);
-      const { wanted, rest } = splitVault(args, 1, "Usage: dropitx vault get [vault] <path>");
-      const path = rest[0] as string;
+      const wanted = vaultOf([vaultArg, pathArg], "Usage: dropitx vault get [vault] <path>");
+      const path = wanted === undefined ? vaultArg : pathArg;
+      if (path === undefined) return ctx.failUsage("Error: get needs the path.", "Usage: dropitx vault get [vault] <path>");
       await withKey(flags, async (key) => {
         const target = await resolveVault(wanted, key);
         const account = await key.get();
-        const index = await orFail(() => syncedIndex(target, account));
+        const index = await open(target, account);
         const content = noteAt(index, path, target).content;
         // The note goes to the terminal as it is, byte for byte, as `get` writes a page.
         const write = io.writeBytes;
@@ -410,18 +378,20 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     .command("search")
     .description("Find text in the notes: in the title, the path, the tags and the body. An empty query lists every note.")
     .usage("[vault] <query>")
-    .argument("[args...]", "The vault (an id or its exact name; left out when the account has one vault) and the text to find, or \"\" to list every note")
+    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .argument("[query]", "The text to find, or \"\" to list every note")
     .option("--tag <tag>", "Only the notes with this tag, or one nested under it")
     .addOption(new Option("--limit <n>", "At most this many notes").argParser(count))
     .option("--key-stdin", KEY_STDIN)
-    .action(async (args: string[], flags: KeyFlags & { tag?: string; limit?: number }) => {
+    .action(async (vaultArg: string | undefined, queryArg: string | undefined, flags: KeyFlags & { tag?: string; limit?: number }) => {
       ctx.refuseKeyStdinOnTerminal(flags);
-      const { wanted, rest } = splitVault(args, 1, "Usage: dropitx vault search [vault] <query>");
-      const query = rest[0] as string;
+      const wanted = vaultOf([vaultArg, queryArg], "Usage: dropitx vault search [vault] <query>");
+      const query = wanted === undefined ? vaultArg : queryArg;
+      if (query === undefined) return ctx.failUsage("Error: search needs the query (an empty one lists every note).", "Usage: dropitx vault search [vault] <query>");
       await withKey(flags, async (key) => {
         const target = await resolveVault(wanted, key);
         const account = await key.get();
-        const index = await orFail(() => syncedIndex(target, account));
+        const index = await open(target, account);
         const { results, truncated } = index.search(query, { tag: flags.tag, limit: flags.limit });
         for (const { note, matches } of results) {
           const head = `${safe(note.path)}  ${safe(note.title)}`;
@@ -438,16 +408,18 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     .command("backlinks")
     .description("List the notes that link to one: the other note's path, the line number and the line.")
     .usage("[vault] <path>")
-    .argument("[args...]", "The vault (an id or its exact name; left out when the account has one vault) and the note's path")
+    .argument("[vault]", "A vault id or its exact name; left out when the account has one vault")
+    .argument("[path]", "The note's path")
     .option("--key-stdin", KEY_STDIN)
-    .action(async (args: string[], flags: KeyFlags) => {
+    .action(async (vaultArg: string | undefined, pathArg: string | undefined, flags: KeyFlags) => {
       ctx.refuseKeyStdinOnTerminal(flags);
-      const { wanted, rest } = splitVault(args, 1, "Usage: dropitx vault backlinks [vault] <path>");
-      const path = rest[0] as string;
+      const wanted = vaultOf([vaultArg, pathArg], "Usage: dropitx vault backlinks [vault] <path>");
+      const path = wanted === undefined ? vaultArg : pathArg;
+      if (path === undefined) return ctx.failUsage("Error: backlinks needs the path.", "Usage: dropitx vault backlinks [vault] <path>");
       await withKey(flags, async (key) => {
         const target = await resolveVault(wanted, key);
         const account = await key.get();
-        const index = await orFail(() => syncedIndex(target, account));
+        const index = await open(target, account);
         noteAt(index, path, target);
         const links = index.backlinks(path);
         if (links.length === 0) line(`No notes link to ${safe(path)}.`);
@@ -464,20 +436,4 @@ async function readAll(stream: NodeJS.ReadableStream): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of stream) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
   return Buffer.concat(chunks);
-}
-
-/** The item a save of `path` is written for: the live note at that path, a new note staged earlier and not sent yet, or a new item. */
-async function planWrite(
-  cache: VaultCache,
-  index: VaultIndex,
-  account: UnlockedAccount,
-  path: string,
-): Promise<{ id: string; baseRevision: number; saveCount: number }> {
-  const live = index.noteAt(path);
-  // Every save raises the count by one; a note that has none gets 1.
-  if (live) return { id: live.id, baseRevision: live.revision, saveCount: live.saveCount === null ? 1 : live.saveCount + 1 };
-  for (const entry of cache.state().outbox) {
-    if (entry.base_revision === 0 && samePath((await openEntry(entry, account)).path, path)) return { id: entry.id, baseRevision: 0, saveCount: 1 };
-  }
-  return { id: newItemId(), baseRevision: 0, saveCount: 1 };
 }

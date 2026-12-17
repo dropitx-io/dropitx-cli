@@ -462,6 +462,11 @@ export function serializeNote(parts: NoteParts, body: string): string {
   return `${lines.join("\n")}\n---\n${normalizeLineEnds(body)}`;
 }
 
+/** The bytes the properties take as YAML, for a caller that limits them. */
+export function propertiesYamlBytes(properties: Record<string, unknown>): number {
+  return utf8Length(YAML.stringify(Object.fromEntries(Object.entries(properties))).replace(/\n$/, ""));
+}
+
 /** The text as a client saves it: a byte order mark at byte 0 dropped, CRLF and a lone CR turned into LF. Nothing else changes. */
 export function normalizeLineEnds(text: string): string {
   return text.replace(/\r\n?/g, "\n");
@@ -479,6 +484,8 @@ export interface Note {
   titleIsSet: boolean;
   /** The tags of the front matter and of the body, each once; a tag that is not valid is left out. */
   tags: string[];
+  /** The valid tags of the front matter alone: what a client writes back when it saves the note with the same tags. */
+  frontTags: string[];
   /** Every front matter key that is not one of the format's. */
   properties: Record<string, unknown>;
   /** The text after the front matter; the whole text for a note without one. */
@@ -513,6 +520,7 @@ export function parseNote(content: string, id: string): Note {
       title: fileNameOf(path),
       titleIsSet: false,
       tags: normalizeTags(bodyTags(body)),
+      frontTags: [],
       properties: {},
       body,
       content,
@@ -523,13 +531,14 @@ export function parseNote(content: string, id: string): Note {
   }
   const path = front.data.path;
   const title = validTitle(front.data.title);
-  const frontTags = typeof front.data.tags === "string" ? [front.data.tags] : Array.isArray(front.data.tags) ? front.data.tags : [];
+  const frontTags = normalizeTags(typeof front.data.tags === "string" ? [front.data.tags] : Array.isArray(front.data.tags) ? front.data.tags : []);
   const properties = Object.fromEntries(Object.entries(front.data).filter(([key]) => key !== "path" && key !== "title" && key !== "tags" && !isDxKey(key)));
   return {
     path,
     title: title ?? fileNameOf(path),
     titleIsSet: title !== null,
     tags: normalizeTags([...frontTags, ...bodyTags(front.body)]),
+    frontTags,
     properties,
     body: front.body,
     content,
@@ -537,6 +546,24 @@ export function parseNote(content: string, id: string): Note {
     conflictCopyOf: typeof front.data[CONFLICT_COPY_OF_KEY] === "string" ? front.data[CONFLICT_COPY_OF_KEY] : null,
     unsorted: false,
   };
+}
+
+/**
+ * True when two note texts are the same text. Every save writes its own save count, so
+ * two devices that made the same edit differ in that one line and in nothing else: it
+ * is left out of the comparison. Anything else that differs, a character of the body, a
+ * comment or the order of the keys, makes the texts different.
+ */
+export function sameNoteText(left: string, right: string): boolean {
+  return withoutSaveCount(left) === withoutSaveCount(right);
+}
+
+/** A note text without the `dx-save-count` line of its front matter, when it has one. A body line is never touched. */
+function withoutSaveCount(content: string): string {
+  const front = readFrontMatter(content);
+  if (front.kind !== "mapping") return content;
+  const block = content.length - front.body.length;
+  return `${content.slice(0, block).replace(/^dx-save-count:[^\n]*\n/m, "")}${front.body}`;
 }
 
 // --- What the commands save

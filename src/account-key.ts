@@ -301,6 +301,11 @@ export class AccountKeySession {
     return this.pending;
   }
 
+  /** The unlocked account, when it already is in memory; null otherwise. Never unlocks, so never asks for a passphrase. */
+  peek(): UnlockedAccount | null {
+    return this.current;
+  }
+
   /** Wipes the key in memory now, if any. A key still being unlocked is wiped when it arrives. The next `get()` unlocks again. */
   lock(): void {
     this.generation += 1;

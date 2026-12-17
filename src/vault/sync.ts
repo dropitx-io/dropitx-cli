@@ -14,7 +14,7 @@ import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../cry
 import { decodeStrictBase64 } from "../page-reader.js";
 import { CacheError, VaultCache, cachedRevision, cachedSeq, type PendingChange, type VaultState } from "./cache.js";
 import { KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItemMeta } from "./client.js";
-import { ITEM_MAX_CONTAINER_BYTES, conflictCopy, containerBytes, newItemId, noteMeta, parseNote, pathKey } from "./format.js";
+import { ITEM_MAX_CONTAINER_BYTES, conflictCopy, containerBytes, newItemId, noteMeta, parseNote, pathKey, sameNoteText } from "./format.js";
 import { buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 
@@ -279,8 +279,8 @@ export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {
     const live = await buildIndex(cache, account);
     const local = await openEntry(entry, account);
     // The other version: the item under this id, or, for a new note, the live note that has its path.
-    const server = live.byId.get(entry.id) ?? live.noteAt(local.path);
-    if (server !== undefined && server !== null && server.content === local.content) {
+    const server = live.byId.get(entry.id) ?? live.noteAt(local.path) ?? null;
+    if (server !== null && sameNoteText(server.content, local.content)) {
       state = { ...state, outbox: withoutEntry(state.outbox, entry.id) };
       cache.saveState(state);
       result.sameText += 1;

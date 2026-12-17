@@ -1,0 +1,165 @@
+/**
+ * What the CLI commands and the MCP tools share to work on a vault: finding the vault
+ * the caller means, pulling it and reading its notes, and planning a save. Nothing here
+ * prints or picks an exit code. A caller that passes something unusable gets a
+ * VaultUsageError, and each shell says it its own way.
+ */
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { type UnlockedAccount, openOwnerItem } from "../account-key.js";
+import { b64urlDecode, utf8Decode } from "../crypto/index.js";
+import { decodeStrictBase64 } from "../page-reader.js";
+import { VaultCache, vaultsRoot } from "./cache.js";
+import { type VaultSummary, VaultClientError, listVaults } from "./client.js";
+import { isItemId, newItemId, samePath } from "./format.js";
+import { type VaultIndex, buildIndex } from "./index.js";
+import { type ProcessView, withLock } from "./lock.js";
+import { openEntry, pullUnlocked } from "./sync.js";
+
+/** The account key, unlocked by the caller the first time a step needs it. Null when the caller has no source (a command that never asks). */
+export interface KeySource {
+  get(): Promise<UnlockedAccount>;
+}
+
+/** What the caller passed cannot be used: an exit of 2 for the CLI, an error result for a tool. */
+export class VaultUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VaultUsageError";
+  }
+}
+
+/** The caller must say which vault: the account has none, or more than one. The vaults are listed with their names where the key could read them. */
+export class VaultChoiceError extends VaultUsageError {
+  constructor(
+    message: string,
+    readonly vaults: { id: string; name: string | null }[],
+  ) {
+    super(message);
+    this.name = "VaultChoiceError";
+  }
+}
+
+/** The name of a vault, opened with the account key: null for a vault without one, or one this key cannot open. */
+export async function vaultName(vault: Pick<VaultSummary, "name" | "name_dek_wrapped">, account: UnlockedAccount): Promise<string | null> {
+  const container = vault.name === null ? null : decodeStrictBase64(vault.name);
+  if (container === null || vault.name_dek_wrapped === null) return null;
+  try {
+    return utf8Decode((await openOwnerItem(container, b64urlDecode(vault.name_dek_wrapped), account)).plaintext);
+  } catch {
+    return null;
+  }
+}
+
+/** The vaults with their names; a name is null when there is none or no key was given to read it. */
+export async function namedVaults(vaults: readonly VaultSummary[], key: KeySource | null): Promise<{ id: string; name: string | null }[]> {
+  const account = key === null ? null : await key.get();
+  const out: { id: string; name: string | null }[] = [];
+  for (const vault of vaults) out.push({ id: vault.id, name: account === null ? null : await vaultName(vault, account) });
+  return out;
+}
+
+/** The vaults this machine has pulled: their folders under ~/.dropitx/vaults with a state file. */
+function localVaultIds(): string[] {
+  try {
+    const root = vaultsRoot();
+    return readdirSync(root).filter((id) => isItemId(id) && existsSync(join(root, id, "state.json")));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The id of the vault the caller named, or of the account's one vault. An id needs no
+ * lookup. Without one, and with the server out of reach, the one vault this machine
+ * has pulled is used (its key may already be unlocked in a long-lived process).
+ * `listKey` reads the names of the vaults when the caller must choose one: a key that
+ * is already unlocked, so listing never asks for a passphrase.
+ */
+export async function findVaultId(wanted: string | undefined, key: KeySource | null, listKey: KeySource | null = key): Promise<string> {
+  if (wanted !== undefined && isItemId(wanted)) return wanted;
+  let vaults: VaultSummary[];
+  try {
+    ({ vaults } = await listVaults());
+  } catch (error) {
+    const local = localVaultIds();
+    if (error instanceof VaultClientError && error.kind === "network" && wanted === undefined && local.length === 1) return local[0]!;
+    throw error;
+  }
+  if (wanted === undefined) {
+    if (vaults.length === 1) return vaults[0]!.id;
+    if (vaults.length === 0) throw new VaultChoiceError("The account has no vault yet. Create one with `dropitx vault create <name>`.", []);
+    let listed: { id: string; name: string | null }[];
+    try {
+      listed = await namedVaults(vaults, listKey);
+    } catch {
+      // The key for the list is one that must not be asked for: the ids are enough.
+      listed = vaults.map((vault) => ({ id: vault.id, name: null }));
+    }
+    throw new VaultChoiceError(`Which vault? The account has ${vaults.length} vaults: name the one you mean, by its id or its exact name.`, listed);
+  }
+  // A name is sealed: only the key can read it.
+  if (key === null) throw new VaultUsageError("To name a vault by its name, pass the passphrase: this command does not ask for it.");
+  const account = await key.get();
+  for (const vault of vaults) if ((await vaultName(vault, account)) === wanted) return vault.id;
+  throw new VaultUsageError(`No vault has the name "${wanted}".`);
+}
+
+/** An index of the vault read after a pull. `syncError` is set when the pull failed on the network and the local copy was read instead. */
+export interface OpenedVault {
+  index: VaultIndex;
+  syncError: string | null;
+}
+
+/**
+ * Pulls the vault (under the lock of its folder) and reads its notes. When the server
+ * cannot be reached and a local copy exists, that copy is read and `syncError` says so.
+ * `reuse` keeps the index of a pull that changed nothing, so a long-lived process does
+ * not decrypt the whole vault again for every call.
+ */
+export async function openVault(vaultId: string, account: UnlockedAccount, proc: ProcessView, reuse?: Map<string, { signature: string; index: VaultIndex }>): Promise<OpenedVault> {
+  const cache = new VaultCache(vaultId);
+  /** Reads the notes, or keeps the index read from the same cache content. Any change moves the cursor or the outbox. */
+  const read = async (): Promise<VaultIndex> => {
+    const state = cache.state();
+    const signature = `${state.cursor}|${state.outbox.map((entry) => `${entry.id}${entry.sealed_at}${entry.state}`).join(",")}`;
+    const kept = reuse?.get(vaultId);
+    const index = kept?.signature === signature ? kept.index : await buildIndex(cache, account);
+    reuse?.set(vaultId, { signature, index });
+    return index;
+  };
+  try {
+    return await withLock(cache.dir, proc, async () => {
+      await pullUnlocked(cache);
+      return { index: await read(), syncError: null };
+    });
+  } catch (error) {
+    if (error instanceof VaultClientError && error.kind === "network" && existsSync(join(cache.dir, "state.json"))) {
+      return { index: await read(), syncError: error.message };
+    }
+    throw error;
+  }
+}
+
+/** What a save of a path is written for. */
+export interface SavePlan {
+  id: string;
+  /** The revision the save is based on; 0 for a new note. */
+  baseRevision: number;
+  /** Every save raises the count by one; a note that has none gets 1. */
+  saveCount: number;
+}
+
+/**
+ * The item a save of `path` is written for, from the cache as it is now: the live note
+ * at that path (the same path after NFC and lower-casing, so a second note with one
+ * path is never made), or a new note staged earlier and not sent yet, or a new item.
+ */
+export async function planSave(cache: VaultCache, index: VaultIndex, account: UnlockedAccount, path: string): Promise<SavePlan> {
+  const live = index.noteAt(path);
+  if (live) return { id: live.id, baseRevision: live.revision, saveCount: live.saveCount === null ? 1 : live.saveCount + 1 };
+  for (const entry of cache.state().outbox) {
+    if (entry.base_revision === 0 && samePath((await openEntry(entry, account)).path, path)) return { id: entry.id, baseRevision: 0, saveCount: 1 };
+  }
+  return { id: newItemId(), baseRevision: 0, saveCount: 1 };
+}

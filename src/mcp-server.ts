@@ -34,6 +34,7 @@ import { UNTITLED_NAME, buildItemMeta, displayName, pageMime } from "./items.js"
 import { ConfirmRequiredError, type OwnerOpener, type PageTarget, parsePageTarget, readEncryptedPage } from "./page-reader.js";
 import { type ClientSource, readHidden, tellTerminal } from "./prompt.js";
 import { thisProcess } from "./process-info.js";
+import { registerVaultTools } from "./vault/tools.js";
 import type { CliIO } from "./program.js";
 import {
   addComment,
@@ -744,6 +745,14 @@ Returns:
     },
     (a) => json("add_comment", () => addComment(a.slug, a.content, { parentId: a.parent_id, password: a.password })),
   );
+
+  // The vault tools share this server's account key session, and its ways of answering.
+  registerVaultTools(server, {
+    accountKey,
+    unlockedKey: () => session.peek(),
+    process: thisProcess(),
+    helpers: { json, notice: UNTRUSTED_NOTICE },
+  });
 
   return server;
 }

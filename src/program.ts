@@ -636,8 +636,9 @@ export function buildProgram(io: CliIO): Command {
       [
         "Start the MCP stdio server for AI agents.",
         "",
-        "Exposes 10 tools: publish_page, update_page, get_page, list_pages, delete_page,",
-        "list_revisions, get_revision, restore_revision, list_comments, add_comment.",
+        "Exposes 14 tools: publish_page, update_page, get_page, list_pages, delete_page,",
+        "list_revisions, get_revision, restore_revision, list_comments, add_comment,",
+        "vault_search, vault_read, vault_write, vault_backlinks.",
         "",
         "Configure in Claude Code:",
         "  claude mcp add dropitx --env DROPITX_API_KEY=shk_... -- npx -y dropitx mcp",

@@ -147,10 +147,10 @@ describe("vault pull", () => {
     expect(none.code).toBe(0);
   });
 
-  it("with several vaults and none named, it says which there are and exits 1", async () => {
+  it("with several vaults and none named, it is a usage error that says which there are", async () => {
     await api.addVault({ id: VAULT_2 });
     const { code, err } = await vault(["pull"]);
-    expect(code).toBe(1);
+    expect(code).toBe(2);
     expect(err).toContain("2 vaults");
     expect(err).toContain(VAULT_1);
     expect(err).toContain(VAULT_2);

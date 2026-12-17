@@ -135,7 +135,7 @@ describe("the format fixtures", () => {
     ];
     for (const content of fixtures) {
       const first = parseNote(content, itemId(2));
-      const text = first.unsorted ? content : serializeNote({ path: first.path, title: first.titleIsSet ? first.title : null, tags: first.tags, properties: first.properties, saveCount: first.saveCount }, first.body);
+      const text = first.unsorted ? content : serializeNote({ path: first.path, title: first.titleIsSet ? first.title : null, tags: first.frontTags, properties: first.properties, saveCount: first.saveCount }, first.body);
       const again = parseNote(text, itemId(2));
       expect({ ...again, content: first.content }, content).toEqual(first);
 
