@@ -8,8 +8,8 @@
  *
  * After every step (`World.step`) the promise is checked on every device: every line a
  * device wrote is on each device that wrote it or pulled it, in the note or in a conflict
- * copy, from the moment it arrives (before anything is pushed over it) until the device
- * sees the user delete it.
+ * copy, from the moment it arrives (before anything is pushed over it) until the user
+ * deletes its note, whether or not that device saw the tombstone.
  */
 import { join } from "node:path";
 import { afterEach, beforeEach, expect } from "vitest";
@@ -145,8 +145,10 @@ export class Device {
    * What the device has seen of the server, looked at after each pull and after each push.
    * A text that arrived in a container the device never synced is seen from here on: the
    * device must hold it, whatever it pushes over it itself. An edit is deleted for the
-   * device once an item that ever carried it on the server is a tombstone here and nothing
-   * live carries it any more: the user's delete, of whichever note held the text by then.
+   * device once an item that ever carried it on the server was deleted by the user, or is
+   * a tombstone here, and nothing live carries it any more. The user's delete counts for
+   * every device, whether or not that device saw the tombstone: it may have been away, and
+   * another device's edit or a restore made the item live again before it pulled.
    * The item coming back with another text does not undo it.
    * (No story has a device take out a line another wrote; that would be an edit like any
    * other.)
@@ -166,7 +168,7 @@ export class Device {
       const liveHere = carriers.some((item) => fresh(item) || this.cache.accepted(item.id) !== null);
       // A delete stays a delete, whatever the item holds later: only the text being live again brings it back.
       if (liveHere) this.seenGone.delete(edit);
-      else if ([...ever].some((id) => this.cache.item(id)?.kind === "deleted")) this.seenGone.add(edit);
+      else if ([...ever].some((id) => this.world.deletedByUser.has(id) || this.cache.item(id)?.kind === "deleted")) this.seenGone.add(edit);
     }
   }
 
@@ -195,6 +197,8 @@ export class World {
   readonly edits: Edit[] = [];
   /** The items whose text held each edit on the server, at any time. */
   readonly carried = new Map<Edit, Set<string>>();
+  /** The items the user deleted in the story. */
+  readonly deletedByUser = new Set<string>();
   private tick = 0;
   private ids = 1;
   /** What the server holds live, read once for each state of the server. */
@@ -226,6 +230,7 @@ export class World {
   /** The user deletes a note, from a device that is away. */
   delete(id: string): void {
     this.api.tombstone(VAULT_1, id);
+    this.deletedByUser.add(id);
   }
 
   /** Runs one step of the story, then checks the promise on every device. */

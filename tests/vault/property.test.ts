@@ -17,7 +17,8 @@
 import { describe, it } from "vitest";
 import { openOwnerItem, sealItem } from "../../src/account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, wipe } from "../../src/crypto/index.js";
-import { noteMeta } from "../../src/vault/format.js";
+import { noteMeta, parseNote } from "../../src/vault/format.js";
+import { isNoteMeta } from "../../src/vault/index.js";
 import { openEntry } from "../../src/vault/sync.js";
 import { itemId, VAULT_1 } from "../fake-api.js";
 import { api, account, serverItem, serverVersion, useDevices, world, type Device } from "./devices.js";
@@ -35,7 +36,8 @@ function generator(seed: number): () => number {
   };
 }
 
-const SEEDS = Array.from({ length: 16 }, (_, n) => 2026121800 + n);
+/** How many stories the suite runs, each from its own seed. `DROPITX_PROPERTY_SEEDS` runs more, for an exploration of 240 seeds or more; a failure names its seed. */
+const SEEDS = Array.from({ length: Number(process.env.DROPITX_PROPERTY_SEEDS ?? 16) }, (_, n) => 2026121800 + n);
 const STEPS = 24;
 
 /** One version an item had on the server: its container, and its text and count when they could be read. */
@@ -82,10 +84,11 @@ describe("with random sequences of the server's answers", () => {
         let count = 0;
         try {
           const opened = await openOwnerItem(new Uint8Array(version.container), b64urlDecode(version.dekWrapped), account);
-          // Only a version a device that follows the format could have taken as the note is a text another device can write from: a note's container with a count. One that cannot be opened, or is not a note's, is remembered by its container only.
-          if (opened.meta.v === 1 && opened.meta.mime === "text/markdown" && opened.meta.kind === "text") {
+          // Only a version a device that follows the format could have taken as the note is a text another device can write from: a note's container whose count the package reads (the web's own parseSaveCount), so one with a count missing or in another form, which section 9 refuses, is remembered by its container only. One that cannot be opened, or is not a note's, too.
+          if (isNoteMeta(opened.meta)) {
             text = utf8Decode(opened.plaintext);
-            count = Number(/^dx-save-count: (\d+)$/m.exec(text)?.[1] ?? 0);
+            count = parseNote(text, item.id).saveCount ?? 0;
+            if (count === 0) text = "";
           }
         } catch {
           // A version that cannot be opened is remembered by its container only.

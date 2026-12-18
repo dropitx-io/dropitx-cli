@@ -167,6 +167,33 @@ describe("one device restores from its trash while another edits", () => {
   });
 });
 
+describe("what the promise asks of a device", () => {
+  it("a line is owed until the user deletes its note, whether or not that device saw the tombstone", async () => {
+    const id = await world.seed("a.md", OLD);
+    const pair = await two();
+    /** Another device saves the note from the first text, with the count that follows from it. */
+    const elsewhere = (body: string, count: number): Promise<unknown> => api.replace(VAULT_1, id, note("a.md", body, count), { saveCount: count });
+    // a sees a line of another device, counted high.
+    const x = `${OLD}\nX, by another device`;
+    world.edits.push({ by: "another device", lines: ["X, by another device"], content: note("a.md", x, 5) });
+    await world.step("the server holds X at count 5", () => elsewhere(x, 5));
+    await world.step("a comes back", () => pair.a.sync());
+    // b, away until now, sees another line, counted low: the server replaced the first.
+    const low = `${OLD}\nfourth line, by another device`;
+    world.edits.push({ by: "another device", lines: ["fourth line, by another device"], content: note("a.md", low, 2) });
+    await world.step("the server holds the fourth line at count 2", () => elsewhere(low, 2));
+    await world.step("b comes back", () => pair.b.sync());
+    // The user deletes the note.
+    world.delete(id);
+    // a sees the tombstone and brings the note back from its trash: the text it last synced, at a count over b's highest.
+    await world.step("a comes back", () => pair.a.sync());
+    await world.step("a restores from the trash", () => pair.a.restore(id));
+    // b never saw the tombstone. It takes the restored version as the newer one (section 9), and the fourth line is on no device: the user deleted the note that held it, so no device is asked for it.
+    await world.step("b comes back", () => pair.b.sync());
+    expect(lines((await pair.b.notes()).find((entry) => entry.path === "a.md")!.body)).toEqual([...lines(OLD), "X, by another device"]);
+  });
+});
+
 describe("the server hands a container back", () => {
   it("one the device already synced, at a new revision: a replay, nothing changes, and the next push names that revision", async () => {
     const id = await world.seed("a.md", OLD);
