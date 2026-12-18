@@ -6,6 +6,7 @@
  * synced is never refused for its count, never dropped, and never replaces a text this
  * device holds.
  */
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
 import { b64urlDecode, utf8Decode } from "../../src/crypto/index.js";
@@ -16,7 +17,7 @@ import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake
 import { useIsolatedHome } from "../helpers.js";
 import { atItemLimit } from "./fixtures.js";
 
-useIsolatedHome();
+const { home } = useIsolatedHome();
 
 const NOW = new Date("2026-12-17T14:30:05Z");
 const STAMP = "2026-12-17 143005 UTC";
@@ -336,6 +337,58 @@ describe("a concurrent edit after a delete", () => {
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Their edit.\n", marks: ["back-after-delete"] });
       expect(state(cache).counts).toEqual({ [itemId(1)]: 2 });
       expect(pushes()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+
+/**
+ * A counterexample the property test found (tests/vault/property.test.ts, run on 240
+ * seeds), against the promise of format document dbe1e3b, section 9: "They can never make
+ * a device drop or replace the text that device holds." It lies in the document's own
+ * rules, so it is left for a ruling and not patched here. Rules 1 and 4 have a device save
+ * its text once more with a count one higher than any it has seen, so a bad server's
+ * refused versions raise that count while the text stays the same. Rule 3 then has a
+ * device that was away take that stale text for the note, because its count is over its
+ * highest, and its own lines are gone, with no copy. `it.fails` keeps the story runnable:
+ * it passes only while the promise is broken. When the document rules on this and this
+ * package follows, it fails here, and the `fails` is removed.
+ */
+describe("an open counterexample from the property test", () => {
+  it.fails("a push-over's count, raised over versions a device never saw, outranks a newer text on a device that was away: that device takes the stale text for the note and its own lines are gone, with no copy", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "one\ntwo", 1), { id: itemId(1) });
+      const a = new VaultCache(VAULT_1, join(home(), "a"));
+      const b = new VaultCache(VAULT_1, join(home(), "b"));
+      const sync = async (cache: VaultCache): Promise<void> => {
+        await pullUnlocked(cache, { now: () => NOW });
+        await verifyUnlocked(cache, account, { now: () => NOW });
+        await pushUnlocked(cache, deps());
+      };
+      const bodies = async (cache: VaultCache): Promise<string[]> => (await buildIndex(cache, account)).notes.map((entry) => entry.body);
+      await sync(a);
+      await sync(b);
+      // A bad server holds a version that cannot be read: each device pushes its text back over it, saved once more (rule 1), so its highest count rises while its text stays the same.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null });
+      await sync(a);
+      await api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null });
+      await sync(b);
+      // Another device adds a line: b takes it as the newer version (count 3 over its highest, 2).
+      await api.replace(VAULT_1, itemId(1), note("a.md", "one\ntwo\nthree", 3), { saveCount: 3 });
+      await sync(b);
+      expect(await bodies(b)).toEqual(["one\ntwo\nthree\n"]);
+      // a, away since its push, meets a version written from the first text (count 2): a concurrent edit. Its own text stays, saved once more with the count 3 (rule 4).
+      await api.replace(VAULT_1, itemId(1), note("a.md", "one\ntwo\nsix", 2), { saveCount: 2 });
+      await sync(a);
+      // And once more over a version that cannot be read: a's text now counts 4, over b's highest.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null });
+      await sync(a);
+      // b comes back. The promise of section 9: b's line is still on b, in the note or in a copy.
+      await sync(b);
+      expect((await bodies(b)).join("\n")).toContain("three");
     } finally {
       await stop();
     }
