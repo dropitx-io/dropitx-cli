@@ -352,11 +352,12 @@ ${helpers.notice}
         const { plan, baseRevision, pushed, now } = outcome;
         // What this call pushed back over a refused version is in the result, whatever else the write did.
         const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false, pushed_back: pushed.repaired };
-        // A conflict copy the server did not take is a conflict too: the text is on this machine at `conflict_copy_path`, and is never pushed.
+        // A kept copy is a conflict too: the text is on this machine at `conflict_copy_path`, and is never pushed.
         const kept = pushed.kept[0];
-        if (kept !== undefined && pushed.failure !== undefined) return { ...facts, conflict: true, conflict_copy_path: kept.path, kept: true, error: pushed.failure };
+        if (kept !== undefined && kept.because !== "concurrent" && pushed.failure !== undefined) return { ...facts, conflict: true, conflict_copy_path: kept.path, kept: true, error: pushed.failure };
         if (pushed.failure !== undefined) return { ...facts, error: pushed.failure };
-        const copy = pushed.conflictCopies[0];
+        // A copy of the server's text (a concurrent edit) is not this write's conflict.
+        const copy = pushed.conflictCopies.find((made) => made.because !== "concurrent");
         if (copy) {
           const saved = `Nothing was overwritten: this text is saved as a conflict copy at "${copy.path}".`;
           // A copy is made over a live note only: the revision it is at now, or none when another note took the path.

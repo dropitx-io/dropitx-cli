@@ -75,6 +75,11 @@ export interface PendingChange {
   kept_because?: "too-large";
   /** True when the entry is a conflict copy. Which note it is a copy of, and its path, are inside the sealed container: nothing here is plain text. */
   is_copy?: true;
+  /**
+   * The SHA-256 of the container whose text this copy holds, when the check made the copy
+   * of a version the server held (a concurrent edit, section 9). Only a copy has it.
+   */
+  copy_of?: string;
   /** The save count of the sealed version as its front matter has it, null when it has none. Read when the entry is staged, so a push records the count without a key. */
   save_count: number | null;
   /**
@@ -174,6 +179,7 @@ function toPendingChange(raw: unknown): PendingChange {
   if (!(raw.save_count === null || (isCount(raw.save_count) && raw.save_count >= 1))) throw notAnEntry();
   if (raw.kept_because !== undefined && (raw.state !== "kept" || raw.kept_because !== "too-large")) throw notAnEntry();
   if (raw.is_copy !== undefined && raw.is_copy !== true) throw notAnEntry();
+  if (raw.copy_of !== undefined && (raw.is_copy !== true || !isText(raw.copy_of) || !SHA256.test(raw.copy_of))) throw notAnEntry();
   const answers = raw.answers;
   if (answers !== undefined && (!Array.isArray(answers) || !answers.every((hash) => isText(hash) && SHA256.test(hash)))) throw notAnEntry();
   if ((raw.base_blob === undefined) !== (raw.base_dek_wrapped === undefined)) throw notAnEntry();
@@ -183,6 +189,7 @@ function toPendingChange(raw: unknown): PendingChange {
   if (answers !== undefined) entry.answers = answers as string[];
   if (raw.kept_because === "too-large") entry.kept_because = raw.kept_because;
   if (raw.is_copy === true) entry.is_copy = true;
+  if (raw.copy_of !== undefined) entry.copy_of = raw.copy_of;
   if (raw.base_blob !== undefined && raw.base_dek_wrapped !== undefined) {
     entry.base_blob = raw.base_blob;
     entry.base_dek_wrapped = raw.base_dek_wrapped;

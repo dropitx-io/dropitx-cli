@@ -101,8 +101,9 @@ describe("what the trash holds", () => {
       await api.restore(VAULT_1, id, note("a.md", "Second."));
       await pullUnlocked(cache, { now: () => NOW });
       await verifyUnlocked(cache, account, { now: () => NOW });
-      expect(cache.trash(id)).toBeNull();
       expect(cache.accepted(id)).toMatchObject({ revision: 3 });
+      // The note is back, and the trash copy stays for its 30 days (section 9): it is still the version this machine had before the delete.
+      expect(cache.trash(id)).toMatchObject({ item: { revision: 1 } });
       api.tombstone(VAULT_1, id);
       await pullUnlocked(cache, { now: () => NOW });
       const kept = cache.trash(id)!;
@@ -198,9 +199,10 @@ describe("restore", () => {
       expect(await serverText(id)).toBe(note("a.md", "Back elsewhere.", 2));
       expect(cache.state().outbox).toEqual([]);
       expect(api.state.vaults.get(VAULT_1)!.items.size).toBe(1);
-      // The next command with the key takes the server's version, and with it the trash entry goes.
+      // The next command with the key takes the server's version. The trash copy stays: the note is back already.
       await verifyUnlocked(cache, account, { now: () => NOW });
-      expect(cache.trash(id)).toBeNull();
+      expect(cache.accepted(id)).toMatchObject({ revision: 3 });
+      expect(cache.trash(id)).not.toBeNull();
     } finally {
       await stop();
     }
@@ -281,8 +283,8 @@ describe("a deleted note and a refused version of it", () => {
       await pullUnlocked(cache, { now: () => NOW });
       expect(cache.trash(itemId(1))).toMatchObject({ item: { revision: 2 } });
 
-      // The server then holds a live version of the item whose count fell behind.
-      await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 1), { saveCount: 1 });
+      // The server then holds a live version of the item that cannot be read: it has no save count.
+      await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 0), { saveCount: 0 });
       await pullUnlocked(cache, { now: () => NOW });
       const found = await verifyUnlocked(cache, account, { now: () => NOW });
       expect(found).toMatchObject({ refused: [itemId(1)], ignored: [itemId(1)], aside: [], staged: [], unanswered: [] });
@@ -297,14 +299,15 @@ describe("a deleted note and a refused version of it", () => {
     }
   });
 
-  it("a good version that comes after brings the note back, and the trash entry goes", async () => {
+  it("a good version that comes after brings the note back, and the trash copy stays for its 30 days", async () => {
     await start();
     try {
       const { cache, id } = await trashed(note("a.md", "First.", 3));
       await api.restore(VAULT_1, id, note("a.md", "Back elsewhere.", 4), { saveCount: 4 });
       await pullUnlocked(cache, { now: () => NOW });
       expect(await verifyUnlocked(cache, account, { now: () => NOW })).toMatchObject({ refused: [], ignored: [] });
-      expect(cache.trash(id)).toBeNull();
+      // The note is back on this device; the trash copy does not replace it and stays (section 9).
+      expect(cache.trash(id)).not.toBeNull();
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Back elsewhere.\n");
     } finally {
       await stop();
@@ -320,8 +323,8 @@ describe("a deleted note and a refused version of it", () => {
       await verifyUnlocked(cache, account, { now: () => NOW });
       await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
       api.tombstone(VAULT_1, itemId(1));
-      // Before the push, the server holds a live version again, one that falls behind in its count.
-      await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 1), { saveCount: 1 });
+      // Before the push, the server holds a live version again, one that cannot be read: its save count is 0, which is not the form.
+      await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 0), { saveCount: 0 });
       const result = await pushUnlocked(cache, deps());
       expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 4 }]);
       expect(result.conflictCopies).toEqual([]);

@@ -178,11 +178,11 @@ describe("no plain text on disk", () => {
 
     // A note the server holds without a save count: the check keeps it aside, under refused/.
     const aside = await api.seal(VAULT_2, "---\npath: loose.md\ntitle: Quixotic hushproject\n---\nWobbly lantern.\n", { saveCount: null });
-    // The server loses the plan's version: this machine's goes back over it, which is a push of its own.
-    await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: 1 });
+    // The server loses the plan's version: what it holds now has no save count, and this machine's goes back over it, which is a push of its own.
+    await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: null });
     const lost = containerSha256({ blob: Buffer.from(api.state.vaults.get(VAULT_2)!.items.get(serverItem.id)!.container!).toString("base64") });
     const repaired = await cli(["search", VAULT_NAME, "quixotic"]);
-    expect(repaired.stdout()).toContain(`The server had an older version of ${PATH}; your version was saved again`);
+    expect(repaired.stdout()).toContain(`The server had a version of ${PATH} that could not be read; your version was saved again`);
     // A note deleted on another device: its last version moves to the trash.
     api.tombstone(VAULT_2, linkItem.id);
     const after = await cli(["pull", VAULT_NAME]);
@@ -254,9 +254,9 @@ describe("no plain text to the API", () => {
     const linkItem = await serverNoteWith(VAULT_2, "See [[secret/plan]]");
     await api.replace(VAULT_2, linkItem.id, LINK.replace("See [[secret/plan]].", "Saw [[secret/plan]]."));
     await cli(["put", VAULT_NAME, "links.md", file("links2.md", LINK + "Read it.\n")]);
-    // A note without a save count on the server, and a refused version of the plan that this machine pushes back over.
+    // A note without a save count on the server, and a version of the plan without one, which this machine pushes back over.
     await api.seal(VAULT_2, "---\npath: loose.md\ntitle: Quixotic hushproject\n---\nWobbly lantern.\n", { saveCount: null });
-    await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: 1 });
+    await api.replace(VAULT_2, serverItem.id, NOTE, { saveCount: null });
     const repaired = await cli(["search", VAULT_NAME, "quixotic"]);
     expect(repaired.stdout()).toContain("your version was saved again");
 

@@ -196,7 +196,7 @@ describe("vault pull", () => {
   it("with a passphrase given, pull checks what it brought and pushes back over a refused version, and says so; with none it only pulls", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await withKey(["get", "a.md"]);
-    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     const plain = await vault(["pull"]);
     expect(outLines(plain.io)).toEqual([`Vault ${VAULT_1}: 0 new, 1 changed, 0 deleted (cursor 2).`, "Local changes now in conflict: 0."]);
     expect(pushes()).toEqual([]);
@@ -205,7 +205,7 @@ describe("vault pull", () => {
     expect(outLines(checked.io)).toEqual([
       `Vault ${VAULT_1}: 0 new, 0 changed, 0 deleted (cursor 2).`,
       "Local changes now in conflict: 0.",
-      "The server had an older version of a.md; your version was saved again as revision 3.",
+      "The server had a version of a.md that could not be read; your version was saved again as revision 3.",
     ]);
     expect(pushes()).toEqual(["2"]);
   });
@@ -301,7 +301,7 @@ describe("vault push", () => {
   it("with a passphrase given, push checks what it pulled and sends each push-back, and says so; with none it sends nothing it cannot check", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await withKey(["get", "a.md"]);
-    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     // No passphrase source: the pull brings the refused version, and nothing looks at it.
     const unchecked = await vault(["push"], { stdin: "" });
     expect(unchecked.code).toBe(0);
@@ -309,7 +309,7 @@ describe("vault push", () => {
     expect(pushes()).toEqual([]);
     const checked = await withKey(["push"]);
     expect(checked.code).toBe(0);
-    expect(outLines(checked.io)).toEqual(["The server had an older version of a.md; your version was saved again as revision 3.", "Still waiting: 0."]);
+    expect(outLines(checked.io)).toEqual(["The server had a version of a.md that could not be read; your version was saved again as revision 3.", "Still waiting: 0."]);
     expect(pushes()).toEqual(["2"]);
   });
 
@@ -431,31 +431,31 @@ describe("vault push", () => {
 const pushes = (): string[] => api.state.log.filter((request) => request.method === "PUT").map((request) => request.parts.find((part) => part.name === "expected_revision")?.value ?? "");
 
 describe("vault status", () => {
-  it("counts the notes with a bad version on the server, says how many were pushed back, lists the ones kept aside, and says each push-back", async () => {
+  it("counts the notes with a version on the server that is not the note, says how many were pushed back, lists the ones kept aside, and says each push-back", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await api.seal(VAULT_1, "---\npath: b.md\n---\nNo count.\n", { id: itemId(2), saveCount: null });
     await vault(["pull"]);
     // With the key, the check accepts a.md and keeps the count-less b.md aside.
     const first = await withKey(["status"]);
     expect(first.code).toBe(0);
-    expect(outLines(first.io)).toContain("1 note has a bad version on the server; none pushed back.");
+    expect(outLines(first.io)).toContain("1 note met a version on the server that is not the note; none pushed back.");
     expect(outLines(first.io)).toContain(`Kept aside, with no version of this machine to put back: ${itemId(2)}`);
     expect(pushes()).toEqual([]);
 
-    // Then the server loses a.md's version: with a version of this machine's own, it goes back, in the same command.
-    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    // Then the server loses a.md's version: with a version of this machine's own, it goes back over what cannot be read, in the same command.
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     await vault(["pull"]);
     const second = await withKey(["status"]);
     expect(second.code).toBe(0);
     const lines = outLines(second.io);
-    expect(lines).toContain("2 notes have a bad version on the server; 1 pushed back.");
+    expect(lines).toContain("2 notes met a version on the server that is not the note; 1 pushed back.");
     expect(lines).toContain(`Kept aside, with no version of this machine to put back: ${itemId(2)}`);
-    expect(lines).toContain("The server had an older version of a.md; your version was saved again as revision 3.");
+    expect(lines).toContain("The server had a version of a.md that could not be read; your version was saved again as revision 3.");
     expect(pushes()).toEqual(["2"]);
 
     // Without a passphrase, the same is read from disk, and nothing is sent.
     const third = await vault(["status"]);
-    expect(outLines(third.io)).toContain("2 notes have a bad version on the server; 1 pushed back.");
+    expect(outLines(third.io)).toContain("2 notes met a version on the server that is not the note; 1 pushed back.");
     expect(pushes()).toEqual(["2"]);
   });
 
@@ -466,11 +466,11 @@ describe("vault status", () => {
     expect(first.code).toBe(0);
     expect(first.io.stdout()).toBe(note("a.md", "First."));
     expect(pushes()).toEqual([]);
-    // The server loses a.md's version.
-    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+    // The server loses a.md's version: what it holds now cannot be read.
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     const second = await withKey(["get", "a.md"]);
     expect(second.code).toBe(0);
-    expect(second.io.stdout()).toBe(`The server had an older version of a.md; your version was saved again as revision 3.\n${note("a.md", "First.", 2)}`);
+    expect(second.io.stdout()).toBe(`The server had a version of a.md that could not be read; your version was saved again as revision 3.\n${note("a.md", "First.", 2)}`);
     expect(pushes()).toEqual(["2"]);
   });
 
@@ -800,11 +800,11 @@ describe("vault put", () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await api.seal(VAULT_1, note("b.md", "First."), { id: itemId(2) });
     await withKey(["get", "a.md"]);
-    // After this machine's last pull, the server loses b.md's version.
-    await api.replace(VAULT_1, itemId(2), note("b.md", "An old version.", 1), { saveCount: 1 });
+    // After this machine's last pull, the server loses b.md's version: what it holds now cannot be read.
+    await api.replace(VAULT_1, itemId(2), "---\npath: b.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     const put = await withKey(["put", "a.md", "-"], note("a.md", "Edited here."));
     expect(put.code).toBe(0);
-    expect(outLines(put.io)).toEqual([`Saved a.md (item ${itemId(1)}, revision 2).`, "The server had an older version of b.md; your version was saved again as revision 3."]);
+    expect(outLines(put.io)).toEqual([`Saved a.md (item ${itemId(1)}, revision 2).`, "The server had a version of b.md that could not be read; your version was saved again as revision 3."]);
     // The save of a.md is based on revision 1; the push-back of b.md on the refused version's revision 2.
     expect(pushes()).toEqual(["1", "2"]);
     expect((await withKey(["get", "b.md"])).out).toBe(note("b.md", "First.", 2));
@@ -914,13 +914,13 @@ describe("vault trash", () => {
     expect(listed.out).not.toContain("\u000b");
   });
 
-  it("a refused version of a deleted note is ignored: nothing is sent, the entry stays, and status counts the bad version on the server", async () => {
+  it("a refused version of a deleted note is ignored: nothing is sent, the entry stays, and status counts the version on the server that is not the note", async () => {
     await trashed();
-    // The server holds a live version of the item again, one whose count fell behind.
-    await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 1), { saveCount: 1 });
+    // The server holds a live version of the item again, one that cannot be read: its save count is 0, which is not the form.
+    await api.restore(VAULT_1, itemId(1), note("a.md", "Bad version.", 0), { saveCount: 0 });
     await vault(["pull"]);
     const { out } = await withKey(["status"]);
-    expect(out).toContain("1 note has a bad version on the server; none pushed back.");
+    expect(out).toContain("1 note met a version on the server that is not the note; none pushed back.");
     expect(pushes()).toEqual([]);
     expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
   });

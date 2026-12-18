@@ -154,9 +154,17 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     return resolveVault(wanted, key);
   };
 
-  /** Says what each push-back did: the server had a bad or an older version, and this machine's version is back over it. */
+  /**
+   * Says what each push-back did. The server's version was refused, because it could not
+   * be read, or it was a concurrent edit, made on a device that had not seen this machine's
+   * last change: then its text is kept as a conflict copy, which the sentence names.
+   */
   const reportRepaired = (repaired: readonly Repaired[]): void => {
-    for (const back of repaired) line(`The server had an older version of ${back.path === null ? `note ${back.id}` : safe(back.path)}; your version was saved again as revision ${back.revision}.`);
+    for (const back of repaired) {
+      const what = back.path === null ? `note ${back.id}` : safe(back.path);
+      if (back.copy !== undefined) line(`The server had another version of ${what}, written on a device that had not seen your last change. Your version was saved again as revision ${back.revision}, and that one is kept as a conflict copy: ${safe(back.copy.path)}.`);
+      else line(`The server had a version of ${what} that could not be read; your version was saved again as revision ${back.revision}.`);
+    }
   };
 
   /** Whether a passphrase is at hand that needs no prompt (`--key-stdin` or the environment). */
@@ -198,7 +206,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
 
   /** What a save became, in one line. */
   const reportSave = (result: PushResult, path: string): void => {
-    const copy = result.conflictCopies[0];
+    // A copy of the server's text (a concurrent edit) is not this save's: the push says it as any other copy.
+    const copy = result.conflictCopies.find((made) => made.because !== "concurrent");
     if (copy) {
       line(
         copy.because === "path-taken"
@@ -372,7 +381,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         line(`Local changes: ${state.state.outbox.length - conflicts - restores - kept} waiting, ${conflicts} in conflict, ${restores} to restore${kept > 0 ? `, ${kept} kept, not pushed` : ""}`);
         if (state.bad.size > 0) {
           const answered = Object.entries(state.state.marks).filter(([id, marks]) => marks.includes("refused-version") && !state.state.outbox.some((entry) => entry.id === id && entry.answers !== undefined)).length;
-          line(`${state.bad.size === 1 ? "1 note has" : `${state.bad.size} notes have`} a bad version on the server; ${answered === 0 ? "none" : answered} pushed back.`);
+          line(`${state.bad.size === 1 ? "1 note met" : `${state.bad.size} notes met`} a version on the server that is not the note; ${answered === 0 ? "none" : answered} pushed back.`);
         }
         if (state.aside.length > 0) line(`Kept aside, with no version of this machine to put back: ${state.aside.join(", ")}`);
         reportRepaired(state.repaired);

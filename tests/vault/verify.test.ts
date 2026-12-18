@@ -278,14 +278,11 @@ describe("what the check refuses", () => {
   };
 
   /** Each makes the server hold a refused version of item 1, whose accepted version here is revision 2 with count 2. */
-  /** Each row: what makes the server hold a refused version of item 1, whose accepted version here is revision 2 with count 2, and how that container is met when the server hands it back after it was answered: one that cannot be read was answered and gets nothing; a valid one is in the list of the id, so it is a replay. */
-  const refused: [string, () => Promise<unknown>, "unanswered" | "replayed"][] = [
-    ["a lower count", () => api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 }), "replayed"],
-    ["a missing count", () => api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null }), "unanswered"],
-    ["a count in another form", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null }), "unanswered"],
-    ["a count over the largest one", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 9007199254740992\n---\nToo large.\n", { saveCount: null }), "unanswered"],
-    ["the same count with another text", () => api.replace(VAULT_1, itemId(1), note("a.md", "Another text.", 2), { saveCount: 2 }), "replayed"],
-    ["the same count with the same text in another container", () => api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 }), "replayed"],
+  /** Each row: what makes the server hold a version of item 1 that cannot be read, whose accepted version here is revision 2 with count 2. Handed back after it was answered, it gets nothing. */
+  const refused: [string, () => Promise<unknown>][] = [
+    ["a missing count", () => api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null })],
+    ["a count in another form", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null })],
+    ["a count over the largest one", () => api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 9007199254740992\n---\nToo large.\n", { saveCount: null })],
     [
       "a version that does not open",
       async () => {
@@ -294,15 +291,14 @@ describe("what the check refuses", () => {
         bytes[bytes.length - 1] ^= 0xff;
         serverItem(itemId(1)).container = bytes;
       },
-      "unanswered",
     ],
     // Rule 4 looks at all three keys of the meta (section 3): a text container of another mime is not a note either.
-    ["a version whose meta has the mime text/plain", () => foreignVersion({ mime: "text/plain" }), "unanswered"],
-    ["a version whose meta has the mime application/json", () => foreignVersion({ mime: "application/json" }), "unanswered"],
-    ["a version whose kind is binary", () => foreignVersion({ mime: "application/octet-stream", kind: "binary" }), "unanswered"],
+    ["a version whose meta has the mime text/plain", () => foreignVersion({ mime: "text/plain" })],
+    ["a version whose meta has the mime application/json", () => foreignVersion({ mime: "application/json" })],
+    ["a version whose kind is binary", () => foreignVersion({ mime: "application/octet-stream", kind: "binary" })],
   ];
 
-  it.each(refused)("%s: refused, our version stays, and it is pushed back once with the next count", async (_name, makeBad, metAgain) => {
+  it.each(refused)("%s: refused, our version stays, and it is pushed back once with the next count", async (_name, makeBad) => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
@@ -334,16 +330,14 @@ describe("what the check refuses", () => {
       expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", revision: badRevision + 1 });
 
-      // The server hands the same container back once more: it was answered, so nothing is sent again. One that cannot be read is met as answered; a valid one is in the list of the id, so it is a replay.
+      // The server hands the same refused container back once more: it was answered, so nothing is sent again.
       api.handBack(VAULT_1, itemId(1), bad);
       await pullUnlocked(cache);
-      const again = await verifyUnlocked(cache, account);
-      if (metAgain === "unanswered") expect(again).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
-      else expect(again).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toHaveLength(2);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n" });
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: metAgain === "unanswered" ? ["refused-version"] : ["refused-version", "replayed-version"] }, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
     } finally {
       await stop();
     }
@@ -439,7 +433,7 @@ describe("what the check refuses", () => {
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
       const { cache } = await opened();
-      await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
       // An answer outside the contract: a live item at revision 0.
       serverItem(itemId(1)).revision = 0;
       await pullUnlocked(cache);
@@ -461,8 +455,8 @@ describe("what the check refuses", () => {
       const { cache, found } = await opened();
       expect(found.refused).toEqual([]);
       expect(cache.state().counts[itemId(1)]).toBe(9);
-      // The server hands an older version back.
-      await api.replace(VAULT_1, itemId(1), note("a.md", "Old.\n", 3), { saveCount: 3 });
+      // The server hands a version back that cannot be read.
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nOld.\n", { saveCount: null });
       await pullUnlocked(cache);
       expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
       expect(cache.state().outbox).toEqual([]);
@@ -495,22 +489,21 @@ describe("what the check refuses", () => {
     }
   });
 
-  it("a refused version met in a 409 body: our version goes back over it before any same-text rule or conflict copy", async () => {
+  it("a concurrent edit met in a 409 body, with an unpushed edit of ours: the conflict rule decides before any same-text rule or conflict copy, and here the edit is merged, since the server's text is what it started from", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
       const { cache } = await opened();
       await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.", 2) });
-      // After this machine's last pull, the server loses the note's version: the same text as our base, at the base's count, in another container.
+      // After this machine's last pull, the server holds the same text as our base, at the base's count, in another container.
       await api.replace(VAULT_1, itemId(1), note("a.md", "First.", 1), { saveCount: 1 });
-      const badHash = hashOfServer(itemId(1));
+      const otherHash = hashOfServer(itemId(1));
       const result = await pushPulled(cache, deps());
-      expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
-      expect(result.conflictCopies).toEqual([]);
-      expect(result.sameText).toBe(0);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
+      expect([result.repaired, result.conflictCopies, result.sameText]).toEqual([[], [], 0]);
+      expect(result.merged).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 3));
       expect(pushes()).toEqual(["1", "2"]);
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, containers: { [itemId(1)]: expect.arrayContaining([badHash]) }, marks: { [itemId(1)]: ["refused-version"] }, outbox: [] });
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([otherHash]) }, marks: { [itemId(1)]: ["concurrent-edit"] }, outbox: [] });
     } finally {
       await stop();
     }
@@ -521,7 +514,7 @@ describe("what the check refuses", () => {
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
       const { cache } = await opened();
-      await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
       const badHash = hashOfServer(itemId(1));
       await pullUnlocked(cache);
       await verifyUnlocked(cache, account);
@@ -618,7 +611,7 @@ describe("where the check runs", () => {
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
       const { cache } = await opened();
-      await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
       const badHash = hashOfServer(itemId(1));
       await pullUnlocked(cache);
       await verifyUnlocked(cache, account);
@@ -648,7 +641,7 @@ describe("where the check runs", () => {
       expect(pushes()).toEqual([]);
 
       // A refused version of a note this machine has a version of: ours goes back, in the same command.
-      await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
       const third = await openVault(VAULT_1, account, me);
       expect(third.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
       expect(pushes()).toEqual(["2"]);
@@ -683,7 +676,7 @@ describe("a run that stopped between two saves of the check", () => {
     }
   });
 
-  it("after such a stop, an older version the server hands back at a new revision is refused: the accepted version still counts as the highest seen", async () => {
+  it("after such a stop, an older version the server hands back at a new revision is a concurrent edit, not a replay: the recovered count is still the highest seen", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "Third.", 3), { id: itemId(1) });
@@ -691,11 +684,12 @@ describe("a run that stopped between two saves of the check", () => {
       loseCounts(cache, itemId(1));
       await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
       await pullUnlocked(cache);
-      const found = await verifyUnlocked(cache, account);
-      expect(found).toMatchObject({ refused: [itemId(1)], staged: [{ id: itemId(1), path: "a.md" }] });
-      // Ours is still the note, and the push-back that waits carries a count one over the highest seen.
+      const found = await verifyUnlocked(cache, account, { now: () => NOW });
+      expect(found.staged).toEqual([{ id: itemId(1), path: "a.md", copy: { id: expect.stringMatching(/^[0-9a-f-]{36}$/), path: "a (conflict copy 2026-12-17 143005 UTC).md", kept: false } }]);
+      expect([found.refused, found.aside, found.unanswered, found.ignored]).toEqual([[], [], [], []]);
+      // Ours is still the note, and the push-back that waits carries a count one over the highest seen; the other text waits as a conflict copy.
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Third.\n");
-      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", save_count: 4 })]);
+      expect(cache.state().outbox).toEqual(expect.arrayContaining([expect.objectContaining({ id: itemId(1), state: "restore", save_count: 4 }), expect.objectContaining({ is_copy: true })]));
       expect(state(cache).counts).toEqual({ [itemId(1)]: 3 });
       expect(pushes()).toEqual([]);
     } finally {

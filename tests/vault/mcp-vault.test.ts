@@ -487,13 +487,13 @@ describe("what a tool changed in the vault", () => {
     expect(parsed(await call("vault_search", { query: "" })).pushed_back).toEqual([]);
     expect(parsed(await call("vault_read", { path: "a.md" })).pushed_back).toEqual([]);
     expect(parsed(await call("vault_backlinks", { path: "a.md" })).pushed_back).toEqual([]);
-    // The server hands an older version of the note back: a read tool pushes ours over it in the same call, and says so.
-    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", "", 1), { saveCount: 1 });
+    // The server holds a version of the note that cannot be read: a read tool pushes ours over it in the same call, and says so.
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     const read = parsed(await call("vault_read", { path: "a.md" }));
     expect([read.body, read.pushed_back]).toEqual(["First.\n", [{ id: itemId(1), path: "a.md", revision: 3 }]]);
     expect(parsed(await call("vault_search", { query: "" })).pushed_back).toEqual([]);
     // A write sends the push-backs the check staged, and names them too.
-    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version again.", "", 1), { saveCount: 1 });
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     const written = parsed(await call("vault_write", { path: "b.md", body: "New." }));
     expect([written.pushed, written.pushed_back]).toEqual([true, [{ id: itemId(1), path: "a.md", revision: 5 }]]);
     expect(await liveText(itemId(1))).toBe(note("a.md", "First.", "", 3));
@@ -580,8 +580,8 @@ describe("marks, and what is a conflict copy (rule 11)", () => {
   it("a note whose version this machine pushed back over a refused one stays marked (section 9)", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     expect(parsed(await call("vault_read", { path: "a.md" })).marks).toEqual([]);
-    // The server hands an older version back: this machine's goes back over it.
-    await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", "", 1), { saveCount: 1 });
+    // The server holds a version that cannot be read: this machine's goes back over it.
+    await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
     const after = parsed(await call("vault_read", { path: "a.md" }));
     expect([after.body, after.marks]).toEqual(["First.\n", ["refused-version"]]);
   });
