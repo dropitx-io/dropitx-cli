@@ -52,7 +52,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   edit, since each device counts what it has seen: it is never refused and never dropped.
   After a delete it brings the note back. On a note this machine holds, its own text stays
   (saved once more and pushed on the revision the server reports) and the other text
-  becomes a conflict copy; with an edit of its own waiting, the conflict rule decides. The
+  becomes a conflict copy; with an edit of its own waiting, the conflict rule decides. On
+  a live note the highest count this machine has seen never goes down: it stays the higher
+  of that one and the concurrent version's count. The
   state keeps the SHA-256 of the last 128 containers of each item (when the list is full,
   the oldest goes) and the marks of section 9: `refused-version`, `replayed-version`,
   `back-after-delete` and `concurrent-edit`. The check saves its state once per 100

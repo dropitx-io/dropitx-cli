@@ -567,7 +567,8 @@ function conflictUndone(entry: PendingChange, accepted: VaultItem | null, trashe
  *   becomes a conflict copy, as any conflict does.
  * - On a note this device holds, with an unpushed edit of ours, the conflict rule decides:
  *   the version is the server's, the entry becomes a conflict, and the push makes our text
- *   a conflict copy.
+ *   a conflict copy. The highest count synced for the id stays the higher of that one and
+ *   the version's count: on a live note it never goes down.
  * - On a note this device holds, its own text stays: saved once more and pushed on the
  *   revision the server reports (only from a revision of 1 or more), and the other
  *   version's text becomes a conflict copy, once per container. A copy that cannot be
@@ -577,15 +578,16 @@ async function concurrent(cache: VaultCache, account: UnlockedAccount, id: strin
   const { state } = pass;
   const accepted = cache.accepted(id);
   const waiting = waitingEdit(state.outbox, id);
-  /** The version is the note, and the device counts on from its count. */
-  const takeAsTheNote = (): void => {
+  /** The version is the note, and the device remembers `count` as the highest it synced for the id. */
+  const takeAsTheNote = (count: number): void => {
     cache.saveAccepted(item);
     cache.removeRefused(id);
-    state.counts = { ...state.counts, [id]: note.saveCount as number };
+    state.counts = { ...state.counts, [id]: count };
     state.containers = { ...state.containers, [id]: withContainer(state.containers[id], hash) };
   };
   if (accepted === null) {
-    takeAsTheNote();
+    // After a delete the device counts on from the version's count (section 9, "After a delete, the note can come back").
+    takeAsTheNote(note.saveCount as number);
     state.marks = { ...state.marks, [id]: withMark(state.marks[id], "back-after-delete") };
     if (waiting !== undefined) {
       const { base_blob: _blob, base_dek_wrapped: _dek, ...edit } = waiting;
@@ -595,7 +597,8 @@ async function concurrent(cache: VaultCache, account: UnlockedAccount, id: strin
   }
   state.marks = { ...state.marks, [id]: withMark(state.marks[id], "concurrent-edit") };
   if (waiting !== undefined) {
-    takeAsTheNote();
+    // On a live note the highest count never goes down (section 9: a client remembers, for each id, the highest count among the versions it has synced). A concurrent version's count can be lower than one this device synced before: remembered as it is, the next version at that higher count, in another container, would pass for newer and replace our text with no copy.
+    takeAsTheNote(Math.max(state.counts[id] ?? 0, note.saveCount as number));
     state.outbox = withEntry(state.outbox, { ...waiting, state: "conflict", base_revision: item.revision });
     return { kind: "accepted" };
   }

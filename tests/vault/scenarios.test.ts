@@ -97,6 +97,43 @@ describe("one device deletes while the other edits", () => {
   });
 });
 
+describe("a note with an edit waiting meets a concurrent version of a lower count", () => {
+  it("the device keeps its highest count: the next version at that count, in another container, is a concurrent edit too, so our text stays and the other becomes a conflict copy", async () => {
+    const ROOT = "one.md line one\none.md line two";
+    const id = await world.seed("one.md", ROOT);
+    const { a, b } = await two();
+    await world.step("a edits, online", async () => {
+      await a.edit("one.md", `${ROOT}\nA1, by a`);
+      await a.sync();
+    });
+    await world.step("b syncs", () => b.sync(false));
+    await world.step("a edits, away", () => a.edit("one.md", `${ROOT}\nA1, by a\nA2, by a`));
+    /** Another device saves the note from an older text, with the count that follows from it. */
+    const elsewhere = (body: string, count: number): Promise<unknown> => api.replace(VAULT_1, id, note("one.md", body, count), { saveCount: count });
+    // The server holds a version written from the first text, at its count: lower than the highest this device synced.
+    const c1 = `${ROOT}\nC1, by another device`;
+    world.edits.push({ by: "another device", lines: ["C1, by another device"], content: note("one.md", c1, 1) });
+    await world.step("the server holds a concurrent version at count 1", () => elsewhere(c1, 1));
+    await world.step("a comes back", () => a.sync(false));
+    // The concurrent version keeps the note and our waiting edit becomes a conflict copy. The highest count this device synced for the note does not go down: it is 2, not the concurrent version's 1.
+    expect(a.cache.state().counts[id]).toBe(2);
+    // So a version at count 2, in a container this device never synced, is a concurrent edit too, not a newer version.
+    const c2 = `${ROOT}\nC2, by another device`;
+    world.edits.push({ by: "another device", lines: ["C2, by another device"], content: note("one.md", c2, 2) });
+    await world.step("the server holds a version at count 2, in another container", () => elsewhere(c2, 2));
+    await world.step("a comes back", () => a.sync(false));
+    const notes = await a.notes();
+    // Our text stays the note, the other version's text is a conflict copy, and our edit is still in its own copy.
+    expect(notes).toHaveLength(3);
+    expect(lines(notes.find((entry) => entry.path === "one.md")!.body)).toEqual([...lines(ROOT), "C1, by another device"]);
+    const copies = notes.filter((entry) => entry.path !== "one.md").map((entry) => lines(entry.body));
+    expect(copies.some((one) => holds(one, ["C2, by another device"]))).toBe(true);
+    expect(copies.some((one) => holds(one, ["A1, by a", "A2, by a"]))).toBe(true);
+    // Our text was saved once more and pushed back: the server holds it again.
+    expect((await world.live()).find((one) => one.id === id)!.lines).toEqual([...lines(ROOT), "C1, by another device"]);
+  });
+});
+
 describe("one device restores from its trash while another edits", () => {
   it.each(ORDERS)("a restores, b edits, and they come back as %s then %s: the note is back, with the old text and the edit both on every device, each in the note or in a copy", async (first, second) => {
     const id = await world.seed("a.md", OLD);
