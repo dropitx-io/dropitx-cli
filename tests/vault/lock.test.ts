@@ -174,13 +174,20 @@ describe("two real processes", () => {
         "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
         "writeFileSync(ready, \"ready\");",
         "while (!existsSync(go)) await sleep(0.5);",
+        "const tried = Date.now();",
         "let outcome = \"inside\";",
+        "let entered = null;",
+        "let exited = null;",
         "try {",
-        "  await withLock(dir, { pid: process.pid, alive: (pid) => pid !== Number(stalePid) }, async () => { await sleep(120); });",
+        "  await withLock(dir, { pid: process.pid, alive: (pid) => pid !== Number(stalePid) }, async () => {",
+        "    entered = Date.now();",
+        "    await sleep(120);",
+        "    exited = Date.now();",
+        "  });",
         "} catch (error) {",
         "  outcome = error.name === \"LockHeldError\" ? \"refused\" : `error: ${error.message}`;",
         "}",
-        "writeFileSync(result, outcome);",
+        "writeFileSync(result, JSON.stringify({ outcome, tried, entered, exited }));",
         "",
       ].join("\n"),
     );
@@ -192,42 +199,65 @@ describe("two real processes", () => {
   /** A pid no process has: every contender sees the stale lock's owner as dead. */
   const stalePid = "999999";
 
-  /** Runs the rounds, under `label`, on folders prepared by `prepare`. */
+  /** What a contender wrote: how it ended, when it went for the folder, and when it was inside from and to. */
+  interface Attempt {
+    outcome: string;
+    tried: number;
+    entered: number | null;
+    exited: number | null;
+  }
+
+  /**
+   * Runs the rounds, under `label`, on folders prepared by `prepare`. Every contender is up
+   * before any starts, but a machine under load may give one of a pair the processor long
+   * after the other: a process that comes to the folder once the other has been in and out
+   * gets in, as it should. What the lock promises is that never two are inside at once.
+   */
   const roundsOn = async (label: string, prepare: (base: string) => void): Promise<void> => {
     const rounds = Array.from({ length: ROUNDS }, (_, round) => {
       const base = join(folder, `${label}-${round}`);
       mkdirSync(base);
       prepare(base);
-      return { base, outcomes: ["a", "b"].map((name) => ({ go: join(base, `go-${name}`), ready: join(base, `ready-${name}`), result: join(base, `result-${name}`) })) };
+      return { base, attempts: ["a", "b"].map((name) => ({ go: join(base, `go-${name}`), ready: join(base, `ready-${name}`), result: join(base, `result-${name}`) })) };
     });
     const children = rounds.flatMap((round) =>
-      round.outcomes.map((files) => spawn(process.execPath, [join(folder, "contender.mjs"), round.base, files.go, files.ready, files.result, stalePid], { stdio: "pipe" })),
+      round.attempts.map((files) => spawn(process.execPath, [join(folder, "contender.mjs"), round.base, files.go, files.ready, files.result, stalePid], { stdio: "pipe" })),
     );
     noise = "";
     for (const child of children) child.stderr.on("data", (chunk: Buffer) => (noise += chunk.toString("utf8")));
     try {
       // Every contender is up before any starts, so each pair hits the folder together.
-      await waitFor(() => rounds.every((round) => round.outcomes.every((files) => existsSync(files.ready))));
-      for (const round of rounds) for (const files of round.outcomes) writeFileSync(files.go, "go");
-      await waitFor(() => rounds.every((round) => round.outcomes.every((files) => existsSync(files.result))));
+      await waitFor(() => rounds.every((round) => round.attempts.every((files) => existsSync(files.ready))));
+      for (const round of rounds) for (const files of round.attempts) writeFileSync(files.go, "go");
+      await waitFor(() => rounds.every((round) => round.attempts.every((files) => existsSync(files.result))));
     } finally {
       for (const child of children) if (child.exitCode === null) child.kill();
     }
     expect(noise).toBe("");
+    let refused = 0;
     for (const round of rounds) {
-      const outcomes = round.outcomes.map((files) => readFileSync(files.result, "utf8"));
-      expect(outcomes.filter((outcome) => outcome === "inside"), round.base).toHaveLength(1);
-      expect(outcomes.filter((outcome) => outcome === "refused"), round.base).toHaveLength(1);
+      const attempts = round.attempts.map((files) => JSON.parse(readFileSync(files.result, "utf8")) as Attempt);
+      expect(attempts.filter((attempt) => attempt.outcome !== "inside" && attempt.outcome !== "refused"), round.base).toEqual([]);
+      const inside = attempts.filter((attempt) => attempt.outcome === "inside");
+      // Somebody gets in, and never two at once.
+      expect(inside.length, `${round.base}: nobody got in`).toBeGreaterThan(0);
+      if (inside.length === 2) {
+        const [first, second] = inside[0]!.entered! <= inside[1]!.entered! ? inside : [inside[1]!, inside[0]!];
+        expect(second.entered, `${round.base}: two processes inside at once`).toBeGreaterThanOrEqual(first.exited!);
+      }
+      refused += attempts.length - inside.length;
       // Nothing is left: neither a lock nor the file of a stale one.
       expect(readdirSync(round.base).filter((name) => name.startsWith("lock"))).toEqual([]);
     }
+    // In some of the rounds both were after the folder while the other held it or was taking it, so the rounds do test the meeting.
+    expect(refused, `${label}: no round where two processes met`).toBeGreaterThan(0);
   };
 
-  it(`on one stale lock, in ${ROUNDS} rounds started together, exactly one process ends inside each time, and no file is left`, async () => {
+  it(`on one stale lock, in ${ROUNDS} rounds started together, never two processes are inside at once, somebody gets in each time, and no file is left`, async () => {
     await roundsOn("stale", (base) => writeFileSync(join(base, "lock.stale"), JSON.stringify({ pid: Number(stalePid), started_at: old.toISOString() })));
   }, 60_000);
 
-  it(`on a free folder, in ${ROUNDS} rounds started together, exactly one process ends inside each time, and no file is left`, async () => {
+  it(`on a free folder, in ${ROUNDS} rounds started together, never two processes are inside at once, somebody gets in each time, and no file is left`, async () => {
     await roundsOn("free", () => undefined);
   }, 60_000);
 });
