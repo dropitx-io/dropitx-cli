@@ -233,9 +233,13 @@ export class World {
     this.deletedByUser.add(id);
   }
 
+  /** Called after each step, before the promise is checked: a test can print what the story holds there. */
+  afterStep?: (label: string) => Promise<void>;
+
   /** Runs one step of the story, then checks the promise on every device. */
   async step<T>(label: string, action: () => Promise<T>): Promise<T> {
     const out = await action();
+    if (this.afterStep !== undefined) await this.afterStep(label);
     for (const device of this.devices) await device.kept(label);
     return out;
   }

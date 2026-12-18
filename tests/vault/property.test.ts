@@ -21,7 +21,7 @@ import { noteMeta, parseNote } from "../../src/vault/format.js";
 import { isNoteMeta } from "../../src/vault/index.js";
 import { openEntry } from "../../src/vault/sync.js";
 import { itemId, VAULT_1 } from "../fake-api.js";
-import { api, account, serverItem, serverVersion, useDevices, world, type Device } from "./devices.js";
+import { api, account, lines, serverItem, serverVersion, useDevices, world, type Device } from "./devices.js";
 
 useDevices();
 
@@ -36,8 +36,15 @@ function generator(seed: number): () => number {
   };
 }
 
-/** How many stories the suite runs, each from its own seed. `DROPITX_PROPERTY_SEEDS` runs more, for an exploration of 240 seeds or more; a failure names its seed. */
-const SEEDS = Array.from({ length: Number(process.env.DROPITX_PROPERTY_SEEDS ?? 16) }, (_, n) => 2026121800 + n);
+/**
+ * The stories the suite runs, each from its own seed: 16. For an exploration of 240 seeds
+ * or more, `DROPITX_PROPERTY_SEEDS` says how many and `DROPITX_PROPERTY_FIRST` which seed
+ * is the first (as an offset from the first one, 0); a failure names its seed. With
+ * `DROPITX_PROPERTY_TRACE` set, every step of every story is printed with what each device
+ * holds and what the server held, so a failing seed can be read.
+ */
+const SEEDS = Array.from({ length: Number(process.env.DROPITX_PROPERTY_SEEDS ?? 16) }, (_, n) => 2026121800 + Number(process.env.DROPITX_PROPERTY_FIRST ?? 0) + n);
+const TRACING = process.env.DROPITX_PROPERTY_TRACE !== undefined;
 const STEPS = 24;
 
 /** One version an item had on the server: its container, and its text and count when they could be read. */
@@ -97,6 +104,22 @@ describe("with random sequences of the server's answers", () => {
       }
     };
     await remember();
+    if (TRACING) {
+      world.afterStep = async (label): Promise<void> => {
+        await remember();
+        const out = [`seed ${seed}: ${label}`];
+        for (const device of [a, b]) {
+          out.push(`  ${device.name} holds: ${(await device.notes()).map((entry) => `[${lines(entry.body).join(" | ")}]`).join(" ; ") || "(no notes)"}`);
+          for (const entry of device.cache.state().outbox) {
+            const opened = await openEntry(entry, account);
+            out.push(`  ${device.name} waits (${entry.state}, count ${entry.save_count}${entry.answers === undefined ? "" : ", answering a refused version"}): [${lines(opened.body).join(" | ")}]`);
+          }
+          out.push(`  ${device.name} counts: ${JSON.stringify(device.cache.state().counts)}`);
+        }
+        for (const [id, versions] of past) out.push(`  server held, oldest first: ${versions.map((one) => `${one.text === "" ? "unreadable" : `count ${one.count}`} [${lines(one.text.slice(one.text.indexOf("\n---\n", 4) + 5)).join(" | ")}]`).join(" ; ")}`);
+        console.log(out.join("\n"));
+      };
+    }
 
     for (let step = 0; step < STEPS; step++) {
       const roll = next();

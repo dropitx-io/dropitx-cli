@@ -345,18 +345,35 @@ describe("a concurrent edit after a delete", () => {
 
 
 /**
- * A counterexample the property test found (tests/vault/property.test.ts, run on 240
+ * Two counterexamples the property test found (tests/vault/property.test.ts, run on 240
  * seeds), against the promise of format document dbe1e3b, section 9: "They can never make
- * a device drop or replace the text that device holds." It lies in the document's own
- * rules, so it is left for a ruling and not patched here. Rules 1 and 4 have a device save
- * its text once more with a count one higher than any it has seen, so a bad server's
- * refused versions raise that count while the text stays the same. Rule 3 then has a
- * device that was away take that stale text for the note, because its count is over its
- * highest, and its own lines are gone, with no copy. `it.fails` keeps the story runnable:
- * it passes only while the promise is broken. When the document rules on this and this
- * package follows, it fails here, and the `fails` is removed.
+ * a device drop or replace the text that device holds." Both lie in the document's own
+ * rules, so they are left as they are and named here, not patched. `it.fails` keeps each
+ * story runnable: it passes only while the promise is broken. When the document rules on
+ * this and this package follows, each fails here, and the `fails` is removed.
+ *
+ * The rules at work. Rule 3 (a valid version in an unknown container, with a count over the
+ * highest the device has seen, is newer: it is the note) makes the count the only thing
+ * that says which text is the newer one. Rules 1 and 4 (a refused version, and a concurrent
+ * edit, have the device save its own text once more, with a count one higher than any it
+ * has seen) raise that count while the text stays the same. And each device counts what it
+ * has seen, so two texts written from one version can carry one count. In both roads a
+ * device that was away takes a text for the note because its count is over its highest,
+ * and its own lines are gone, with no copy.
+ *
+ * The fix Kaito has sent to the web team: when a device takes a text as newer, the text it
+ * held goes to the trash or becomes a conflict copy; later, an optional key with the hash
+ * of the text a save started from, so a device can tell a text that grew from its own from
+ * one of another lineage.
  */
-describe("an open counterexample from the property test", () => {
+describe("two open counterexamples from the property test", () => {
+  /**
+   * The first road: a push-over raises the count of a text that did not change. A bad server
+   * holds versions that cannot be read, and each device pushes its own text back over them,
+   * saved once more (rules 1 and 4): its highest count rises while its text stays the same.
+   * Rule 3 then has a device that was away take that text for the note, because its count is
+   * over its highest. Seeds on the head of round 3: 52, 87, 99, 121.
+   */
   it.fails("a push-over's count, raised over versions a device never saw, outranks a newer text on a device that was away: that device takes the stale text for the note and its own lines are gone, with no copy", async () => {
     await start();
     try {
@@ -389,6 +406,52 @@ describe("an open counterexample from the property test", () => {
       // b comes back. The promise of section 9: b's line is still on b, in the note or in a copy.
       await sync(b);
       expect((await bodies(b)).join("\n")).toContain("three");
+    } finally {
+      await stop();
+    }
+  });
+  /**
+   * The second road: two lineages of a note stand at one count, and one grows by honest
+   * saves. Two texts are written from one version, so they carry one count; one of them is
+   * saved again (rule 1: one higher), and rule 3 takes it as newer on a device that holds
+   * the other and never saw it. That device's line is gone, with no copy. No device re-saves
+   * a text in this story: only honest saves. From the device's side the hole is that a valid
+   * version in a container it never synced, with a higher count, replaces the text it holds:
+   * the device cannot tell how that count got high. A writer that does not follow the format
+   * reaches the same hole by writing from a refused version (QA's road 2, seeds 30, 50, 105
+   * and 151 before the model of the tests was corrected). Seeds on the head of round 3: 57,
+   * 174, 220.
+   */
+  it.fails("two lineages of a note stand at one count and one grows by honest saves: rule 3 takes it as newer on a device that holds the other, and that device's own line is gone, with no copy", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "one\ntwo", 1), { id: itemId(1) });
+      const a = new VaultCache(VAULT_1, join(home(), "a"));
+      const b = new VaultCache(VAULT_1, join(home(), "b"));
+      const sync = async (cache: VaultCache): Promise<void> => {
+        await pullUnlocked(cache, { now: () => NOW });
+        await verifyUnlocked(cache, account, { now: () => NOW });
+        await pushUnlocked(cache, deps());
+      };
+      const bodies = async (cache: VaultCache): Promise<string[]> => (await buildIndex(cache, account)).notes.map((entry) => entry.body);
+      /** Another device saves the note from a text it names, with the count that follows from it: an honest save, never a re-save of the same text. */
+      const elsewhere = (body: string, count: number): Promise<unknown> => api.replace(VAULT_1, itemId(1), note("a.md", body, count), { saveCount: count });
+      await sync(a);
+      await sync(b);
+      // Another device writes X from the first text: count 2. a takes it and is away from now on.
+      await elsewhere("one\ntwo\nX", 2);
+      await sync(a);
+      expect(await bodies(a)).toEqual(["one\ntwo\nX\n"]);
+      // The server holds Y, written from the first text too: count 2 again, in another container. b takes it.
+      await elsewhere("one\ntwo\nY", 2);
+      await sync(b);
+      // Y's lineage grows by one honest save: count 3.
+      await elsewhere("one\ntwo\nY\nZ", 3);
+      await sync(b);
+      expect(await bodies(b)).toEqual(["one\ntwo\nY\nZ\n"]);
+      // a comes back. The promise of section 9: X is still on a, in the note or in a copy.
+      await sync(a);
+      expect((await bodies(a)).join("\n")).toContain("X");
     } finally {
       await stop();
     }
