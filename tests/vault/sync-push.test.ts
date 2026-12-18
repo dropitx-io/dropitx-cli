@@ -794,13 +794,36 @@ describe("the merge before a conflict copy", () => {
     try {
       await api.seal(VAULT_1, BASE, { id: itemId(1) });
       const local = await pulled();
-      const entry = await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "ONE\ntwo\nthree\n") });
       const accepted = local.accepted(itemId(1))!;
-      expect(entry).toMatchObject({ base_blob: accepted.blob, base_dek_wrapped: accepted.dek_wrapped });
-      expect(local.state().outbox[0]).toMatchObject({ base_blob: accepted.blob });
-      // A new note has no base, nor has an edit based on a revision that is not the accepted one.
+      // A new note has no base, nor has a first write based on a revision that is not the accepted one.
       expect(await stageWrite(local, account, { id: itemId(7), baseRevision: 0, content: note("new.md") })).not.toHaveProperty("base_blob");
       expect(await stageWrite(local, account, { id: itemId(1), baseRevision: 5, content: note("a.md", "ONE\ntwo\nthree\n") })).not.toHaveProperty("base_blob");
+      // A second write continues the first only when the first kept a base. This one kept none, so the entry takes the accepted version at the revision it is based on.
+      const entry = await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "ONE\ntwo\nthree\n") });
+      expect(entry).toMatchObject({ base_blob: accepted.blob, base_dek_wrapped: accepted.dek_wrapped });
+      expect(local.state().outbox.find((waiting) => waiting.id === itemId(1))).toMatchObject({ base_blob: accepted.blob });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(m) a save that replaces a write still waiting continues that edit: the push merges against the version the first write started from, and never writes over a change that edit never saw", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "one\ntwo\n"), { id: itemId(1) });
+      const local = await pulled();
+      // A first save waits. Then another device changes the note, and this machine pulls that.
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "one\ntwo\nthree\n", 2) });
+      await api.replace(VAULT_1, itemId(1), note("a.md", "FIRST\ntwo\n", 2), { saveCount: 2 });
+      await pullUnlocked(local, { now: () => NOW });
+      await verifyUnlocked(local, account, { now: () => NOW });
+      // The same text is saved again, from what the user still has, with one line more.
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 2, content: note("a.md", "one\ntwo\nthree\nfour\n", 3) });
+      const result = await pushUnlocked(local, deps());
+      // The other device's change and the edit are both in the note.
+      expect(result.merged).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "FIRST\ntwo\nthree\nfour\n", 4));
+      expect(local.state().outbox).toEqual([]);
     } finally {
       await stop();
     }

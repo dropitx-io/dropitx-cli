@@ -599,7 +599,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const account = await key.get();
         const cache = new VaultCache(target);
         const outcome = await orFail(() => withLock(cache.dir, proc, () => restoreTrashed(cache, account, id)));
-        if (outcome.kind === "back") return line(`The note is back: ${safe(outcome.path)} (item ${id}, revision ${outcome.revision}).`);
+        if (outcome.kind === "back") {
+          line(`The note is back: ${safe(outcome.path)} (item ${id}, revision ${outcome.revision}).`);
+          if (outcome.copy !== undefined) line(`An edit of this note that was waiting to put it back is saved as a conflict copy: ${safe(outcome.copy.path)} (item ${outcome.copy.id}).`);
+          return;
+        }
         if (outcome.kind === "copied") {
           if (outcome.revision !== null && outcome.failure === undefined) return line(`The note is back already (another device brought it back), so the trash copy is saved as a conflict copy: ${safe(outcome.path)} (item ${outcome.id}, revision ${outcome.revision}).`);
           return ctx.fail(`Error: The note is back already, so the trash copy became a conflict copy: ${safe(outcome.path)}. ${outcome.failure ?? "It was not pushed."}`);

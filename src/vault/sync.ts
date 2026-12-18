@@ -300,7 +300,9 @@ async function sealEntry(
 /**
  * Stages one write: the note is sealed here and now, under a fresh data key, and the
  * outbox holds the sealed container and nothing else. A second write for the same item
- * replaces the first, so two saves in a row never conflict with each other. A write for
+ * replaces the first, so two saves in a row never conflict with each other, and continues
+ * it: it keeps the version that edit started from as the base of a merge, and is a conflict
+ * for the push to settle when the note moved on since. A write for
  * an item this machine holds as deleted goes out on the tombstone's revision, which puts
  * the note back; one that still answers a refused version keeps answering it. An edit of an
  * accepted version keeps that version sealed with it, as the base of a merge.
@@ -327,9 +329,14 @@ export async function stageWrite(
     },
     opts.now ?? (() => new Date()),
   );
-  // The entry keeps the version the edit started from, when that is the accepted one: the base of a merge.
+  // The entry keeps the version the edit started from, the base of a merge: the accepted one at the revision it is based on.
   const accepted = cache.accepted(write.id);
-  if (accepted !== null && accepted.revision === entry.base_revision && entry.state === "pending") {
+  if (previous?.base_blob !== undefined && previous.base_dek_wrapped !== undefined && entry.state === "pending") {
+    // A save that replaces a write still waiting continues that edit: it started from the version that write started from, not from one accepted since (section 9: a merge is made against the version both started from). When the note moved on since, it is a conflict for the push to settle: sent as it stands, it would write over a change the edit never saw.
+    entry.base_blob = previous.base_blob;
+    entry.base_dek_wrapped = previous.base_dek_wrapped;
+    if (accepted === null || accepted.revision !== previous.base_revision) entry.state = "conflict";
+  } else if (accepted !== null && accepted.revision === entry.base_revision && entry.state === "pending") {
     entry.base_blob = accepted.blob;
     entry.base_dek_wrapped = accepted.dek_wrapped;
   }
@@ -1210,8 +1217,12 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
 
 /** How bringing a deleted note back from the trash ended. */
 export type RestoreOutcome =
-  /** The note is back, under its own id: its path (the next free one when another live note had that of the trash copy), and the revision the server gave it. */
-  | { kind: "back"; path: string; revision: number }
+  /**
+   * The note is back, under its own id: its path (the next free one when another live note
+   * had that of the trash copy), the revision the server gave it, and `copy` when an edit
+   * of the note was waiting to put it back: that edit became a conflict copy.
+   */
+  | { kind: "back"; path: string; revision: number; copy?: { id: string; path: string } }
   /**
    * The note is back on this device already, because another device brought it back, so
    * the trash copy did not replace it: it became a conflict copy, a new item `id` at
@@ -1239,8 +1250,9 @@ const STAYS_IN_TRASH = "The note stays in the trash: run `dropitx vault restore`
  * tombstone: the API restores the item. When another live note on this device has the path
  * of the trash copy, the restored note gets the next free path. When the note is back on
  * this device already, the trash copy does not replace it: it becomes a conflict copy
- * (`copyTrashed`). When the server did not take a restore, the entry stays in the trash and
- * nothing else is made: no copy, and no entry in the outbox.
+ * (`copyTrashed`). An edit of the note that waits to put it back becomes a conflict copy
+ * first, so the restore never drops it. When the server did not take a restore, the entry
+ * stays in the trash and nothing else is made for it: no copy, and no entry in the outbox.
  */
 export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount, id: string, deps: PushDependencies = {}): Promise<RestoreOutcome> {
   const now = deps.now ?? (() => new Date());
@@ -1261,6 +1273,14 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   // Another live note on this device may have the path of the trash copy: the restored note gets the next free path.
   const live = await buildIndex(cache, account);
   const path = live.hasPath(note.path) ? nextFreePath(note.path, live.notes.map((other) => other.path)) : note.path;
+  // An edit of this note that waits to put it back is not dropped by the restore: it becomes a conflict copy, as when a version from another device brings the note back (section 9).
+  const waiting = waitingEdit(cache.state().outbox, id);
+  let copy: { id: string; path: string } | undefined;
+  if (waiting !== undefined) {
+    const staged = await stageCopy(account, await openEntry(waiting, account), id, now, (other: string) => live.hasPath(other));
+    cache.saveState({ ...cache.state(), outbox: withEntry(withoutEntry(cache.state().outbox, id), staged.entry) });
+    copy = { id: staged.entry.id, path: staged.path };
+  }
   const count = (cache.state().counts[id] ?? 0) + 1;
   let entry: PendingChange;
   try {
@@ -1284,7 +1304,15 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   }
   recordTaken(cache, entry, sent.meta);
   cache.removeTrash(id);
-  return { kind: "back", path, revision: sent.meta.revision };
+  // The copy goes out now, as the copies the check stages do. One the server or the network refuses waits for a later push.
+  if (copy !== undefined) {
+    try {
+      await pushPulled(cache, { unlock: async () => account, now, wait }, [copy.id]);
+    } catch {
+      // The push stopped on the network: the copy is safe in the outbox.
+    }
+  }
+  return { kind: "back", path, revision: sent.meta.revision, ...(copy === undefined ? {} : { copy }) };
 }
 
 /**

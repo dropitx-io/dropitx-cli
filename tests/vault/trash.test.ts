@@ -359,6 +359,28 @@ describe("a restore from the trash (the fourth draft, section 9, Deletes)", () =
       await stop();
     }
   });
+
+  it("with an edit of the same note waiting to put it back: the note comes back from the trash, and the edit becomes a conflict copy; it is never dropped", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "Gone.", 3));
+      // The user edited the deleted note on this machine; the edit waits to put it back.
+      await stageWrite(cache, account, { id, baseRevision: 2, content: note("a.md", "Gone.\nEdited here.", 4) });
+      expect(cache.state().outbox).toMatchObject([{ id, state: "restore" }]);
+      const outcome = await restoreTrashed(cache, account, id, { now: () => NOW, wait: async () => undefined });
+      expect(outcome).toMatchObject({ kind: "back", path: "a.md", revision: 3, copy: { path: COPY } });
+      expect(await serverText(id)).toBe(note("a.md", "Gone.", 4));
+      expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
+        [
+          ["a.md", "Gone.\n"],
+          [COPY, "Gone.\nEdited here.\n"],
+        ].sort(),
+      );
+      expect(cache.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
 });
 
 describe("a deleted note and a refused version of it", () => {
