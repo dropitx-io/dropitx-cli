@@ -739,7 +739,11 @@ export async function verifyUnlocked(cache: VaultCache, account: UnlockedAccount
 export interface PushDependencies {
   /** Unlocks the account key when the push first needs it: the check on what it pulled or on the item in a 409 answer, a conflict, or a new note whose path must be checked. */
   unlock?: () => Promise<UnlockedAccount>;
-  /** True when a key is at hand that needs no prompt: the push checks what it pulled before it sends anything. */
+  /**
+   * True when a key is at hand that needs no prompt: the push checks what it pulled before
+   * it sends anything, and files an edit over a tombstone at the next free path. Without
+   * one, that edit goes out as it was sealed: a path is inside the container.
+   */
   keyAtHand?: boolean;
   /** Waits the seconds Retry-After named. Default: a timer. Injected, so no test sleeps. */
   wait?: (seconds: number) => Promise<void>;
@@ -752,8 +756,12 @@ export interface PushResult {
   pushed: { id: string; revision: number }[];
   /** Of `pushed`, the ones that were conflict copies: made in this push, or left waiting by an earlier one. */
   pushedCopies: string[];
-  /** Of `pushed`, the ones that put a deleted note back: it was deleted on another device, and an edit made here brings it back. */
-  restored: { id: string; revision: number }[];
+  /**
+   * Of `pushed`, the ones that put a deleted note back: it was deleted on another device,
+   * and an edit made here brings it back. `path` is there when the note got the next free
+   * path, because another live note on this device had its own (section 9).
+   */
+  restored: { id: string; revision: number; path?: string }[];
   /** Of `pushed`, the ones that put this machine's version back over a refused one on the server. */
   repaired: Repaired[];
   /** Of `pushed`, the ones that merged a local edit with a change made on another device: both are in the note. */
@@ -919,6 +927,8 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   };
   /** How many times each entry has been merged in this push. */
   const merges = new Map<string, number>();
+  /** The edits over a tombstone that went out at another path, and that path: the result names them. */
+  const movedPaths = new Map<string, string>();
   /** The entries that go out as a merged text, and the path of each: the result names them. */
   const merging = new Set<string>();
   const mergedPaths = new Map<string, string>();
@@ -964,6 +974,8 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
     }
 
     let failure: string | null = null;
+    /** Set once the edit over a tombstone was looked at: its count and its path are right. */
+    let filed = false;
     settle: for (;;) {
       // Sent as it is until the server takes it or keeps another version. An entry that puts a
       // deleted note back is sent again when the answer shows a tombstone (the first one, or a newer
@@ -975,12 +987,25 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           break settle;
         }
         // An edit that goes back over a tombstone carries a count one over the highest one seen: it
-        // may have been staged before a higher count was synced.
-        if (entry.state === "restore" && entry.answers === undefined && (entry.save_count ?? 0) < (state.counts[entry.id] ?? 0) + 1) {
-          const account = await key();
-          entry = await sealEntry(cache, account, { id: entry.id, baseRevision: entry.base_revision, content: (await openEntry(entry, account)).content, state: "restore", sealedAt: entry.sealed_at }, now);
-          state = { ...state, outbox: withEntry(state.outbox, entry) };
-          cache.saveState(state);
+        // may have been staged before a higher count was synced. With a key at hand it also goes
+        // out at the next free path when another live note on this device has its own (section 9).
+        // Without one, the sealed entry goes as it is: a path is inside the container, and none can be seen.
+        if (entry.state === "restore" && entry.answers === undefined && !filed) {
+          filed = true;
+          const raise = (entry.save_count ?? 0) < (state.counts[entry.id] ?? 0) + 1;
+          if (raise || deps.keyAtHand === true) {
+            const account = await key();
+            const local = await openEntry(entry, account);
+            const live = await buildIndex(cache, account);
+            const holder = live.noteAt(local.path);
+            const path = holder !== null && holder.id !== entry.id ? nextFreePath(local.path, live.notes.map((other) => other.path)) : local.path;
+            if (path !== local.path) movedPaths.set(entry.id, path);
+            if (path !== local.path || raise) {
+              entry = await sealEntry(cache, account, { id: entry.id, baseRevision: entry.base_revision, content: path === local.path ? local.content : withSaveCount(local.content, path, entry.save_count ?? 0), state: "restore", sealedAt: entry.sealed_at }, now);
+              state = { ...state, outbox: withEntry(state.outbox, entry) };
+              cache.saveState(state);
+            }
+          }
         }
         const sentBase = entry.base_revision;
         const restoring = entry.state === "restore" && entry.answers === undefined;
@@ -993,7 +1018,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           state = recordTaken(cache, entry, answered.meta);
           result.pushed.push({ id: entry.id, revision: answered.meta.revision });
           if (entry.is_copy === true) result.pushedCopies.push(entry.id);
-          if (restoring) result.restored.push({ id: entry.id, revision: answered.meta.revision });
+          if (restoring) result.restored.push({ id: entry.id, revision: answered.meta.revision, ...(movedPaths.has(entry.id) ? { path: movedPaths.get(entry.id) } : {}) });
           if (entry.answers !== undefined) {
             const copy = copies.get(entry.id);
             result.repaired.push({ id: entry.id, path: paths.get(entry.id) ?? null, revision: answered.meta.revision, ...(copy === undefined ? {} : { copy: { id: copy.id, path: copy.path } }) });

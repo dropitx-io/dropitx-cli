@@ -405,6 +405,66 @@ describe("the conflict path", () => {
     }
   });
 
+  it("(e) an edit over a tombstone whose path another live note has goes out at the next free path: ` 2` before `.md`", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      api.tombstone(VAULT_1, itemId(1));
+      // After the delete, another note was made at that path, and this device pulls it with the tombstone.
+      await api.seal(VAULT_1, note("a.md", "New at the path."), { id: itemId(2) });
+      const result = await pushUnlocked(local, deps());
+      expect(summary(result)).toEqual({ pushed: [{ id: itemId(1), revision: 3 }], copies: [], same: 0, waiting: 0, failure: undefined });
+      // The result names the path the note got, since it is not the one the edit had.
+      expect(result.restored).toEqual([{ id: itemId(1), revision: 3, path: "a 2.md" }]);
+      expect(await serverText(itemId(1))).toBe("---\npath: a 2.md\ndx-save-count: 2\n---\nEdited here.\n");
+      expect(await serverText(itemId(2))).toBe(note("a.md", "New at the path."));
+      expect(pushes()).toEqual(["2"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(e) a tombstone first learned from the 409 body, and another live note has the path: the note is put back at the next free path, in the same push", async () => {
+    await start();
+    try {
+      // Two notes claim one path: the later one is the note of the path here.
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      await api.seal(VAULT_1, note("a.md", "Second note at the path."), { id: itemId(2) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      onFirstPut(() => api.tombstone(VAULT_1, itemId(1)));
+      const result = await pushUnlocked(local, deps());
+      expect(result.restored).toEqual([{ id: itemId(1), revision: 3, path: "a 2.md" }]);
+      expect(await serverText(itemId(1))).toBe("---\npath: a 2.md\ndx-save-count: 2\n---\nEdited here.\n");
+      expect(await serverText(itemId(2))).toBe(note("a.md", "Second note at the path."));
+      expect(pushes()).toEqual(["1", "2"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("(e) without a key, an edit over a tombstone goes out as it was sealed, at the path the edit had, though another live note has it", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      api.tombstone(VAULT_1, itemId(1));
+      await api.seal(VAULT_1, note("a.md", "New at the path."), { id: itemId(2) });
+      // No passphrase source at all: a path is inside the sealed container, so none can be seen, and the entry is sent as it is.
+      const keyless: PushDependencies = { now: () => NOW, wait: async () => undefined };
+      const result = await pushUnlocked(local, keyless);
+      expect(result.restored).toEqual([{ id: itemId(1), revision: 3 }]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
+      expect(await serverText(itemId(2))).toBe(note("a.md", "New at the path."));
+      expect(pushes()).toEqual(["2"]);
+    } finally {
+      await stop();
+    }
+  });
+
   it("(e) a 409 on the restore, the note being live again: it is any other change now, so the local text is a conflict copy", async () => {
     await start();
     try {

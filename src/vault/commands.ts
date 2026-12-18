@@ -218,7 +218,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     }
     const back = result.restored[0];
     if (back) {
-      line(`The note was deleted on another device; your edit brings it back: ${safe(path)} (item ${back.id}, revision ${back.revision}).`);
+      line(`The note was deleted on another device; your edit brings it back: ${safe(back.path ?? path)} (item ${back.id}, revision ${back.revision}).`);
       return;
     }
     const merged = result.merged[0];
@@ -320,9 +320,10 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           // A conflict copy is said to be one, by the flag its outbox entry carries: never by its name.
           if (result.pushedCopies.includes(pushed.id)) line(`Pushed the conflict copy (item ${pushed.id}, revision ${pushed.revision}).`);
           else {
+            const brought = result.restored.find((back) => back.id === pushed.id);
             line(
-              result.restored.some((back) => back.id === pushed.id)
-                ? `Restored item ${pushed.id} (revision ${pushed.revision}): it was deleted on another device, and an edit made here brings it back.`
+              brought
+                ? `Restored item ${pushed.id} (revision ${pushed.revision}): it was deleted on another device, and an edit made here brings it back${brought.path === undefined ? "" : ` at ${safe(brought.path)}, since another note has the path the edit had`}.`
                 : `Pushed item ${pushed.id} (revision ${pushed.revision}).`,
             );
           }

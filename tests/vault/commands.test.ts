@@ -298,6 +298,21 @@ describe("vault push", () => {
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Edited here."));
   });
 
+  it("an edit of a note deleted on another device whose path another live note has: with the passphrase, push puts it back at the next free path, and says so", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    api.tombstone(VAULT_1, itemId(1));
+    // After the delete, another note was made at that path, and this device pulled it with the tombstone.
+    await api.seal(VAULT_1, note("a.md", "New at the path."), { id: itemId(2) });
+    await vault(["pull"]);
+    const pushed = await withKey(["push"]);
+    expect(pushed.code).toBe(0);
+    expect(outLines(pushed.io)).toEqual([`Restored item ${itemId(1)} (revision 3): it was deleted on another device, and an edit made here brings it back at a 2.md, since another note has the path the edit had.`, "Still waiting: 0."]);
+    expect((await withKey(["get", "a 2.md"])).out).toBe("---\npath: a 2.md\ndx-save-count: 1\n---\nEdited here.\n");
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "New at the path."));
+  });
+
   it("with a passphrase given, push checks what it pulled and sends each push-back, and says so; with none it sends nothing it cannot check", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await withKey(["get", "a.md"]);
@@ -794,6 +809,19 @@ describe("vault put", () => {
     expect(put.code).toBe(0);
     expect(outLines(put.io)).toEqual([`The note was deleted on another device; your edit brings it back: a.md (item ${itemId(1)}, revision 3).`]);
     expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(1);
+  });
+
+  it("a note deleted on another device since the last pull, with another live note at its path after case folding: the save puts it back at the next free path, and names it", async () => {
+    // Two notes whose paths differ in case only. The later one is the note of the path on this device, so the save edits it.
+    await api.seal(VAULT_1, note("A.md", "The twin."), { id: itemId(2) });
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    api.tombstone(VAULT_1, itemId(1));
+    const put = await withKey(["put", "a.md", "-"], note("a.md", "Edited here."));
+    expect(put.code).toBe(0);
+    expect(outLines(put.io)).toEqual([`The note was deleted on another device; your edit brings it back: a 2.md (item ${itemId(1)}, revision 3).`]);
+    expect((await withKey(["get", "a 2.md"])).out).toBe("---\npath: a 2.md\ndx-save-count: 2\n---\nEdited here.\n");
+    expect((await withKey(["get", "A.md"])).out).toBe(note("A.md", "The twin."));
   });
 
   it("a refused version of another note, met when the save is pushed, goes back with the save and is said after it", async () => {

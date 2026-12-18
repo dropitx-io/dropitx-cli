@@ -275,8 +275,9 @@ ${helpers.notice}
 
     Returns:
         Dict with path, item_id, revision and pushed. When the write put a deleted note
-        back, restored_after_delete is true; when it merged a change made on another
-        device, merged is true. When pushed is false, error says
+        back, restored_after_delete is true, with restored_path when another note
+        has the path and the note got the next free one; when it merged a change made
+        on another device, merged is true. When pushed is false, error says
         why and holds a sentence: a conflict also has conflict true,
         conflict_copy_path (where this text is now) and current_revision (the server's);
         a conflict copy the server did not take is a conflict too, with kept true: it
@@ -369,7 +370,8 @@ ${helpers.notice}
           return { ...facts, conflict: false, current_revision: revisionOf(now), error: "The server already has this text: nothing was sent." };
         }
         const revision = pushed.pushed[0]?.revision ?? baseRevision;
-        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, ...(pushed.restored.length > 0 ? { restored_after_delete: true } : {}), ...(pushed.merged.length > 0 ? { merged: true } : {}) };
+        const brought = pushed.restored[0];
+        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, ...(brought ? { restored_after_delete: true } : {}), ...(brought?.path === undefined ? {} : { restored_path: brought.path }), ...(pushed.merged.length > 0 ? { merged: true } : {}) };
       }),
   );
 

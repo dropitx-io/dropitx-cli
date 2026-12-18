@@ -315,6 +315,19 @@ describe("vault_write", () => {
     expect(described).toContain("restored_after_delete");
   });
 
+  it("a note deleted on another device after it was read, with another live note at its path after case folding: the write puts it back at the next free path, and the result names it", async () => {
+    // Two notes whose paths differ in case only. The later one is the note of the path on this device, so the write edits it.
+    await api.seal(VAULT_1, note("A.md", "The twin."), { id: itemId(2) });
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await call("vault_read", { path: "a.md" });
+    api.tombstone(VAULT_1, itemId(1));
+    const result = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
+    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true, restored_path: "a 2.md", pushed_back: [] });
+    expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "2" }]);
+    expect(await liveText(itemId(1))).toBe("---\npath: a 2.md\ndx-save-count: 2\n---\nEdited here.");
+    expect(await liveText(itemId(2))).toBe("---\npath: A.md\ndx-save-count: 1\n---\nThe twin.\n");
+  });
+
   it("a change on another device on other lines is merged into one note, and the result says merged", async () => {
     // (The helper ends a body with a newline of its own, so the body does not.)
     await api.seal(VAULT_1, note("a.md", "one\ntwo\nthree"), { id: itemId(1) });
