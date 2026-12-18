@@ -6,7 +6,7 @@
  * is released after a failure too. Rounds of real processes must never leave two inside.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -97,6 +97,27 @@ describe("withLock", () => {
     utimesSync(join(dir(), "lock.unknown"), old, old);
     await expect(withLock(dir(), proc, async () => "ran")).resolves.toBe("ran");
     expect(lockFiles()).toEqual([]);
+  });
+
+  // Root reads a file whatever its mode, so the premise cannot be made there.
+  it.skipIf(process.getuid?.() === 0)("a file that is there and cannot be read names a live pid: the work is refused with the sentence of a lock that could not be read, and the file stays, young or old", async () => {
+    const other = plant("lock.unreadable", lockOf(LIVE));
+    chmodSync(other, 0o000);
+    const sentence = `Another process is using that vault (its lock could not be read). Lock file: ${other}`;
+    for (const at of [new Date(), old]) {
+      utimesSync(other, at, at);
+      let ran = false;
+      const error = await withLock(dir(), proc, async () => {
+        ran = true;
+      }).catch((e: unknown) => e);
+      expect(ran).toBe(false);
+      expect(error).toBeInstanceOf(LockHeldError);
+      expect((error as LockHeldError).pid).toBeNull();
+      expect((error as LockHeldError).message).toBe(sentence);
+      // Only this process's own file is gone: the other's is still there, as unreadable as it was.
+      expect(lockFiles()).toEqual(["lock.unreadable"]);
+      expect(statSync(other).mode & 0o777).toBe(0);
+    }
   });
 
   it("a file that is not JSON is treated the same way", async () => {

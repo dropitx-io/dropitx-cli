@@ -24,7 +24,8 @@
  * A file is made complete before it appears: the text goes to a temp file, and the file is
  * a hard link of it. On a file system without hard links the file is written in place
  * under its own name, so it can be seen half written: such a file counts as live while it
- * is young, and is removed once it is old.
+ * is young, and is removed once it is old. A file that is there and cannot be read counts
+ * as live at any age: it may be a running process's own, so it is never removed here.
  *
  * This module does not read `process`: the caller says what this process is (its pid,
  * and whether a pid is running), so a test can stand in for a live or a dead owner.
@@ -168,7 +169,8 @@ interface Rival {
  * The live files of the folder other than `mine`, in name order. A file whose process is
  * gone is not live, and is removed here; so is an old temp file. A file that names this
  * process's own pid and is not `mine` is of a dead process that had the id: this process
- * holds one lock on a folder at most, and `mine` is it.
+ * holds one lock on a folder at most, and `mine` is it. A file that is there and cannot be
+ * read is a live rival at any age, and is never removed.
  */
 function rivals(dir: string, proc: ProcessView, mine: string): Rival[] {
   let names: string[];
@@ -187,7 +189,11 @@ function rivals(dir: string, proc: ProcessView, mine: string): Rival[] {
       continue;
     }
     const text = lockText(file);
-    if (text === undefined) continue;
+    if (text === undefined) {
+      // A file that is there and cannot be read is a live rival, young or old: it may be a running process's own, and no file is removed here but this process's own and those of dead processes. Only a file that is gone is skipped.
+      if (Number.isFinite(ageOf(file))) found.push({ name, file, pid: null });
+      continue;
+    }
     const holder = holderOf(text);
     // A file with no readable owner may be one its process is still writing.
     const live = holder === null ? ageOf(file) < GRACE_MS : holder.pid !== proc.pid && proc.alive(holder.pid);

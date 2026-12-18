@@ -108,7 +108,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - One process syncs a vault at a time. A process that wants the vault writes a lock file
   of its own into the vault's folder, complete when it appears, and is inside only when a
   second look shows no other live one; the file of a process that is gone is ignored and
-  removed. Nothing is moved and no live process's file is removed, so two processes are
+  removed. A lock file that is there and cannot be read refuses the others too, whatever
+  its age, and is never removed: it may be a running process's own. Nothing is moved and
+  no live process's file is removed, so two processes are
   never both inside, whatever the timing: each holds a file that nobody alive takes away.
   A process releases only its own file, and the lock is released after a failure too. A
   run that made the vault's folder for the lock alone removes it again, so an unknown
