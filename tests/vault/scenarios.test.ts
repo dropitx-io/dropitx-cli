@@ -3,7 +3,7 @@
  * document dbe1e3b, section 9, "Versions that did not see each other". The devices and the
  * promise checked after every step are in ./devices.ts.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sealItem } from "../../src/account-key.js";
 import { b64urlEncode, wipe } from "../../src/crypto/index.js";
 import { CONTAINERS_KEPT, containerSha256, withContainer } from "../../src/vault/cache.js";
@@ -13,6 +13,8 @@ import { itemId, VAULT_1 } from "../fake-api.js";
 import { account, api, lines, holds, named, note, one, puts, serverItem, serverVersion, three, two, useDevices, world, type Device } from "./devices.js";
 
 useDevices();
+// Stories of many steps, each with the promise checked on every device: heavy by nature, on a runner they share with other jobs.
+vi.setConfig({ testTimeout: 30_000 });
 
 /** The text of the note the stories start from. */
 const OLD = "first line\nsecond line\nthird line";

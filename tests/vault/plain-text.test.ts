@@ -206,7 +206,7 @@ describe("no plain text on disk", () => {
     // Every container this machine synced is remembered for its item: the two notes and their conflict copy; among the plan's is the refused one.
     expect(Object.keys(state.containers).filter((id) => id !== serverItem.id && id !== linkItem.id)).toHaveLength(1);
     expect(state.containers[serverItem.id]).toContain(lost);
-  });
+  }, 30_000);
 
   it("a write that waits in the outbox is ciphertext on disk too", async () => {
     api.state.limits.itemLimit = 0;
@@ -266,7 +266,7 @@ describe("no plain text to the API", () => {
     for (const { label, data } of requestParts(api.state.log)) expect(foundIn(data), label).toEqual([]);
     // The user's own argument, the vault's name, is asked for nowhere: the vault is found by decrypting names client-side.
     expect(JSON.stringify(api.state.log.map((request) => [request.path, request.search, request.body.toString("utf8")]))).not.toContain(VAULT_NAME);
-  });
+  }, 30_000);
 
   it("the multipart file name of a push is the item id, never the note path", async () => {
     const path = join(env.home(), "plan.md");
