@@ -112,7 +112,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of its own into the vault's folder, complete when it appears, and is inside only when a
   second look shows no other live one; the file of a process that is gone is ignored and
   removed. A lock file that is there and cannot be read refuses the others too, whatever
-  its age, and is never removed: it may be a running process's own. Nothing is moved and
+  its age, and is never removed: it may be a running process's own. Of two processes that
+  meet on a free folder, the one whose file is named before the other's gives way, and the
+  other waits up to a second for its file to go: the one that gives way may lose the
+  processor on its way out, and if the other gave up on it, nobody would be inside. A lock
+  file already a second old is a holder's, and is refused at once. Nothing is moved and
   no live process's file is removed, so two processes are
   never both inside, whatever the timing: each holds a file that nobody alive takes away.
   A process releases only its own file, and the lock is released after a failure too. A

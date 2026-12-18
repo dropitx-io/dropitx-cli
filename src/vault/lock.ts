@@ -18,8 +18,10 @@
  * file was there saw nobody else.
  *
  * Two processes that come to a free folder at the same instant both write a file and both
- * see each other. The one whose file is named after the other's gives way at once; the
- * other waits a moment for it to go, and is inside.
+ * see each other. The one whose file is named before the other's gives way at once; the
+ * other waits for it to go, and is inside. That wait can last a second: the one that gives
+ * way may lose the processor on its way out, and if the other gave up on it, nobody would
+ * be inside.
  *
  * A file is made complete before it appears: the text goes to a temp file, and the file is
  * a hard link of it. On a file system without hard links the file is written in place
@@ -41,8 +43,13 @@ const PREFIX = "lock.";
 const TEMP_SUFFIX = ".tmp";
 /** A file that names no readable owner is left alone this long: its process may still be writing it. */
 const GRACE_MS = 10_000;
-/** How long a process waits for a rival that gives way to it: such a rival gives way at once, so this is a moment. */
-const YIELD_WAIT_MS = 10;
+/**
+ * How long a process waits for a rival that gives way to it. Such a rival gives way at
+ * once, but on a loaded machine it can lose the processor on its way out for long, so the
+ * wait lasts until the rival's file has been there this long. A file that is older is a
+ * holder's: a process that meets a lock held for longer than this is refused at once.
+ */
+const YIELD_WAIT_MS = 1_000;
 const YIELD_STEP_MS = 1;
 /** The most times the folder may be clear at one look and busy at the next before the process is refused. */
 const ATTEMPTS = 3;
@@ -216,7 +223,8 @@ async function acquire(dir: string, proc: ProcessView): Promise<string> {
       const seen = rivals(dir, proc, mine);
       if (seen.length === 0) return mine;
       // A rival named before mine has seen my file, or will: such a one gives way at once, so its file
-      // is gone in a moment. A rival named after mine gives way now, or holds the folder and never saw me.
+      // is gone in a moment, and I wait for that. A rival named after mine waits for me to go, or holds
+      // the folder and never saw me: either way I give way now.
       if (seen.every((rival) => rival.name < basename(mine))) await settled(dir, proc, mine);
       // Released while we looked, or gone to give way: the folder is looked at once more, a few times at most.
       const left = rivals(dir, proc, mine);
@@ -228,11 +236,17 @@ async function acquire(dir: string, proc: ProcessView): Promise<string> {
   }
 }
 
-/** Waits until no live file but `mine` is in the folder, or for YIELD_WAIT_MS. */
+/**
+ * Waits until no live file but `mine` is in the folder, or until a rival's file has been
+ * there for YIELD_WAIT_MS, or that long has passed in all: a rival that gives way is gone
+ * before then, so one still there is taken for a holder.
+ */
 async function settled(dir: string, proc: ProcessView, mine: string): Promise<void> {
-  for (let waited = YIELD_STEP_MS; waited <= YIELD_WAIT_MS; waited += YIELD_STEP_MS) {
+  const started = Date.now();
+  for (;;) {
     await new Promise<void>((resolve) => setTimeout(resolve, YIELD_STEP_MS));
-    if (rivals(dir, proc, mine).length === 0) return;
+    const left = rivals(dir, proc, mine);
+    if (left.length === 0 || left.some((rival) => ageOf(rival.file) >= YIELD_WAIT_MS) || Date.now() - started >= YIELD_WAIT_MS) return;
   }
 }
 

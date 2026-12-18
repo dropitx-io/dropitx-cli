@@ -121,9 +121,9 @@ describe("withLock", () => {
   });
 
   it("a file that is not JSON is treated the same way", async () => {
-    plant("lock.broken", "{pid:");
+    plant("lock.notjson", "{pid:");
     await expect(withLock(dir(), proc, async () => "ran")).rejects.toBeInstanceOf(LockHeldError);
-    utimesSync(join(dir(), "lock.broken"), old, old);
+    utimesSync(join(dir(), "lock.notjson"), old, old);
     await expect(withLock(dir(), proc, async () => "ran")).resolves.toBe("ran");
   });
 
@@ -189,10 +189,21 @@ describe("two real processes", () => {
     writeFileSync(
       join(folder, "contender.mjs"),
       [
-        'import { existsSync, writeFileSync } from "node:fs";',
-        'import { withLock } from "./lock.js";',
-        "const [dir, go, ready, result, stalePid] = process.argv.slice(2);",
+        'import fs, { existsSync, writeFileSync } from "node:fs";',
+        'import { syncBuiltinESMExports } from "node:module";',
+        "const [dir, go, ready, result, stalePid, pauseMs] = process.argv.slice(2);",
         "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
+        "let inside = false;",
+        "if (pauseMs !== undefined && pauseMs !== \"0\") {",
+        "  // On the way out of a refusal a process removes its own file, and here it loses the processor for pauseMs first: it has given way, and the other cannot know that yet.",
+        "  const unlink = fs.unlinkSync;",
+        "  fs.unlinkSync = (file) => {",
+        '    if (!inside && /[/\\\\]lock\\.[0-9a-f]{16}$/.test(String(file))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(pauseMs));',
+        "    return unlink(file);",
+        "  };",
+        "  syncBuiltinESMExports();",
+        "}",
+        'const { withLock } = await import("./lock.js");',
         "writeFileSync(ready, \"ready\");",
         "while (!existsSync(go)) await sleep(0.5);",
         "const tried = Date.now();",
@@ -201,6 +212,7 @@ describe("two real processes", () => {
         "let exited = null;",
         "try {",
         "  await withLock(dir, { pid: process.pid, alive: (pid) => pid !== Number(stalePid) }, async () => {",
+        "    inside = true;",
         "    entered = Date.now();",
         "    await sleep(120);",
         "    exited = Date.now();",
@@ -234,7 +246,7 @@ describe("two real processes", () => {
    * after the other: a process that comes to the folder once the other has been in and out
    * gets in, as it should. What the lock promises is that never two are inside at once.
    */
-  const roundsOn = async (label: string, prepare: (base: string) => void): Promise<void> => {
+  const roundsOn = async (label: string, prepare: (base: string) => void, pauseMs = 0): Promise<void> => {
     const rounds = Array.from({ length: ROUNDS }, (_, round) => {
       const base = join(folder, `${label}-${round}`);
       mkdirSync(base);
@@ -242,7 +254,7 @@ describe("two real processes", () => {
       return { base, attempts: ["a", "b"].map((name) => ({ go: join(base, `go-${name}`), ready: join(base, `ready-${name}`), result: join(base, `result-${name}`) })) };
     });
     const children = rounds.flatMap((round) =>
-      round.attempts.map((files) => spawn(process.execPath, [join(folder, "contender.mjs"), round.base, files.go, files.ready, files.result, stalePid], { stdio: "pipe" })),
+      round.attempts.map((files) => spawn(process.execPath, [join(folder, "contender.mjs"), round.base, files.go, files.ready, files.result, stalePid, String(pauseMs)], { stdio: "pipe" })),
     );
     noise = "";
     for (const child of children) child.stderr.on("data", (chunk: Buffer) => (noise += chunk.toString("utf8")));
@@ -281,4 +293,11 @@ describe("two real processes", () => {
   it(`on a free folder, in ${ROUNDS} rounds started together, never two processes are inside at once, somebody gets in each time, and no file is left`, async () => {
     await roundsOn("free", () => undefined);
   }, 60_000);
+
+  // The one that gives way, on meeting the other, may lose the processor before it removes its own file. The other, which waits for that file to go, must not give up meanwhile: nobody would be inside.
+  for (const pause of [50, 300]) {
+    it(`the one that gives way loses the processor for ${pause} ms on its way out: in ${ROUNDS} rounds started together, somebody gets in each time, never two are inside at once, and no file is left`, async () => {
+      await roundsOn(`pause-${pause}`, () => undefined, pause);
+    }, 60_000);
+  }
 });

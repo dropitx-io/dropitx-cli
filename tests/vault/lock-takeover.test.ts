@@ -8,7 +8,7 @@
  * in a pause, never two processes are inside the vault at once, and a process that is
  * refused is told who holds it.
  */
-import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { LockHeldError, type ProcessView, withLock } from "../../src/vault/lock.js";
@@ -31,7 +31,7 @@ const hooks = vi.hoisted(() => ({
   order: "B named after the others" as Order,
 }));
 
-/** Which order of names a run forces: of two processes that see each other, the one whose file is named after the other's gives way. */
+/** Which order of names a run forces: of two processes that see each other, the one whose file is named before the other's gives way. */
 type Order = "B named after the others" | "B named before the others";
 
 /** The first byte of the random name of a lock file, by which process writes it, under each forced order. */
@@ -125,14 +125,36 @@ interface Other {
 /** The other processes that hold a vault, each to be released when the run is checked. */
 const running = new Map<"A" | "C", Other>();
 
+/**
+ * Back-dates the lock file of `pid` in the folder. A process that is inside has held the
+ * vault for longer than the lock waits for a rival to go, so one that meets it is refused at
+ * once; a file only just written would be waited for, as a rival on its way out is.
+ */
+function aged(dir: string, pid: number): void {
+  const was = new Date(Date.now() - 10_000);
+  for (const file of lockFiles(dir)) {
+    let owner: unknown;
+    try {
+      owner = JSON.parse(readFileSync(join(dir, file), "utf8")).pid;
+    } catch {
+      // not a lock file that names an owner
+    }
+    if (owner === pid) utimesSync(join(dir, file), was, was);
+  }
+}
+
 /** Another process starts on the folder, for real, and holds the vault until it is released. */
 function start(name: "A" | "C", dir: string): void {
+  const pid = name === "A" ? A.pid : C.pid;
   const other: Other = { state: "holding", release: () => {}, done: Promise.resolve() };
   running.set(name, other);
   const held = new Promise<void>((resolve) => {
     other.release = resolve;
   });
-  other.done = callsOf.run(name, () => moduleOf[name].withLock(dir, name === "A" ? A : C, () => held)).then(
+  other.done = callsOf.run(name, () => moduleOf[name].withLock(dir, name === "A" ? A : C, () => {
+    aged(dir, pid);
+    return held;
+  })).then(
     () => {
       other.state = "released";
     },
@@ -201,6 +223,7 @@ async function paused(order: Order, pauses: { at: number; event: (dir: string) =
   const run = callsOf.run("B", () =>
     withLock(dir, B, async () => {
       hooks.pauses = [];
+      aged(dir, B.pid);
       inside = true;
       bIsIn();
       await bHeld;
