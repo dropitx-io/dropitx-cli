@@ -328,15 +328,15 @@ describe("vault push", () => {
     expect(pushes()).toEqual(["2"]);
   });
 
-  it("an edit waiting in the outbox that meets a change on other lines is merged, and push names the note and the revision", async () => {
+  it("an edit waiting in the outbox that meets a change on other lines becomes a conflict copy: the server's note stays, and push names the copy", async () => {
     await api.seal(VAULT_1, note("a.md", "one\ntwo\nthree\n"), { id: itemId(1) });
     await withKey(["get", "a.md"]);
     await stageOffline(itemId(1), 1, note("a.md", "ONE\ntwo\nthree\n"));
     await api.replace(VAULT_1, itemId(1), note("a.md", "one\ntwo\nTHREE\n"));
     const pushed = await withKey(["push"]);
     expect(pushed.code).toBe(0);
-    expect(outLines(pushed.io)).toEqual(["The note a.md changed on another device too; both changes were saved as revision 3.", "Still waiting: 0."]);
-    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "ONE\ntwo\nTHREE\n", 3));
+    expect(outLines(pushed.io)).toEqual([expect.stringMatching(/^Conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}\)\.$/), "Still waiting: 0."]);
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "one\ntwo\nTHREE\n", 2));
   });
 
   it("a conflict copy whose create the server refuses, because another note is under that item: the push stops, and the copy is kept here, never pushed, and counted in status", async () => {
@@ -838,16 +838,17 @@ describe("vault put", () => {
     expect((await withKey(["get", "b.md"])).out).toBe(note("b.md", "First.", 2));
   });
 
-  it("a note changed on another device on other lines: both changes are saved as one note, and the command says so", async () => {
+  it("a note changed on another device on other lines: a conflict copy too, and the command says so", async () => {
     await api.seal(VAULT_1, note("a.md", "one\ntwo\nthree\n"), { id: itemId(1) });
     expect((await withKey(["get", "a.md"])).code).toBe(0);
     await api.replace(VAULT_1, itemId(1), note("a.md", "one\ntwo\nTHREE\n"));
     // The file was edited from the version this machine read.
     const put = await withKey(["put", "a.md", "-"], note("a.md", "ONE\ntwo\nthree\n"));
     expect(put.code).toBe(0);
-    expect(outLines(put.io)).toEqual(["The note changed on another device too; both changes were saved as revision 3."]);
-    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "ONE\ntwo\nTHREE\n", 3));
-    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(1);
+    expect(outLines(put.io)).toEqual([expect.stringMatching(/^The note changed on the server\. Your text is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}\)\.$/)]);
+    // The server's note stays as it was, and the copy is a second note.
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "one\ntwo\nTHREE\n", 2));
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(2);
   });
 
   it("the same line changed on both devices: a conflict copy, as before", async () => {

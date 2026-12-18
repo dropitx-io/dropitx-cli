@@ -194,13 +194,12 @@ Four tools read and write notes of an encrypted vault. The notes are sealed and 
   - `properties` (optional): An object of other front matter keys (each key at most 200 characters; at most 64 KiB as YAML). It cannot hold `path`, `title`, `tags` or a key that starts with `dx-`. Omitted, the note keeps its own
   - `expected_revision` (optional): The revision this write is based on, as `vault_read` answered it. Omitted, the revision of the note on this machine is sent
 - **Returns:** `{path, item_id, revision, pushed, pushed_back}`. Every result of the four vault tools carries `pushed_back`, the versions the call pushed back over a refused one on the server (`[{id, path, revision, copy?}]`, empty when there was none; `copy: {id, path}` names the conflict copy made of the server's text when that version was a concurrent edit): a change to the vault is never only on the terminal. With `pushed: true`:
-  - `merged: true` when the note had changed on another device on other lines: both changes are now one note, at `revision`
   - `restored_after_delete: true` when the note had been deleted on another device: this write put it back under its own id (with `restored_path` when another note has the path and it came back at the next free one)
   With `pushed: false`, `error` says why, and:
   - a conflict also has `conflict: true`, `conflict_copy_path` (where this text is now) and `current_revision` (the server's)
   - a conflict copy the server did not take (another note is under that item, or the copy is too large to sync) is a conflict too, with `kept: true`: it stays on this machine at `conflict_copy_path` and is never pushed. Read it with `vault_read`; to get it to the server, write it again under that path
   - a write the server refused (storage full, a limit) is kept on this machine for `dropitx vault push`
-- **Conflict:** an `expected_revision` is always sent. When the note changed on the server since that revision, the two texts are merged line by line when they changed different lines. When they changed the same line, the server's note stays and this text is saved as a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`. Read the note again, merge the two, and write once more with the new revision.
+- **Conflict:** an `expected_revision` is always sent. When the note changed on the server since that revision, the server's note stays and this text is saved as a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`, whether the two changed the same lines or different ones: a conflict always makes a copy, until the format can prove which text a save started from. Read the note again, merge the two by hand, and write once more with the new revision.
 - **Use case:** Save an agent's notes where only the owner can read them
 - **Note:** A path cannot be both a file and a folder: `a.md` and `a.md/b.md` cannot both be notes.
 

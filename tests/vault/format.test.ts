@@ -19,8 +19,6 @@ import {
   isNotePath,
   isTag,
   linksIn,
-  MERGE_MAX_LINES,
-  mergeNotes,
   newItemId,
   normalizeTags,
   normalizeVaultName,
@@ -42,7 +40,6 @@ import {
   visibleEscapes,
 } from "../../src/vault/format.js";
 import { itemId } from "../fake-api.js";
-import { atItemLimit } from "./fixtures.js";
 
 const ID = itemId(1);
 
@@ -741,122 +738,6 @@ describe("the document's second round (7acdeb3)", () => {
 function validTitleExport(value: string): string | null {
   return parseNote(withFrontMatter(`path: plan.md\ntitle: ${JSON.stringify(value)}\n`), ID).titleIsSet ? value : null;
 }
-
-describe("section 9: the line merge", () => {
-  /** A note whose front matter carries the count, then the body. */
-  const fm = (body: string, count = 1, middle = ""): string => `---\npath: a.md\n${middle}dx-save-count: ${count}\n---\n${body}`;
-  const BASE = fm("one\ntwo\nthree\nfour\nfive\n");
-
-  it("changes on different lines are both kept; the count line is left out of all three and written again where ours has it", () => {
-    const ours = fm("ONE\ntwo\nthree\nfour\nfive\n", 2);
-    const theirs = fm("one\ntwo\nthree\nFOUR\nfive\n", 3);
-    expect(mergeNotes(BASE, ours, theirs, 4)).toEqual({ merged: true, text: fm("ONE\ntwo\nthree\nFOUR\nfive\n", 4) });
-  });
-
-  it("insertions at different places, a deletion elsewhere, and a line changed on one side all merge", () => {
-    const ours = fm("zero\none\ntwo\nthree\nfour\nfive\n", 5);
-    const theirs = fm("one\ntwo\n2.5\nthree\nfive\n", 9);
-    expect(mergeNotes(BASE, ours, theirs, 10)).toEqual({ merged: true, text: fm("zero\none\ntwo\n2.5\nthree\nfive\n", 10) });
-    expect(mergeNotes(BASE, fm("one\nTWO\nthree\nfour\nfive\n"), fm("one\ntwo\nthree\nfour\n", 7), 8)).toEqual({ merged: true, text: fm("one\nTWO\nthree\nfour\n", 8) });
-  });
-
-  it("a change both sides made is kept once", () => {
-    const same = fm("one\ntwo\nTHREE\nfour\nfive\n");
-    expect(mergeNotes(BASE, same, fm("one\ntwo\nTHREE\nfour\nfive\n", 6), 7)).toEqual({ merged: true, text: fm("one\ntwo\nTHREE\nfour\nfive\n", 7) });
-  });
-
-  it("the same line changed differently is a clash: no merge", () => {
-    expect(mergeNotes(BASE, fm("one\n2\nthree\nfour\nfive\n", 2), fm("one\nTWO\nthree\nfour\nfive\n"), 2)).toEqual({ merged: false, reason: "clash" });
-    // One side's change covers lines the other's only partly covers: a clash too, though its first line is the same.
-    expect(mergeNotes(BASE, fm("1\n2\nthree\nfour\nfive\n"), fm("1\ntwo\nthree\nfour\nfive\n"), 2)).toEqual({ merged: false, reason: "clash" });
-  });
-
-  it("both sides insert at the same place: different lines is a clash, the same lines count once", () => {
-    expect(mergeNotes(BASE, fm("one\nours\ntwo\nthree\nfour\nfive\n"), fm("one\ntheirs\ntwo\nthree\nfour\nfive\n"), 2)).toEqual({ merged: false, reason: "clash" });
-    expect(mergeNotes(BASE, fm("one\nboth\ntwo\nthree\nfour\nfive\n"), fm("one\nboth\ntwo\nthree\nfour\nfive\n"), 2)).toEqual({ merged: true, text: fm("one\nboth\ntwo\nthree\nfour\nfive\n", 2) });
-    // At the very start and at the very end too.
-    expect(mergeNotes(BASE, fm("start\none\ntwo\nthree\nfour\nfive\n"), fm("begin\none\ntwo\nthree\nfour\nfive\n"), 2)).toEqual({ merged: false, reason: "clash" });
-    expect(mergeNotes(BASE, fm("one\ntwo\nthree\nfour\nfive\nend\n"), fm("one\ntwo\nthree\nfour\nfive\nfin\n"), 2)).toEqual({ merged: false, reason: "clash" });
-  });
-
-  it("an insertion inside lines the other side changed or deleted is a clash; at their edge it is not", () => {
-    expect(mergeNotes(BASE, fm("one\ntwo\n2.5\nthree\nfour\nfive\n"), fm("one\nfour\nfive\n"), 2)).toEqual({ merged: false, reason: "clash" });
-    // At the edge of the other side's lines it is not: right after a deleted line, or right before a changed one.
-    expect(mergeNotes(BASE, fm("one\ntwo\n2.5\nthree\nfour\nfive\n"), fm("one\nthree\nfour\nfive\n"), 2)).toEqual({ merged: true, text: fm("one\n2.5\nthree\nfour\nfive\n", 2) });
-    expect(mergeNotes(BASE, fm("one\ntwo\n3\nfour\nfive\n"), fm("zero\none\ntwo\nthree\nfour\nfive\n"), 2)).toEqual({ merged: true, text: fm("zero\none\ntwo\n3\nfour\nfive\n", 2) });
-  });
-
-  it("one side deletes lines the other changes is a clash: no merge", () => {
-    expect(mergeNotes(BASE, fm("one\nthree\nfour\nfive\n"), fm("one\nTWO\nthree\nfour\nfive\n"), 2)).toEqual({ merged: false, reason: "clash" });
-    expect(mergeNotes(BASE, fm("one\nTWO\nthree\nfour\nfive\n"), fm("one\nthree\nfour\nfive\n"), 2)).toEqual({ merged: false, reason: "clash" });
-  });
-
-  it("a change to the front matter merges like any other line, and the count goes where ours has it", () => {
-    const titled = (title: string, count: number, body = "one\ntwo\nthree\nfour\nfive\n"): string => `---\npath: a.md\ntitle: ${title}\ndx-save-count: ${count}\n---\n${body}`;
-
-    expect(mergeNotes(titled("Old", 1), titled("Ours", 2), titled("Theirs", 3), 4)).toEqual({ merged: false, reason: "clash" });
-    expect(mergeNotes(titled("Kept", 1), titled("Kept", 2, "ONE\ntwo\nthree\nfour\nfive\n"), titled("New", 3), 4)).toEqual({
-      merged: true,
-      text: `---\npath: a.md\ntitle: New\ndx-save-count: 4\n---\nONE\ntwo\nthree\nfour\nfive\n`,
-    });
-  });
-
-  it("a merged text that would not be a note with a valid path and the count is not merged", () => {
-    // Ours has no front matter: the count has nowhere to go.
-    expect(mergeNotes(BASE, "one\ntwo\nthree\nfour\nfive\n", BASE, 2)).toEqual({ merged: false, reason: "not-a-note" });
-    // Both sides changed the path to one that is not valid.
-    expect(mergeNotes(BASE, "---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\n", "---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\n", 2)).toEqual({ merged: true, text: "---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\n" });
-    expect(mergeNotes(BASE, "---\npath: /bad.md\ndx-save-count: 2\n---\none\ntwo\n", "---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\n", 2)).toEqual({ merged: false, reason: "not-a-note" });
-  });
-
-  it(`more than ${MERGE_MAX_LINES} lines on a side is not merged`, () => {
-    const long = (body: string, count = 1): string => `---\npath: a.md\ndx-save-count: ${count}\n---\n${body}`;
-    const lines = Array.from({ length: MERGE_MAX_LINES - 7 }, (_, i) => `line ${i}`);
-    const atLimit = long(`${lines.join("\n")}\n`);
-    // The base is three lines short of the limit, so each side may add lines and still be merged.
-    expect(atLimit.split("\n").length).toBe(MERGE_MAX_LINES - 2);
-    expect(long(`${lines.join("\n")}\nours\n`).split("\n").length).toBe(MERGE_MAX_LINES - 1);
-    expect(mergeNotes(atLimit, long(`${lines.join("\n")}\nours\n`, 2), long(`theirs\n${lines.join("\n")}\n`, 2), 3)).toEqual({ merged: true, text: long(`theirs\n${lines.join("\n")}\nours\n`, 3) });
-    // One line more on one side than the limit allows: no merge.
-    const over = long(`a\nb\nc\nd\n${lines.join("\n")}\nours\n`, 2);
-    expect(over.split("\n").length).toBeGreaterThan(MERGE_MAX_LINES);
-    expect(mergeNotes(atLimit, over, long(`theirs\n${lines.join("\n")}\n`, 2), 3)).toEqual({ merged: false, reason: "too-long" });
-    // And a base over the limit is not merged either.
-    const overBase = long(`a\nb\nc\nd\n${lines.join("\n")}\n`);
-    expect(overBase.split("\n").length).toBeGreaterThan(MERGE_MAX_LINES);
-    expect(mergeNotes(overBase, long(`${lines.join("\n")}\nours\n`, 2), long(`theirs\n${lines.join("\n")}\n`, 2), 3)).toEqual({ merged: false, reason: "too-long" });
-  });
-
-  it("two texts that share too little to be compared line by line in time are not merged: a copy is the safe answer", () => {
-    const long = (body: string): string => `---\npath: a.md\ndx-save-count: 1\n---\n${body}`;
-    const lines = Array.from({ length: 3000 }, (_, i) => `line ${i}`);
-    const shuffled = [...lines].reverse();
-    expect(mergeNotes(long(`${lines.join("\n")}\n`), long(`${shuffled.join("\n")}\n`), long(`${lines.join("\n")}\nlast\n`), 2)).toEqual({ merged: false, reason: "too-complex" });
-  });
-
-  it("a change that rewrites a line and adds lines under it is one change to that line: the same line changed on the server is a clash, even to the same text; lines added under an untouched line change no line", () => {
-    // Ours rewrites the first line and adds a line under it; theirs rewrites the first line the same way. One change to that line meets another: a clash, and a copy is never wrong.
-    expect(mergeNotes(BASE, fm("ONE\nunder\ntwo\nthree\nfour\nfive\n", 2), fm("ONE\ntwo\nthree\nfour\nfive\n", 3), 4)).toEqual({ merged: false, reason: "clash" });
-    // Ours only adds a line under the first line, which stays as it was: no line is changed, and theirs' change merges with it.
-    expect(mergeNotes(BASE, fm("one\nunder\ntwo\nthree\nfour\nfive\n", 2), fm("ONE\ntwo\nthree\nfour\nfive\n", 3), 4)).toEqual({ merged: true, text: fm("ONE\nunder\ntwo\nthree\nfour\nfive\n", 4) });
-  });
-
-  it("a merged text whose container would be over the limit for one item is not merged (rule 5): a copy is the safe answer", () => {
-    const long = (body: string, count = 1): string => `---\npath: a.md\ndx-save-count: ${count}\n---\n${body}`;
-    const base = long("one\ntwo\n");
-    const ours = long("one and more\ntwo\n", 2);
-    // Theirs fills the note to the limit exactly, on its own line. Each side fits alone; both together do not, by nine bytes.
-    const theirs = atItemLimit(long("one\ntwo\n"), "a.md");
-    const over = mergeNotes(base, ours, theirs, 3);
-    expect(over.merged).toBe(false);
-    expect(over.merged ? "" : over.reason).toBe("too-large");
-    // Theirs nine bytes under the limit: the merged text fits exactly and is merged.
-    const under = `${theirs.slice(0, -10)}\n`;
-    const fits = mergeNotes(base, ours, under, 3);
-    expect(fits.merged).toBe(true);
-    expect(fits.merged && fits.text === under.replace("one\n", "one and more\n").replace("dx-save-count: 1\n", "dx-save-count: 3\n")).toBe(true);
-  });
-});
 
 describe("section 7: links and backlinks", () => {
   it.each([

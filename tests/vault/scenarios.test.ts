@@ -35,19 +35,25 @@ const SIX: [string, string, string][] = [
 ];
 
 describe("two devices edit one note offline from the same version", () => {
-  it.each(ORDERS)("on lines that differ, coming back as %s then %s: one note holds both changes", async (first, second) => {
+  it.each(ORDERS)("on lines that differ, coming back as %s then %s: two notes on every device, the note keeps the first one's text and the second one's becomes a conflict copy", async (first, second) => {
     await world.seed("a.md", OLD);
     const pair = await two();
-    await world.step("a edits, away", () => pair.a.edit("a.md", OLD.replace("first line", "first line, by a")));
-    await world.step("b edits, away", () => pair.b.edit("a.md", OLD.replace("third line", "third line, by b")));
+    const byA = OLD.replace("first line", "first line, by a");
+    const byB = OLD.replace("third line", "third line, by b");
+    await world.step("a edits, away", () => pair.a.edit("a.md", byA));
+    await world.step("b edits, away", () => pair.b.edit("a.md", byB));
     await world.step(`${first} comes back`, () => one(pair, first).sync());
     await world.step(`${second} comes back`, () => one(pair, second).sync());
     await world.converge([pair.a, pair.b], "at the end");
-    // One note, with both changes, whoever came back first.
+    // Two notes on every device, whoever came back first. No line merge is made: a save count cannot say which text a save started from.
     for (const device of [pair.a, pair.b]) {
       const notes = await device.notes();
-      expect(notes.map((entry) => entry.path)).toEqual(["a.md"]);
-      expect(lines(notes[0]!.body)).toEqual(["first line, by a", "second line", "third line, by b"]);
+      const kept = notes.find((entry) => entry.path === "a.md")!;
+      const copy = notes.find((entry) => entry.path !== "a.md")!;
+      expect(notes).toHaveLength(2);
+      expect(lines(kept.body)).toEqual(lines(first === "a" ? byA : byB));
+      expect(lines(copy.body)).toEqual(lines(second === "a" ? byA : byB));
+      expect(copy.path).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)( \d+)?\.md$/);
     }
   });
 
@@ -92,15 +98,15 @@ describe("one device deletes while the other edits", () => {
 });
 
 describe("one device restores from its trash while another edits", () => {
-  it.each(ORDERS)("a restores, b edits, and they come back as %s then %s: the note is back, with the old text and the edit both on every device", async (first, second) => {
+  it.each(ORDERS)("a restores, b edits, and they come back as %s then %s: the note is back, with the old text and the edit both on every device, each in the note or in a copy", async (first, second) => {
     const id = await world.seed("a.md", OLD);
     const pair = await two();
     world.delete(id);
     await world.step("a sees the delete", () => pair.a.sync());
     expect(pair.a.cache.trash(id)).not.toBeNull();
-    const edit = await world.step("b edits, away", () => pair.b.edit("a.md", `${OLD}\nfourth line, by b`));
+    await world.step("b edits, away", () => pair.b.edit("a.md", `${OLD}\nfourth line, by b`));
     if (first === "a") {
-      // The restore comes first: the old text is the note again, and the edit merges into it.
+      // The restore comes first: the old text is the note again. The edit meets it as a conflict and becomes a copy, since no line merge is made.
       await world.step("a restores from the trash", () => pair.a.restore(id));
       expect(pair.a.cache.trash(id)).toBeNull();
       await world.step("b comes back", () => pair.b.sync());
@@ -114,16 +120,12 @@ describe("one device restores from its trash while another edits", () => {
     for (const device of [pair.a, pair.b]) {
       const notes = await device.notes();
       const kept = notes.find((entry) => entry.path === "a.md")!;
-      expect(holds(lines(kept.body), edit.lines)).toBe(true);
-      // The old text is somewhere: in the note, or in a copy.
-      expect(notes.some((entry) => holds(lines(entry.body), lines(OLD)))).toBe(true);
-      if (first === "a") {
-        expect(notes).toHaveLength(1);
-      } else {
-        const copy = notes.find((entry) => entry.path !== "a.md")!;
-        expect(lines(copy.body)).toEqual(lines(OLD));
-        expect(lines(kept.body)).toEqual([...lines(OLD), "fourth line, by b"]);
-      }
+      const copy = notes.find((entry) => entry.path !== "a.md")!;
+      // Two notes: the old text is in one, the edit in the other.
+      expect(notes).toHaveLength(2);
+      expect(lines(kept.body)).toEqual(lines(first === "a" ? OLD : `${OLD}\nfourth line, by b`));
+      expect(lines(copy.body)).toEqual(lines(first === "a" ? `${OLD}\nfourth line, by b` : OLD));
+      expect(copy.path).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)( \d+)?\.md$/);
     }
   });
 });
@@ -342,16 +344,16 @@ describe("three devices edit one note offline from the same version", () => {
     await world.step("c edits, away", () => trio.c.edit("a.md", OLD.replace("second line", "second line, by c")));
     for (const name of [first, second, third]) await world.step(`${name} comes back`, () => named(trio, name).sync());
     await world.converge([trio.a, trio.b, trio.c], "at the end");
+    // Three notes on every device, whoever came back first: the note holds the first one's change, and each of the others is a conflict copy. No line merge is made.
+    const changeOf = (name: string): string => OLD.replace(name === "b" ? "third line" : "second line", name === "b" ? "third line, by b" : `second line, by ${name}`);
     for (const device of [trio.a, trio.b, trio.c]) {
       const notes = await device.notes();
       const kept = notes.find((entry) => entry.path === "a.md")!;
-      const copy = notes.find((entry) => entry.path !== "a.md")!;
-      expect(notes).toHaveLength(2);
-      // b's line was merged into the note; of a's and c's, one is the note and the other is the copy.
-      expect(kept.body).toContain("third line, by b");
-      expect([kept, copy].filter((entry) => entry.body.includes("second line, by a"))).toHaveLength(1);
-      expect([kept, copy].filter((entry) => entry.body.includes("second line, by c"))).toHaveLength(1);
-      expect(copy.path).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)( \d+)?\.md$/);
+      const copies = notes.filter((entry) => entry.path !== "a.md");
+      expect(notes).toHaveLength(3);
+      expect(lines(kept.body)).toEqual(lines(changeOf(first)));
+      expect(copies.map((entry) => lines(entry.body)).sort()).toEqual([lines(changeOf(second)), lines(changeOf(third))].sort());
+      for (const copy of copies) expect(copy.path).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)( \d+)?\.md$/);
     }
   });
 });

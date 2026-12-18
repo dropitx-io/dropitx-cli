@@ -13,7 +13,7 @@
  * accepted, or the same text on both sides.
  *
  * The check (the format document, section 9, "The save count"): what the server answered
- * is not shown, searched or merged until the key has looked at it. A version is refused
+ * is not shown or searched until the key has looked at it. A version is refused
  * when it does not open or its container's meta is not a note's, when its save count is
  * missing or has another form, when the
  * count is lower than the highest one this machine synced for the item, or when it equals
@@ -26,17 +26,18 @@
  * machine synced of the item is kept, as ciphertext, for 30 days, and only the user brings
  * the note back from there.
  *
- * The merge (section 9, "Conflicts"): before a local edit that met a change on the server
- * becomes a conflict copy, the two are merged line by line against the version the edit
- * started from, which the entry keeps sealed. With no such version there is no base, and
- * the copy is made as before.
+ * Conflicts (section 9, "Conflicts"): a conflict always makes a copy. When an edit of ours
+ * meets another valid live version of the note, the server's version keeps the item and our
+ * text becomes a conflict copy. No line merge is made: a save count cannot prove which text
+ * a save started from, since a version of another lineage can carry a higher count. A merge
+ * is not safe until the format can prove it.
  */
 import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type VaultState, withContainer } from "./cache.js";
 import { KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
-import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, conflictCopy, nextFreePath, containerBytes, mergeNotes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
+import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, conflictCopy, nextFreePath, containerBytes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
 import { buildIndex, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 
@@ -46,8 +47,6 @@ const PAGE_LIMIT = 100;
 const WAIT_MAX_SECONDS = 60;
 /** The most times one push sends an entry that puts a deleted note back: each time after the first needs the note to be deleted again meanwhile. */
 const RESTORE_SENDS = 3;
-/** The most times one push merges an entry: a third change of the note meanwhile is left for a later push. */
-const MERGE_MOST = 2;
 
 /** A push-back the server took: this machine's version went back over a refused one. The path is that version's, when the push could read it. */
 export interface Repaired {
@@ -301,11 +300,12 @@ async function sealEntry(
  * Stages one write: the note is sealed here and now, under a fresh data key, and the
  * outbox holds the sealed container and nothing else. A second write for the same item
  * replaces the first, so two saves in a row never conflict with each other, and continues
- * it: it keeps the version that edit started from as the base of a merge, and is a conflict
- * for the push to settle when the note moved on since. A write for
+ * it: it keeps the version that edit started from, and is a conflict for the push to settle
+ * when the note moved on since. A write for
  * an item this machine holds as deleted goes out on the tombstone's revision, which puts
  * the note back; one that still answers a refused version keeps answering it. An edit of an
- * accepted version keeps that version sealed with it, as the base of a merge.
+ * accepted version keeps that version sealed with it: it tells an edit from a conflict when
+ * the server hands a container back.
  */
 export async function stageWrite(
   cache: VaultCache,
@@ -329,10 +329,10 @@ export async function stageWrite(
     },
     opts.now ?? (() => new Date()),
   );
-  // The entry keeps the version the edit started from, the base of a merge: the accepted one at the revision it is based on.
+  // The entry keeps the version the edit started from: the accepted one at the revision it is based on.
   const accepted = cache.accepted(write.id);
   if (previous?.base_blob !== undefined && previous.base_dek_wrapped !== undefined && entry.state === "pending") {
-    // A save that replaces a write still waiting continues that edit: it started from the version that write started from, not from one accepted since (section 9: a merge is made against the version both started from). When the note moved on since, it is a conflict for the push to settle: sent as it stands, it would write over a change the edit never saw.
+    // A save that replaces a write still waiting continues that edit: it started from the version that write started from, not from one accepted since. When the note moved on since, it is a conflict for the push to settle: sent as it stands, it would write over a change the edit never saw.
     entry.base_blob = previous.base_blob;
     entry.base_dek_wrapped = previous.base_dek_wrapped;
     if (accepted === null || accepted.revision !== previous.base_revision) entry.state = "conflict";
@@ -345,13 +345,6 @@ export async function stageWrite(
   const keptAside = write.replacing === undefined ? state.outbox : state.outbox.filter((other) => !(other.id === write.replacing && other.state === "kept"));
   cache.saveState({ ...state, outbox: withEntry(keptAside, entry) });
   return entry;
-}
-
-/** The note text of a sealed version an entry keeps, opened with the key. */
-async function sealedText(blob: string, dekWrapped: string, account: UnlockedAccount): Promise<string> {
-  const container = decodeStrictBase64(blob);
-  if (container === null) throw new CacheError("A sealed version an outbox entry keeps cannot be read.");
-  return utf8Decode((await openOwnerItem(container, b64urlDecode(dekWrapped), account)).plaintext);
 }
 
 /** The container and the wrapped key of an outbox entry, as the push sends them. */
@@ -419,7 +412,7 @@ const STATE_SAVE_EVERY = 100;
 
 /**
  * The check on one item, with the key (the format document, section 9), before a live
- * version of the item is shown, searched or merged, in a pull and in a 409 body alike. The
+ * version of the item is shown or searched, in a pull and in a 409 body alike. The
  * cases are tried in the order the document names them:
  *
  * 1. A version that cannot be read is refused: it does not open, its text cannot be read as
@@ -530,7 +523,7 @@ async function stageAnswer(cache: VaultCache, account: UnlockedAccount, id: stri
 
 /**
  * A replay (format document, section 9): a container this machine already synced, handed
- * back at another revision. It gets nothing: it is never shown and never merged. The
+ * back at another revision. It gets nothing: it is never shown. The
  * revision is remembered, so that this machine's next push for the id uses it: the accepted
  * version, which is that text or a later one, takes that revision, and an entry of the
  * outbox takes it as its base and keeps its state. The pull has no key, so it called an
@@ -571,10 +564,10 @@ function conflictUndone(entry: PendingChange, accepted: VaultItem | null, trashe
  *
  * - After a delete it brings the note back: it is the note, and the device counts on from
  *   its count. The trash copy stays. An edit of ours that waited to put the note back
- *   becomes a conflict copy, with no merge: the other version did not start from the one
- *   the edit did.
+ *   becomes a conflict copy, as any conflict does.
  * - On a note this device holds, with an unpushed edit of ours, the conflict rule decides:
- *   the version is the server's, and the entry is settled against it, a merge or a copy.
+ *   the version is the server's, the entry becomes a conflict, and the push makes our text
+ *   a conflict copy.
  * - On a note this device holds, its own text stays: saved once more and pushed on the
  *   revision the server reports (only from a revision of 1 or more), and the other
  *   version's text becomes a conflict copy, once per container. A copy that cannot be
@@ -771,8 +764,6 @@ export interface PushResult {
   restored: { id: string; revision: number; path?: string }[];
   /** Of `pushed`, the ones that put this machine's version back over a refused one on the server. */
   repaired: Repaired[];
-  /** Of `pushed`, the ones that merged a local edit with a change made on another device: both are in the note. */
-  merged: { id: string; path: string | null; revision: number }[];
   /** Conflict copies that are never sent, kept on this machine: the server refused their create, or they are too large to sync. */
   kept: { id: string; path: string; because: "changed" | "path-taken" | "concurrent" }[];
   /**
@@ -803,8 +794,6 @@ type Attempt = Sent | { outcome: "limited"; seconds: number | null };
 
 /** Why a push stops when a note it was putting back changed on the server once too often. */
 const CHANGED_AGAIN = `The note changed again on the server while it was being put back; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`;
-/** Why a push stops when a note it was merging changed on the server once too often, or can no longer be merged. */
-const CHANGED_WHILE_MERGING = `The note changed again on the server while it was being merged; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`;
 /** Why a push stops when the server would not take the create of a conflict copy. The copy is named, so the user finds it on this machine. */
 const COPY_KEPT = (path: string): string => `The conflict copy "${path}" was not saved: the server already holds another note under that item. It is kept on this machine and is not pushed again.`;
 /** Why a push stops at a conflict copy that cannot be synced: its container would be over the limit for one item (rule 5). */
@@ -912,7 +901,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   };
 
   let state: VaultState = cache.state();
-  const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], merged: [], kept: [], conflictCopies: [], sameText: 0, waiting: 0 };
+  const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], kept: [], conflictCopies: [], sameText: 0, waiting: 0 };
   /** The entries that are new notes whose path a live note already has: their copy is not about a change on the server. */
   const pathTaken = new Set<string>();
   /** The paths of the copies this push made, so two of one note never share a path. */
@@ -932,13 +921,8 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
     if (copy.kept) result.kept.push({ id: copy.id, path: copy.path, because: "concurrent" });
     else stagedHere.add(copy.id);
   };
-  /** How many times each entry has been merged in this push. */
-  const merges = new Map<string, number>();
   /** The edits over a tombstone that went out at another path, and that path: the result names them. */
   const movedPaths = new Map<string, string>();
-  /** The entries that go out as a merged text, and the path of each: the result names them. */
-  const merging = new Set<string>();
-  const mergedPaths = new Map<string, string>();
   /** The check, once, the first time it is needed: what was pulled is looked at before anything is sent over it or copied over it. */
   let checked = false;
   const check = async (account: UnlockedAccount): Promise<void> => {
@@ -1033,7 +1017,6 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           // A conflict copy the check staged of the server's text.
           const staged = copyById.get(entry.id);
           if (entry.is_copy === true && staged !== undefined) result.conflictCopies.push({ id: entry.id, path: staged.path, because: "concurrent" });
-          if (merging.delete(entry.id)) result.merged.push({ id: entry.id, path: mergedPaths.get(entry.id) ?? null, revision: answered.meta.revision });
           break settle;
         }
         // The server kept another version. The item in the answer is checked first, then what it is
@@ -1125,46 +1108,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         break;
       }
 
-      // Before a conflict copy, the merge: the local edit and the server's version, line by line, against
-      // the version the edit started from. It needs that version as the base, and the server's version
-      // live and accepted, and one ours can be read as starting from too: written after the base (its
-      // save count says so, since a device counts what it has seen), or holding the base's own text.
-      // A concurrent version with another text, with a lower count or the same in another container,
-      // did not start from the base (section 9): merged with it, every line it never saw is lost. That
-      // is the conflict's else: the server's version keeps the item and our text becomes a copy. When a
-      // merge was sent and the note changed again, one more is tried; a third change is left for a later
-      // push, as is a second merge that cannot be made.
-      const current = live.byId.get(entry.id);
-      const merged = merges.get(entry.id) ?? 0;
-      if (current !== undefined && entry.base_blob !== undefined && entry.base_dek_wrapped !== undefined) {
-        const base = parseNote(await sealedText(entry.base_blob, entry.base_dek_wrapped, account), entry.id);
-        const stands = (current.saveCount ?? 0) > (base.saveCount ?? 0) || sameNoteText(current.content, base.content);
-        const attempt = !stands
-          ? { merged: false as const }
-          : merged < MERGE_MOST
-            ? mergeNotes(base.content, local.content, current.content, Math.max(local.saveCount ?? 0, current.saveCount ?? 0) + 1)
-            : { merged: false as const };
-        if (attempt.merged) {
-          const accepted = cache.accepted(entry.id);
-          // The merged text is a new version of the item on the server's revision. That version is the base of the next merge.
-          const next = await sealEntry(cache, account, { id: entry.id, baseRevision: current.revision, state: "pending", content: attempt.text, sealedAt: entry.sealed_at }, now);
-          if (accepted !== null && accepted.revision === current.revision) {
-            next.base_blob = accepted.blob;
-            next.base_dek_wrapped = accepted.dek_wrapped;
-          }
-          merges.set(entry.id, merged + 1);
-          merging.add(entry.id);
-          mergedPaths.set(entry.id, local.path);
-          entry = next;
-          state = { ...state, outbox: withEntry(state.outbox, entry) };
-          cache.saveState(state);
-          continue;
-        }
-        if (merged > 0) {
-          failure = CHANGED_WHILE_MERGING;
-          break;
-        }
-      }
+      // A conflict always makes a copy (section 9, "Conflicts"), with a base or without, on the same lines or on different ones. No line merge is tried: a save count cannot prove which text a save started from, since a version of another lineage can carry a higher count, and merged with it every line it never saw is lost. The server's version keeps the item and our text becomes the copy.
       const isTaken = (path: string): boolean => live.hasPath(path) || taken.has(pathKey(path));
       // The size comes first, as before any save (rule 5). Over the limit the copy is never sent: it is kept, sealed, as a note that is not pushed.
       const { entry: copyEntry, path: copyPath, content: copyContent, size, kept: tooLarge } = await stageCopy(account, local, entry.id, now, isTaken);

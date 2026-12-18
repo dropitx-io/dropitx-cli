@@ -7,7 +7,7 @@
  *   or a tombstone's record. It is not trusted until the check has looked at it
  *   (`verifyUnlocked` in sync.ts).
  * - `accepted/<id>.json`: the last version of the item that passed the check, or that this
- *   machine pushed and the server accepted. Only these are shown, searched and merged.
+ *   machine pushed and the server accepted. Only these are shown and searched.
  * - `refused/<id>.json`: a version the check refused, kept aside for an item this machine
  *   has no version of its own for.
  * - `trash/<id>.json`: the last version this machine synced of a deleted item, kept for 30
@@ -63,8 +63,7 @@ export interface PendingChange {
   /**
    * `pending`: to send as it is. `restore`: the note was deleted on another device, and
    * sending the text on the tombstone's revision puts it back under its own id. `conflict`: the server
-   * has another live version, and the push settles the two (a merge, or a conflict copy of the local
-   * text). `kept`: a conflict copy that is never sent, because its create was refused (another note is
+   * has another live version, and the push makes the local text a conflict copy. `kept`: a conflict copy that is never sent, because its create was refused (another note is
    * under that id) or because it is too large to sync; it stays on this machine.
    */
   state: "pending" | "conflict" | "restore" | "kept";
@@ -88,8 +87,8 @@ export interface PendingChange {
    */
   answers?: string[];
   /**
-   * The version the edit started from, when that is the accepted one at staging: it is the base
-   * of a merge with what the server holds now. Sealed, like the entry.
+   * The version the edit started from, when that is the accepted one at staging: it tells an
+   * edit from a conflict when the server hands a container back. Sealed, like the entry.
    */
   base_blob?: string;
   base_dek_wrapped?: string;

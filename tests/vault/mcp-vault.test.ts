@@ -328,16 +328,22 @@ describe("vault_write", () => {
     expect(await liveText(itemId(2))).toBe("---\npath: A.md\ndx-save-count: 1\n---\nThe twin.\n");
   });
 
-  it("a change on another device on other lines is merged into one note, and the result says merged", async () => {
+  it("a change on another device on other lines is a conflict too: the server's note stays, this text is saved as a conflict copy, and no merged field is answered", async () => {
     // (The helper ends a body with a newline of its own, so the body does not.)
     await api.seal(VAULT_1, note("a.md", "one\ntwo\nthree"), { id: itemId(1) });
     await call("vault_read", { path: "a.md" });
     await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\nTHREE\n");
     const result = parsed(await call("vault_write", { path: "a.md", body: "ONE\ntwo\nthree\n", expected_revision: 1 }));
-    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, merged: true, pushed_back: [] });
-    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 3\n---\nONE\ntwo\nTHREE\n");
-    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(1);
-    expect((await client.listTools()).tools.find((tool) => tool.name === "vault_write")!.description).toContain("merged");
+    expect(result).toMatchObject({ path: "a.md", item_id: itemId(1), revision: 1, pushed: false, conflict: true, current_revision: 2, pushed_back: [] });
+    expect(result.conflict_copy_path).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md$/);
+    expect(result).not.toHaveProperty("merged");
+    expect(result.error).toContain("this text is saved as a conflict copy");
+    expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 2\n---\none\ntwo\nTHREE\n");
+    // The copy is a second note on the server.
+    expect([...api.state.vaults.get(VAULT_1)!.items.values()].filter((item) => !item.deleted)).toHaveLength(2);
+    const description = (await client.listTools()).tools.find((tool) => tool.name === "vault_write")!.description;
+    expect(description).toContain("conflict copy");
+    expect(description).not.toContain("merged");
   });
 
   it("the same text on both sides sends nothing and copies nothing; the save count each save writes does not count", async () => {

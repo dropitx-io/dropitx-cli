@@ -196,7 +196,7 @@ describe("a concurrent edit on a note this device holds", () => {
 
   const BASE = "one\ntwo\nthree";
 
-  it("with an unpushed edit of ours and a version of a lower count, on another line: no merge, since it did not start from the one the edit did; the server's version keeps the note and our text becomes a conflict copy", async () => {
+  it("with an unpushed edit of ours and a version of a lower count, on another line: the server's version keeps the note and our text becomes a conflict copy, also when the lines differ", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", BASE, 5), { id: itemId(1) });
@@ -209,8 +209,9 @@ describe("a concurrent edit on a note this device holds", () => {
       expect(cache.accepted(itemId(1))?.revision).toBe(serverItem(itemId(1)).revision);
       expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toEqual(["concurrent-edit"]);
       const pushed = await pushPulled(cache, deps());
-      // Nothing is merged with a version that did not start from ours: both texts are kept, each as a note.
-      expect([pushed.merged, pushed.repaired]).toEqual([[], []]);
+      // Nothing is written to the item: both texts are kept, each as a note.
+      expect(pushed.repaired).toEqual([]);
+      expect(pushed.pushed).toEqual([]);
       expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "changed" })]);
       expect(await serverText(itemId(1))).toBe(note("a.md", "one\ntwo\nTHREE", 3));
       expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
@@ -224,7 +225,7 @@ describe("a concurrent edit on a note this device holds", () => {
     }
   });
 
-  it("with an unpushed edit of ours, and the other version written from an older text that had fewer lines: no merge, since it did not start from the one the edit did; the lines it never saw are not taken for deletions", async () => {
+  it("with an unpushed edit of ours, and the other version written from an older text that had fewer lines: the lines our text has and that one lacks are not taken for deletions, and our text becomes a conflict copy", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "one", 5), { id: itemId(1) });
@@ -241,7 +242,6 @@ describe("a concurrent edit on a note this device holds", () => {
       api.handBack(VAULT_1, itemId(1), { container: new Uint8Array(old.container!), dekWrapped: old.dekWrapped! });
       const pushed = await pushUnlocked(cache, deps());
       // No line this device held is gone: the server's version keeps the note, and our text, with every line it had, is a conflict copy.
-      expect(pushed.merged).toEqual([]);
       expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "changed" })]);
       expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
         [
@@ -301,7 +301,7 @@ describe("a concurrent edit after a delete", () => {
       expect(cache.state().containers[itemId(1)]).toContain(hashOf(before));
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Their edit.\n", marks: ["back-after-delete"] });
       expect(cache.trash(itemId(1))).not.toBeNull();
-      // No merge: the other version did not start from the one the edit did. Our edit becomes a conflict copy, and the server's version keeps the note.
+      // A conflict always makes a copy: the other version did not start from the one the edit did. Our edit becomes a conflict copy, and the server's version keeps the note.
       expect(cache.state().outbox[0]).toMatchObject({ id: itemId(1), state: "conflict", base_revision: 3 });
       expect(cache.state().outbox[0]?.base_blob).toBeUndefined();
       const pushed = await pushPulled(cache, deps());

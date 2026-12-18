@@ -168,13 +168,13 @@ describe("no plain text on disk", () => {
     // The same line changed on both devices: a conflict copy.
     const conflicted = await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE.replace("quixotic", "local"))]);
     expect(conflicted.stdout()).toMatch(/conflict copy/);
-    // Different lines: the server changed the link note's line, this machine only adds lines after it: one note.
+    // Different lines: the server changed the link note's line, this machine only adds lines after it. A conflict always makes a copy, so this is a copy too.
     const linkItem = await serverNoteWith(VAULT_2, "See [[secret/plan]]");
     await api.replace(VAULT_2, linkItem.id, LINK.replace("See [[secret/plan]].", "Saw [[secret/plan]]."));
-    const merged = await cli(["put", VAULT_NAME, "links.md", file("links2.md", LINK + "\nRead it.\n")]);
-    expect(merged.stdout()).toMatch(/both changes were saved as revision 3/);
+    const copied = await cli(["put", VAULT_NAME, "links.md", file("links2.md", LINK + "\nRead it.\n")]);
+    expect(copied.stdout()).toMatch(/Your text is saved as a conflict copy/);
     const status = await cli(["status", VAULT_NAME, "--key-stdin"], `${PASSPHRASE}\n`);
-    expect(status.stdout()).toContain("Notes: 3 live");
+    expect(status.stdout()).toContain("Notes: 4 live");
 
     // A note the server holds without a save count: the check keeps it aside, under refused/.
     const aside = await api.seal(VAULT_2, "---\npath: loose.md\ntitle: Quixotic hushproject\n---\nWobbly lantern.\n", { saveCount: null });
@@ -192,7 +192,8 @@ describe("no plain text on disk", () => {
     const files = filesUnder(join(env.home(), ".dropitx"));
     // The server's last answers, the accepted versions, the one kept aside, the one in the trash, and the state.
     expect(files.filter((path) => path.includes("/items/")).length).toBeGreaterThanOrEqual(4);
-    expect(files.filter((path) => path.includes("/accepted/"))).toHaveLength(2);
+    // The plan with its conflict copy, and the conflict copy of the links note.
+    expect(files.filter((path) => path.includes("/accepted/"))).toHaveLength(3);
     expect(files.filter((path) => path.includes("/trash/"))).toEqual([join(env.home(), ".dropitx", "vaults", VAULT_2, "trash", `${linkItem.id}.json`)]);
     expect(files.filter((path) => path.includes("/refused/"))).toEqual([join(env.home(), ".dropitx", "vaults", VAULT_2, "refused", `${aside.id}.json`)]);
     for (const path of files) {
@@ -203,8 +204,8 @@ describe("no plain text on disk", () => {
     const state = JSON.parse(readFileSync(join(env.home(), ".dropitx", "vaults", VAULT_2, "state.json"), "utf8")) as { vault_id: string; outbox: unknown[]; containers: Record<string, string[]> };
     expect(state.vault_id).toBe(VAULT_2);
     expect(state.outbox).toEqual([]);
-    // Every container this machine synced is remembered for its item: the two notes and their conflict copy; among the plan's is the refused one.
-    expect(Object.keys(state.containers).filter((id) => id !== serverItem.id && id !== linkItem.id)).toHaveLength(1);
+    // Every container this machine synced is remembered for its item: the two notes and their two conflict copies; among the plan's is the refused one.
+    expect(Object.keys(state.containers).filter((id) => id !== serverItem.id && id !== linkItem.id)).toHaveLength(2);
     expect(state.containers[serverItem.id]).toContain(lost);
   }, 30_000);
 

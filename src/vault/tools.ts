@@ -257,7 +257,7 @@ ${helpers.notice}
   server.registerTool(
     "vault_write",
     {
-      description: `Write one note of an encrypted vault. The note is sealed on this machine and sent with the revision it is based on, so it never overwrites a change made elsewhere: a change on other lines is merged with this one, and on the same lines the server's note stays and this text is saved as a conflict copy. A note that was deleted on another device is put back by an edit made here.
+      description: `Write one note of an encrypted vault. The note is sealed on this machine and sent with the revision it is based on, so it never overwrites a change made elsewhere: when the note changed there, the server's note stays and this text is saved as a conflict copy. A note that was deleted on another device is put back by an edit made here.
 
     Args:
         vault: Optional vault id or exact name. Left out when the account has one vault.
@@ -276,8 +276,7 @@ ${helpers.notice}
     Returns:
         Dict with path, item_id, revision and pushed. When the write put a deleted note
         back, restored_after_delete is true, with restored_path when another note
-        has the path and the note got the next free one; when it merged a change made
-        on another device, merged is true. When pushed is false, error says
+        has the path and the note got the next free one. When pushed is false, error says
         why and holds a sentence: a conflict also has conflict true,
         conflict_copy_path (where this text is now) and current_revision (the server's);
         a conflict copy the server did not take is a conflict too, with kept true: it
@@ -371,7 +370,7 @@ ${helpers.notice}
         }
         const revision = pushed.pushed[0]?.revision ?? baseRevision;
         const brought = pushed.restored[0];
-        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, ...(brought ? { restored_after_delete: true } : {}), ...(brought?.path === undefined ? {} : { restored_path: brought.path }), ...(pushed.merged.length > 0 ? { merged: true } : {}) };
+        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, ...(brought ? { restored_after_delete: true } : {}), ...(brought?.path === undefined ? {} : { restored_path: brought.path }) };
       }),
   );
 

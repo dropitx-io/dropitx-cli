@@ -21,18 +21,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `vault pull`, `vault status` and `vault trash` never ask for the passphrase: a `<vault>`
   named by its name needs the passphrase given with `--key-stdin` or `DROPITX_PASSPHRASE`,
   and without it the command exits 2 and says how to name a vault.
-- Merges and conflict copies. A save is sealed and staged on the machine first, then sent
-  with the revision it is based on. A write based on an old revision never overwrites the
-  server's note: when the two changed different lines, they are merged line by line into
-  one note; when they changed the same line, the local text becomes a conflict copy,
-  `plan (conflict copy 2026-12-17 143005 UTC).md`. When the two texts are the same, nothing
-  is copied. The merge is made against the version the save started from, so it is made
-  only when the server's version was written after that one (its save count says so) or
-  holds that one's own text. A version with a lower count, or the same count in another
-  container, did not start from it: merged with it, every line it never saw would be lost.
-  That is a conflict: the server's version keeps the note and the local text becomes a copy.
-  A save that replaces a write still waiting continues that edit: it is merged against the
-  version the first write started from, never against one accepted since.
+- Conflict copies. A save is sealed and staged on the machine first, then sent with the
+  revision it is based on. A write based on an old revision never overwrites the server's
+  note: when the note changed there, the server's note stays and the local text becomes a
+  conflict copy, `plan (conflict copy 2026-12-17 143005 UTC).md`, whether the two changed
+  the same line or different ones. A conflict always makes a copy, and no line merge is
+  made, until the format can prove which text a save started from. A save count cannot:
+  a version from another line of saves can carry a higher count without ever having seen
+  the text a save started from, and merged with it, every line it never saw would be lost.
+  When the two texts are the same, nothing is copied. A save that replaces a write still
+  waiting continues that edit: it is a conflict when the note moved on since, so it never
+  writes over a change that edit never saw.
 - An edit of a note that was deleted on another device puts the note back under its own id,
   instead of becoming a conflict copy. When another live note on this machine has the
   edit's path, the note comes back at the next free path (` 2`, ` 3` before `.md`) with a
@@ -70,8 +69,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `vault_write` always sends an `expected_revision` and names the conflict copy it made,
   also one the server did not take, which stays on this machine and is never pushed (then
   with `kept: true`). It
-  answers `merged: true` when it merged a change made on another device, and
-  `restored_after_delete: true` when it put a deleted note back (with `restored_path`
+  answers `restored_after_delete: true` when it put a deleted note back (with `restored_path`
   when another note has the path and it came back at the next free one). There is no tool
   for the trash. `vault_read` answers `conflict_copy_of` and `marks`, `vault_search`
   answers `marked`, and every result of the four carries `pushed_back`: the versions the
@@ -89,8 +87,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lists it with the mark `kept on this machine, not pushed`, `get` prints it, and saving
   its path again makes a new note on the server.
 - `src/vault/format.ts`, the web app's vault item format in one module, built on the copy
-  in `src/vault/web/`: the `yaml` package for the front matter, and `mergeNotes`, the line
-  merge of two edits.
+  in `src/vault/web/`: the `yaml` package for the front matter.
 
 ### Security
 
@@ -103,7 +100,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   status` and `vault trash` never ask; `vault list`, `vault status` and `vault trash` read
   vault names and note paths only when the passphrase is given with `--key-stdin` or
   `DROPITX_PASSPHRASE`.
-- A version the server answers is not shown, searched or merged until the key has checked
+- A version the server answers is not shown or searched until the key has checked
   its save count, so a server that repeats an old version, or loses one, cannot pass it for
   the note. A refused version of a deleted note is ignored: nothing is ever sent over it.
 - One process syncs a vault at a time. A process that wants the vault writes a lock file
@@ -119,7 +116,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A pull is bounded: it stops when a page says there is more but the cursor does not move,
   and after 10,000 pages.
 - The size of every sealed text is computed before it is sealed: a save, a conflict copy,
-  a merge, a push-back and a restore over the limit for one item are never sent. A conflict
+  a push-back and a restore over the limit for one item are never sent. A conflict
   copy over the limit is kept on this machine and is not pushed.
 - `vault_write` refuses a title the format refuses (over 255 characters, on more than one
   line, with whitespace at an end, or with a control or invisible character) and a property

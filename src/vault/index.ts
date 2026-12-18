@@ -220,7 +220,7 @@ async function readWaitingEntry(entry: Pick<PendingChange, "id" | "blob" | "dek_
 /**
  * The meta of a note's container, exactly as section 3 of the format document writes it.
  * Every container from the server is opened through this rule before it is trusted (the
- * check, a 409 body, a merge, a restore, the trash): a version whose meta is anything else
+ * check, a 409 body, a restore, the trash): a version whose meta is anything else
  * does not open as a note, and is refused like one that does not decrypt (section 9).
  * `v` is already enforced by the container's reader; it is named here as the rule names it.
  */

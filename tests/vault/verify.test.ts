@@ -18,6 +18,8 @@ import { atItemLimit } from "./fixtures.js";
 useIsolatedHome();
 
 const NOW = new Date("2026-12-17T14:30:05Z");
+/** The stamp the name of a conflict copy carries at NOW. */
+const STAMP = "2026-12-17 143005 UTC";
 const me = { pid: process.pid, alive: () => true };
 
 let api: FakeApi;
@@ -204,7 +206,7 @@ describe("a replay", () => {
     }
   });
 
-  it("with an edit of ours waiting: the entry takes the replay's revision as its base and is sent on it, as the edit it is, with no merge and no 409", async () => {
+  it("with an edit of ours waiting: the entry takes the replay's revision as its base and is sent on it, as the edit it is, with no 409 and no copy", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
@@ -217,7 +219,7 @@ describe("a replay", () => {
       expect(pulled.conflicts).toBe(1);
       expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "pending", base_revision: 2 })]);
       const pushed = await pushPulled(cache, deps(), [itemId(1)]);
-      expect([pushed.pushed, pushed.merged, pushed.conflictCopies]).toEqual([[{ id: itemId(1), revision: 3 }], [], []]);
+      expect([pushed.pushed, pushed.conflictCopies]).toEqual([[{ id: itemId(1), revision: 3 }], []]);
       expect(pushes()).toEqual(["2"]);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version"] });
     } finally {
@@ -242,7 +244,7 @@ describe("a replay", () => {
       expect(pulled.conflicts).toBe(1);
       expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 3 })]);
       const pushed = await pushPulled(cache, deps(), [itemId(1)]);
-      expect([pushed.pushed, pushed.restored, pushed.conflictCopies, pushed.merged]).toEqual([[{ id: itemId(1), revision: 4 }], [{ id: itemId(1), revision: 4 }], [], []]);
+      expect([pushed.pushed, pushed.restored, pushed.conflictCopies]).toEqual([[{ id: itemId(1), revision: 4 }], [{ id: itemId(1), revision: 4 }], []]);
       expect(pushes()).toEqual(["3"]);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version"] });
     } finally {
@@ -259,7 +261,7 @@ describe("a replay", () => {
       // No pull in between: the push learns of the new revision from the 409 answer.
       api.handBack(VAULT_1, itemId(1));
       const pushed = await pushPulled(cache, deps(), [itemId(1)]);
-      expect([pushed.pushed, pushed.merged, pushed.conflictCopies, pushed.failure]).toEqual([[{ id: itemId(1), revision: 3 }], [], [], undefined]);
+      expect([pushed.pushed, pushed.conflictCopies, pushed.failure]).toEqual([[{ id: itemId(1), revision: 3 }], [], undefined]);
       // The edit goes out as it was, on the replay's revision: its own count, and no 409 for the push to stop at.
       expect(pushes()).toEqual(["1", "2"]);
       expect(await serverText(itemId(1))).toBe(note("a.md", "Second.", 2));
@@ -378,7 +380,7 @@ describe("what the check refuses", () => {
       api.handBack(VAULT_1, itemId(1), { container: new Uint8Array(elsewhere.container!), dekWrapped: elsewhere.dekWrapped! });
       const result = await pushPulled(cache, deps());
       expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
-      expect([result.conflictCopies, result.merged, result.sameText]).toEqual([[], [], 0]);
+      expect([result.conflictCopies, result.sameText]).toEqual([[], 0]);
       expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Edited here.\n", marks: ["refused-version"] });
     } finally {
@@ -489,7 +491,7 @@ describe("what the check refuses", () => {
     }
   });
 
-  it("a concurrent edit met in a 409 body, with an unpushed edit of ours: the conflict rule decides before any same-text rule or conflict copy, and here the edit is merged, since the server's text is what it started from", async () => {
+  it("a concurrent edit met in a 409 body, with an unpushed edit of ours: the conflict rule decides before any same-text rule, so the server's version keeps the item and our text becomes a conflict copy, also when that version is the one the edit started from", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
@@ -499,11 +501,15 @@ describe("what the check refuses", () => {
       await api.replace(VAULT_1, itemId(1), note("a.md", "First.", 1), { saveCount: 1 });
       const otherHash = hashOfServer(itemId(1));
       const result = await pushPulled(cache, deps());
-      expect([result.repaired, result.conflictCopies, result.sameText]).toEqual([[], [], 0]);
-      expect(result.merged).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 3));
-      expect(pushes()).toEqual(["1", "2"]);
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([otherHash]) }, marks: { [itemId(1)]: ["concurrent-edit"] }, outbox: [] });
+      const copy = result.conflictCopies[0];
+      expect([result.repaired, result.sameText]).toEqual([[], 0]);
+      expect(result.conflictCopies).toEqual([expect.objectContaining({ path: `a (conflict copy ${STAMP}).md`, because: "changed" })]);
+      expect(result.pushed).toEqual([]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "First.", 1));
+      expect((await buildIndex(cache, account)).noteAt(`a (conflict copy ${STAMP}).md`)?.body).toBe("Edited here.\n");
+      // The item itself was not written to again: one PUT on the old revision, answered 409, then the copy's create.
+      expect(pushes()).toEqual(["1", "0"]);
+      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 1, [copy!.id]: 1 }, containers: { [itemId(1)]: expect.arrayContaining([otherHash]) }, marks: { [itemId(1)]: ["concurrent-edit"] }, outbox: [] });
     } finally {
       await stop();
     }
