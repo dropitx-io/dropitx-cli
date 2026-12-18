@@ -129,7 +129,8 @@ describe("with random sequences of the server's answers", () => {
       if (roll < 0.2) {
         // A device writes, away: a line into a note it holds, or a note of its own.
         const device = pick([a, b])!;
-        const held = await device.notes();
+        // In the order of their paths, so that the roll names the same note in every run: the ids of new notes and of copies are random, and a device lists its notes by id.
+        const held = [...(await device.notes())].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
         const existing = held.length === 0 || next() < 0.25 ? undefined : pick(held);
         const added = line(device.name);
         await world.step(`${at}: ${device.name} writes a line${existing === undefined ? " into a new note" : ` into ${existing.path}`}, away`, async () => {
