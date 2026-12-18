@@ -369,7 +369,7 @@ describe("what the check refuses", () => {
     }
   });
 
-  it("a version whose meta is not a note's, met in a 409 body: our edit goes back over it before any merge or conflict copy", async () => {
+  it("a version whose meta is not a note's, met in a 409 body: our edit goes back over it before any conflict copy", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });

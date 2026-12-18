@@ -251,7 +251,7 @@ describe("no plain text to the API", () => {
     const serverItem = await serverNoteWith(VAULT_2, "Secret plan");
     await api.replace(VAULT_2, serverItem.id, NOTE.replace("quixotic", "altered"));
     await cli(["put", VAULT_NAME, PATH, file("plan2.md", NOTE.replace("quixotic", "local"))]);
-    // A merge: the server changed one line of the link note, this machine adds a line after it.
+    // The server changed one line of the link note, and this machine adds a line after it: a conflict copy now.
     const linkItem = await serverNoteWith(VAULT_2, "See [[secret/plan]]");
     await api.replace(VAULT_2, linkItem.id, LINK.replace("See [[secret/plan]].", "Saw [[secret/plan]]."));
     await cli(["put", VAULT_NAME, "links.md", file("links2.md", LINK + "Read it.\n")]);
