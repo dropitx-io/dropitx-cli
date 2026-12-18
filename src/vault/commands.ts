@@ -598,7 +598,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         }
         if (outcome.kind === "copied") {
           if (outcome.revision !== null && outcome.failure === undefined) return line(`The note is back already (another device brought it back), so the trash copy is saved as a conflict copy: ${safe(outcome.path)} (item ${outcome.id}, revision ${outcome.revision}).`);
-          return ctx.fail(`Error: The note is back already, so the trash copy became a conflict copy: ${safe(outcome.path)}. ${outcome.failure ?? "It was not pushed."}`);
+          return ctx.fail(`Error: The note is back already, so the trash copy became a conflict copy: ${safe(outcome.path)}. ${safe(outcome.failure ?? "It was not pushed.")}`);
         }
         if (outcome.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the notes in the trash.");
         if (outcome.kind === "changed") {

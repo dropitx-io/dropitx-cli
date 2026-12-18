@@ -1013,6 +1013,17 @@ describe("vault restore", () => {
     expect(pushes()).toEqual(["0"]);
   });
 
+  it("when the server refuses the copy of the trash copy with a sentence of its own, that sentence is printed with a format character as a visible escape, never as it came", async () => {
+    await trashed();
+    await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
+    // The create of the copy is refused with what the server says, and the server's sentence carries a right-to-left override.
+    api.setOverride((req) => (req.method === "PUT" ? { status: 500, json: { detail: "Storage is full\u202E, nothing was stored" } } : undefined));
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect(restored.code).toBe(1);
+    expect(restored.out).not.toContain("\u202E");
+    expect(errors(restored.io)).toEqual([expect.stringContaining("Storage is full\\u{202E}, nothing was stored")]);
+  });
+
   it("a restore whose path another live note has gets the next free path, and the command names it", async () => {
     await trashed();
     // After the delete, another note was made at that path, and this device pulled it.
