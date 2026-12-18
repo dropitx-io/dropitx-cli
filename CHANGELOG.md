@@ -26,18 +26,42 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server's note: when the two changed different lines, they are merged line by line into
   one note; when they changed the same line, the local text becomes a conflict copy,
   `plan (conflict copy 2026-12-17 143005 UTC).md`. When the two texts are the same, nothing
-  is copied.
+  is copied. The merge is made against the version the save started from, so it is made
+  only when the server's version was written after that one (its save count says so) or
+  holds that one's own text. A version with a lower count, or the same count in another
+  container, did not start from it: merged with it, every line it never saw would be lost.
+  That is a conflict: the server's version keeps the note and the local text becomes a copy.
+  A save that replaces a write still waiting continues that edit: it is merged against the
+  version the first write started from, never against one accepted since.
 - An edit of a note that was deleted on another device puts the note back under its own id,
-  instead of becoming a conflict copy.
-- The save count. Every version carries `dx-save-count`, one over the highest count the
-  machine has seen for the note. What the server answers is opened and checked before it
-  is shown or searched: a version whose count is missing, has another form, fell behind, or
-  equals the highest count in another container is refused. With a version of its own for
-  the note, the CLI saves that one again over it and says so; with none, it keeps the
-  refused version aside under `Unsorted/<item id>.md` and sends nothing. The check saves
-  its state once per 100 accepted versions and once at the end of a pass, so a first pull
-  of a large vault is not held back by it; a run that stops between two saves loses nothing.
-- The item format follows the web app's format document at commit `b7c41de`. The web app's
+  instead of becoming a conflict copy. When another live note on this machine has the
+  edit's path, the note comes back at the next free path (` 2`, ` 3` before `.md`) with a
+  key at hand; a push without a passphrase cannot see a path and sends the edit as it was
+  sealed.
+- The save count, and what a version from the server is (format document, section 9,
+  "Versions that did not see each other"). Every version carries `dx-save-count`, one over
+  the highest count the machine has seen for the note. What the server answers is opened
+  and checked before it is shown or searched, and the count is no reason to refuse it. A
+  version is refused when it does not open, its meta is not a note's, its text cannot be
+  read as a note, or its count is missing or has another form. With a version of its own
+  for the note, the CLI saves that one again over it and says so; with none, it keeps the
+  refused version aside under `Unsorted/<item id>.md` and sends nothing. A container the
+  machine already synced, handed back at another revision, is a replay: it gets nothing,
+  and the next push for the note names that revision. A valid version in a container never
+  synced, with a count over the highest or for an item never seen, is the note. A valid
+  version with a lower count, or the same count in another container, is a concurrent
+  edit, since each device counts what it has seen: it is never refused and never dropped.
+  After a delete it brings the note back. On a note this machine holds, its own text stays
+  (saved once more and pushed on the revision the server reports) and the other text
+  becomes a conflict copy; with an edit of its own waiting, the conflict rule decides. The
+  state keeps the SHA-256 of the last 128 containers of each item (when the list is full,
+  the oldest goes) and the marks of section 9: `refused-version`, `replayed-version`,
+  `back-after-delete` and `concurrent-edit`. The check saves its state once per 100
+  accepted versions and once at the end of a pass, so a first pull of a large vault is not
+  held back by it; a run that stops between two saves loses nothing.
+- The item format follows the web app's format document at commit `dbe1e3b`, with the web
+  app's own format library and test vectors of `b7c41de`, which are the same files there.
+  The web app's
   own format library is copied as is into `src/vault/web/` and finds the links, the body
   tags, link resolution, the case folding of paths and tags, tag validity and the form of
   the save count, so the CLI reads the same links and tags as the web app. The web app's own
@@ -47,13 +71,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   also one the server did not take, which stays on this machine and is never pushed (then
   with `kept: true`). It
   answers `merged: true` when it merged a change made on another device, and
-  `restored_after_delete: true` when it put a deleted note back. There is no tool for the
-  trash. `vault_read` answers `conflict_copy_of` and `marks`, `vault_search` answers
-  `marked`, and every result of the four carries `pushed_back`: the versions the call
-  pushed back over a refused one on the server, so a change to the vault is never only on
-  the terminal.
-- Marks. A note that breaks a rule of the format, a note the server had a refused version
-  of, and a conflict copy kept on this machine are marked, in the names of the format.
+  `restored_after_delete: true` when it put a deleted note back (with `restored_path`
+  when another note has the path and it came back at the next free one). There is no tool
+  for the trash. `vault_read` answers `conflict_copy_of` and `marks`, `vault_search`
+  answers `marked`, and every result of the four carries `pushed_back`: the versions the
+  call pushed back over a refused one on the server, each with the conflict copy made of
+  the server's text (`copy: {id, path}`) when that version was a concurrent edit, so a
+  change to the vault is never only on the terminal.
+- Marks. A note that breaks a rule of the format, a note that met a refused, a replayed or
+  a concurrent version on the server or came back after a delete (`refused-version`,
+  `replayed-version`, `back-after-delete`, `concurrent-edit`), and a conflict copy kept on
+  this machine are marked, in the names of the format.
   `vault search` shows a marked note's marks in words on its first line and `vault status`
   counts each one. A note is a conflict copy by `dx-conflict-copy-of` alone, never by its
   name.
