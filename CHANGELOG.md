@@ -44,7 +44,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   version is refused when it does not open, its meta is not a note's, its text cannot be
   read as a note, or its count is missing or has another form. With a version of its own
   for the note, the CLI saves that one again over it and says so; with none, it keeps the
-  refused version aside under `Unsorted/<item id>.md` and sends nothing. A container the
+  refused version aside under `Unsorted/<item id>.md` and sends nothing. The version that
+  goes back is the note the machine holds, or an edit of it that continues the note: an
+  edit waiting in conflict with the note becomes a conflict copy first, and the note goes
+  back. A container the
   machine already synced, handed back at another revision, is a replay: it gets nothing,
   and the next push for the note names that revision. A valid version in a container never
   synced, with a count over the highest or for an item never seen, is the note. A valid

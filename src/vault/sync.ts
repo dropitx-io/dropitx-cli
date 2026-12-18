@@ -490,7 +490,15 @@ async function refuse(cache: VaultCache, account: UnlockedAccount, id: string, i
   }
   // A push-back is a replace: it goes out only from a revision of 1 or more.
   if (hash === null || item.revision < 1) return { kind: "unanswered", refused: true };
-  const ours = waiting === undefined ? await readStoredItem(accepted as VaultItem, account) : await openEntry(waiting, account);
+  // This machine's version is the note it holds, or an edit of it that continues it, keeping it as the base. An edit that waits in conflict with the note did not start from it: sent back over the refused one it would write over the note, and its lines would be gone. It becomes a conflict copy, as it was going to, and the note goes back.
+  let edit = waiting;
+  if (accepted !== null && waiting?.state === "conflict" && waiting.base_blob !== accepted.blob) {
+    const staged = await stageCopy(account, await openEntry(waiting, account), id, now, await pass.isTaken());
+    pass.filed(staged.path);
+    state.outbox = withEntry(withoutEntry(state.outbox, id), staged.entry);
+    edit = undefined;
+  }
+  const ours = edit === undefined ? await readStoredItem(accepted as VaultItem, account) : await openEntry(edit, account);
   if (ours === null) return { kind: "unanswered", refused: true };
   const answers = [...new Set([...(state.outbox.find((entry) => entry.id === id)?.answers ?? []), hash])];
   const entry = await stageAnswer(cache, account, id, item.revision, answers, ours.content, now, state);

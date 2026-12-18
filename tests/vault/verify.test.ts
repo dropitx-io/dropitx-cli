@@ -491,6 +491,38 @@ describe("what the check refuses", () => {
     }
   });
 
+  it("a refused version met while an edit of ours waits in conflict with the note we hold: the note goes back over it, never that edit, and the edit becomes a conflict copy", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "one\ntwo", 1), { id: itemId(1) });
+      const { cache } = await opened();
+      // We edit, away: the edit waits on the first text.
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "one\ntwo\nthree", 2) });
+      // The server holds another text, written from the first one too: a concurrent edit. It is the note here, and our edit, which never saw it, waits in conflict with it.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "one\nOTHER", 2), { saveCount: 2 });
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      expect(cache.state().outbox[0]).toMatchObject({ id: itemId(1), state: "conflict" });
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("one\nOTHER\n");
+      // Then the server holds a version that cannot be read.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null });
+      await pullUnlocked(cache, { now: () => NOW });
+      const found = await verifyUnlocked(cache, account, { now: () => NOW });
+      expect(found.staged.map((back) => back.id)).toEqual([itemId(1)]);
+      const result = await pushPulled(cache, deps());
+      // The note we hold went back over the refused one. Our edit did not: it never started from that note, so it is a conflict copy.
+      expect(await serverText(itemId(1))).toBe(note("a.md", "one\nOTHER", 3));
+      const index = await buildIndex(cache, account);
+      expect(index.noteAt("a.md")).toMatchObject({ body: "one\nOTHER\n" });
+      expect(index.noteAt("a.md")?.marks).toEqual(expect.arrayContaining(["refused-version"]));
+      expect(index.noteAt(`a (conflict copy ${STAMP}).md`)).toMatchObject({ body: "one\ntwo\nthree\n", conflictCopyOf: itemId(1) });
+      expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 4 }]);
+      expect(cache.state().outbox).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
   it("a concurrent edit met in a 409 body, with an unpushed edit of ours: the conflict rule decides before any same-text rule, so the server's version keeps the item and our text becomes a conflict copy, also when that version is the one the edit started from", async () => {
     await start();
     try {
