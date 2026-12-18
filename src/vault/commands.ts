@@ -599,6 +599,10 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const cache = new VaultCache(target);
         const outcome = await orFail(() => withLock(cache.dir, proc, () => restoreTrashed(cache, account, id)));
         if (outcome.kind === "back") return line(`The note is back: ${safe(outcome.path)} (item ${id}, revision ${outcome.revision}).`);
+        if (outcome.kind === "copied") {
+          if (outcome.revision !== null && outcome.failure === undefined) return line(`The note is back already (another device brought it back), so the trash copy is saved as a conflict copy: ${safe(outcome.path)} (item ${outcome.id}, revision ${outcome.revision}).`);
+          return ctx.fail(`Error: The note is back already, so the trash copy became a conflict copy: ${safe(outcome.path)}. ${outcome.failure ?? "It was not pushed."}`);
+        }
         if (outcome.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the notes in the trash.");
         if (outcome.kind === "changed") {
           return ctx.fail(`Error: The note changed on the server after it was deleted${outcome.revision === null ? "" : ` (now revision ${outcome.revision})`}, so it was not brought back. It stays in the trash.`);

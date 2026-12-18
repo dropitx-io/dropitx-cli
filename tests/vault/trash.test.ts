@@ -269,6 +269,98 @@ describe("restore", () => {
   });
 });
 
+describe("a restore from the trash (the fourth draft, section 9, Deletes)", () => {
+  const COPY = "a (conflict copy 2026-12-17 143005 UTC).md";
+
+  /** Opens the meta of the container the server holds for an item. */
+  async function metaNameOf(id: string): Promise<string | null> {
+    const item = serverItem(id);
+    return (await openOwnerItem(Buffer.from(item.container!), b64urlDecode(item.dekWrapped!), account)).meta.name;
+  }
+
+  it("a restore whose path another live note has gets the next free path: ` 2` before `.md`, and ` 3` when that one is taken too", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "Gone.", 4));
+      // After the delete, notes were made at that path and at its first free one, and this device pulled them.
+      await api.seal(VAULT_1, note("a.md", "New at the path."), { id: itemId(2) });
+      await api.seal(VAULT_1, note("a 2.md", "New at the next one."), { id: itemId(3) });
+      await pullUnlocked(cache, { now: () => NOW });
+      const outcome = await restoreTrashed(cache, account, id, { now: () => NOW });
+      expect(outcome).toEqual({ kind: "back", path: "a 3.md", revision: 3 });
+      expect(await serverText(id)).toBe("---\npath: a 3.md\ndx-save-count: 5\n---\nGone.\n");
+      expect(await metaNameOf(id)).toBe("a 3.md");
+      expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
+        [
+          ["a 2.md", "New at the next one.\n"],
+          ["a 3.md", "Gone.\n"],
+          ["a.md", "New at the path.\n"],
+        ].sort(),
+      );
+      expect(cache.trash(id)).toBeNull();
+      expect(pushes()).toEqual(["2"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a restore when the note is back already, because another device brought it back with a newer version: the trash copy does not replace it and becomes a conflict copy", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "Gone.", 3));
+      await api.restore(VAULT_1, id, note("a.md", "Back elsewhere.", 4), { saveCount: 4 });
+      const outcome = await restoreTrashed(cache, account, id, { now: () => NOW });
+      expect(outcome).toMatchObject({ kind: "copied", path: COPY, revision: 1 });
+      const copyId = (outcome as { id: string }).id;
+      // The note is the other device's, untouched; the trash copy is a new item with the name of a conflict copy.
+      expect(await serverText(id)).toBe(note("a.md", "Back elsewhere.", 4));
+      expect(cache.accepted(id)).toMatchObject({ revision: 3 });
+      expect(await serverText(copyId)).toBe(`---\npath: ${COPY}\ndx-save-count: 1\ndx-conflict-copy-of: ${id}\n---\nGone.\n`);
+      expect(cache.trash(id)).toBeNull();
+      expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
+        [
+          [COPY, "Gone.\n"],
+          ["a.md", "Back elsewhere.\n"],
+        ].sort(),
+      );
+      // One request: the copy's create. Nothing was sent for the note itself.
+      expect(pushes()).toEqual(["0"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a restore when the note is back already through a version of a lower count (a concurrent edit): the same, the trash copy becomes a conflict copy", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "Gone.", 3));
+      await api.restore(VAULT_1, id, note("a.md", "Their edit.", 2), { saveCount: 2 });
+      const outcome = await restoreTrashed(cache, account, id, { now: () => NOW });
+      expect(outcome).toMatchObject({ kind: "copied", path: COPY, revision: 1 });
+      expect(await serverText(id)).toBe(note("a.md", "Their edit.", 2));
+      expect(cache.trash(id)).toBeNull();
+      expect(pushes()).toEqual(["0"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a restore when the server holds a live version that cannot be read: the note is not back, nothing is copied, and the entry stays", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "Gone.", 3));
+      await api.restore(VAULT_1, id, note("a.md", "No count.", 0), { saveCount: 0 });
+      expect(await restoreTrashed(cache, account, id, { now: () => NOW })).toEqual({ kind: "changed", revision: 3 });
+      expect(cache.trash(id)).not.toBeNull();
+      expect(cache.state().outbox).toEqual([]);
+      expect(pushes()).toEqual([]);
+      expect(api.state.vaults.get(VAULT_1)!.items.size).toBe(1);
+    } finally {
+      await stop();
+    }
+  });
+});
+
 describe("a deleted note and a refused version of it", () => {
   it("is ignored: the trash copy stays, nothing is sent, and the note is not shown", async () => {
     await start();

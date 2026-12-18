@@ -971,6 +971,31 @@ describe("vault restore", () => {
     expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
   });
 
+  it("when the note is back already, because another device brought it back, the trash copy becomes a conflict copy, and the command says so", async () => {
+    await trashed();
+    await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect(restored.code).toBe(0);
+    expect(outLines(restored.io)).toEqual([expect.stringMatching(/^The note is back already \(another device brought it back\), so the trash copy is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}, revision 1\)\.$/)]);
+    // The note is the other device's; the old text is a note of its own; the trash is empty.
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Back elsewhere.", 2));
+    expect(outLines((await withKey(["search", "Gone"])).io)).toEqual([expect.stringMatching(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md  a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)  \d+: Gone\.$/)]);
+    expect(outLines((await vault(["trash"])).io)).toEqual([]);
+    expect(pushes()).toEqual(["0"]);
+  });
+
+  it("a restore whose path another live note has gets the next free path, and the command names it", async () => {
+    await trashed();
+    // After the delete, another note was made at that path, and this device pulled it.
+    await api.seal(VAULT_1, note("a.md", "New at the path."), { id: itemId(2) });
+    await vault(["pull"]);
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect(restored.code).toBe(0);
+    expect(outLines(restored.io)).toEqual([`The note is back: a 2.md (item ${itemId(1)}, revision 3).`]);
+    expect((await withKey(["get", "a 2.md"])).out).toBe("---\npath: a 2.md\ndx-save-count: 2\n---\nGone.\n");
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "New at the path."));
+  });
+
   it("an id that is not in the trash is exit 1; one that is not an item id is a usage error; nothing is sent either way", async () => {
     const missing = await withKey(["restore", VAULT_1, itemId(9)]);
     expect(missing.code).toBe(1);
