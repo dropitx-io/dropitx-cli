@@ -1,0 +1,35 @@
+# The web app's vault item format library, copied as is: dropitx-io/dropitx, branch
+# feat/vault-item-format-module, commit b7c41de65bed13f2b0e2e1e6d9717cbe42dcee2d, lib/vault/*.ts.
+# The only edit is the import specifier (`./x.ts` -> `./x.js`), so NodeNext resolves it.
+# Never edit a file of this folder here: a rule of the format changes only by a new copy.
+# It is held the way src/crypto/ holds the web's crypto module.
+#
+# Each file has two lines: the digest of the web's own file (upstream), and the digest of
+# the copy as it stands here. The two differ by the import specifier alone:
+# tests/vault/web-vectors.test.ts turns the specifiers back and compares both digests.
+# upstream  ca71284e56891f5e1cd1415fee14e7e4fae5d352aa0a7446c919e55a4e37f2cf  container.ts
+ca71284e56891f5e1cd1415fee14e7e4fae5d352aa0a7446c919e55a4e37f2cf  container.ts
+# upstream  350903d90599eaf5f45ed2e9492868620d8b03d1a7d2f338f1a3a7509a50243d  fold-table.generated.ts
+350903d90599eaf5f45ed2e9492868620d8b03d1a7d2f338f1a3a7509a50243d  fold-table.generated.ts
+# upstream  574694f8193c797b92940cfd8ac2e5bff0fab594a4e37cde63a4e28ed3ac4ceb  fold.ts
+3b2b881d8dbb73424a444b6d5a6ed650c29f392cf84ec6fc74176d8dc4a16b90  fold.ts
+# upstream  28e5529e45d9be5ee2166db14ba6d0037ecb73c57309654e7ab5c27a61004aa3  frontmatter.ts
+28e5529e45d9be5ee2166db14ba6d0037ecb73c57309654e7ab5c27a61004aa3  frontmatter.ts
+# upstream  5b15692fd96661b79f7e5ef643ef1e3f7e0272d1edfbd67d4a29e51b11c3da85  index.ts
+1b723e68ecb28d8a1317074b718d4560bbac0c227f1e47e2755f29c5b0fe2093  index.ts
+# upstream  18a410651a0c8a3386427600eba012da605a078c5d01bc2d1f56e109fb7b23f0  links.ts
+ba18bc2b553ac6718010b998368ef0858fd5f550028295684220c3d09fdfdf2b  links.ts
+# upstream  494cc24078646dd39453f3d855469684024a2f39d47c51473225d9ebcac99099  note.ts
+3299ab13d88343b23cbfdc669698fd0f1985ddde1cd134f232d2c7c1714ebfa8  note.ts
+# upstream  cba5836ed8a23a4d328f05d3be25d72fde427f4b4ffc749424091d241eb4afa1  path.ts
+11cf0e655d7b9fbb6fbd4b5e72aa0941688b5bc798584a522b2a6b9dc0f436a2  path.ts
+# upstream  9161c13ab88a62df6dee7873db9a36667674bbc9ca402b8528eee77ff44c42d7  savecount.ts
+9161c13ab88a62df6dee7873db9a36667674bbc9ca402b8528eee77ff44c42d7  savecount.ts
+# upstream  80518c9f57c729e54b1d167537db298dad376d9deda9c2ccd54b297f7a92cc5f  tags.ts
+5fc9eb9bef62c0f320222c1d8bcb8147910b24bd5cd013f6d3439b9700c2fa2d  tags.ts
+# upstream  70a8fe0c52376406231cd6b1cc4799c8ea2ef060d77e7e4b6cdccb0a3c7baebd  text-scan.ts
+70a8fe0c52376406231cd6b1cc4799c8ea2ef060d77e7e4b6cdccb0a3c7baebd  text-scan.ts
+# upstream  62416237ffcf1420aa6ec502abe92117584c8e9ae1447c28920236d90ffeb972  text.ts
+62416237ffcf1420aa6ec502abe92117584c8e9ae1447c28920236d90ffeb972  text.ts
+# upstream  b9883bbaeaf8fd76d788ed051cd5d611f26a1e78907f3ec9e54b0f67e927bcf2  unicode.ts
+b9883bbaeaf8fd76d788ed051cd5d611f26a1e78907f3ec9e54b0f67e927bcf2  unicode.ts

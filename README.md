@@ -4,7 +4,8 @@
 
 Developer-friendly file sharing from the command line, plus an MCP server that
 lets AI agents publish pages to [dropitx.site](https://dropitx.site). Files and
-pages can be encrypted on your machine before anything is uploaded.
+pages can be encrypted on your machine before anything is uploaded, and an
+encrypted vault keeps notes that only you can read.
 
 ## Installation
 
@@ -126,7 +127,7 @@ Any MCP client that launches stdio servers works:
 }
 ```
 
-See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the ten tools, including `list_comments` and `add_comment`.
+See [docs/mcp-server-guide.md](docs/mcp-server-guide.md) for the fourteen tools: the ten page and comment tools, and `vault_search`, `vault_read`, `vault_write` and `vault_backlinks` for encrypted notes. There is no tool for the trash.
 
 ### Encrypt before uploading
 
@@ -246,6 +247,50 @@ the page's slug instead: the sender's name never creates a hidden file on
 your machine, nor one that a shell takes as an option.
 A page that deletes itself once read (burn after reading, or one download) is
 read only after `[y/N]`, or right away with `--yes`.
+
+### `dropitx vault`
+
+```
+Usage: dropitx vault list
+       dropitx vault create <name>
+       dropitx vault pull [vault]
+       dropitx vault push [vault]
+       dropitx vault status [vault]
+       dropitx vault put [vault] <path> <file|->
+       dropitx vault get [vault] <path>
+       dropitx vault search [vault] <query> [--tag <tag>] [--limit <n>]
+       dropitx vault backlinks [vault] <path>
+       dropitx vault trash [vault]
+       dropitx vault restore <vault> <id>
+```
+
+An encrypted vault holds notes: Markdown with a YAML front matter, sealed on your machine with your account key before anything is sent. The server stores ciphertext only: it never sees a path, a title, a tag or the text. It needs an API key and an account key (`dropitx key init`). `<vault>` is a vault's id or its exact name; leave it out when the account has one vault.
+
+```bash
+dropitx vault create "Work notes"          # prints the vault's id
+dropitx vault put ideas/plan.md plan.md    # a file, or - for stdin
+dropitx vault get ideas/plan.md            # the stored text, as it is
+dropitx vault search "storage limits"      # title, path, tags and body
+dropitx vault search "" --tag work         # every note with a tag
+dropitx vault backlinks ideas/plan.md      # the notes that link to it
+dropitx vault status                       # cursor, notes, waiting writes, storage
+dropitx vault trash                        # deleted notes, kept for 30 days
+dropitx vault restore <vault id> <item id> # brings one of them back
+```
+
+- **The note.** The file is the whole note text, as `get` prints it: a front matter with `path`, and `title`, `tags` and your own keys when you want them. A file without front matter gets its `path`. A file whose front matter names another path is refused. When the file's `path` is missing, is not a valid path, or is spelled in another case or Unicode form than the one you give, the path you give is written in its place. Every save writes `dx-save-count`, one over the highest count this machine has seen for the note. A path is relative, uses `/`, ends in `.md`, and follows the DropItX web app's vault item format (`docs/vault-item-format.md` in its repository), so a note reads the same there.
+- **Nothing is lost.** A save is sealed and staged on this machine first, then sent with the revision it is based on. When the note changed on the server in the meantime, the server's note stays and your text becomes a conflict copy, `ideas/plan (conflict copy 2026-12-17 143005 UTC).md`, whether the two changed the same line or different ones: a conflict always makes a copy, until the format can prove which text a save started from (a save count cannot, since a version from another line of saves can carry a higher count). A version from a device that had not seen your last change (its save count is lower, or the same in another container) is a concurrent edit: it is never refused and never dropped. On a note this machine holds, your text stays and the other becomes a conflict copy; with a save of your own still waiting, the server's version keeps the note and your waiting text becomes a conflict copy. The highest save count this machine has seen for a live note never goes down. So a version whose count equals it, in another container, is a concurrent edit, never a newer version. A save that replaces a write of yours still waiting continues that write: it is a conflict when the note moved on since, so it never writes over a change that edit never saw. An edit of a note that was deleted on another device puts the note back, at the next free path when another note has taken its path (with the passphrase given: a push without one cannot see a path and sends the edit as it was sealed). A conflict copy that cannot be synced (it would be over the limit for one item) is kept on this machine and is not pushed. So is a conflict copy the server would not take: it stays as a note here, `dropitx vault search` lists it with the mark `kept on this machine, not pushed`, and saving its path again makes a new note on the server. Run `dropitx vault pull` before the first `put` on a machine, so it knows the note's revision.
+- **What the server answers is checked.** Each version the server hands back is opened with your key before it is shown or searched. A version that cannot be read is refused: it does not open, it is not a note's, or its `dx-save-count` is missing or has another form. When this machine has a version of its own, that one is saved again over it and the command says so: `The server had a version of ideas/plan.md that could not be read; your version was saved again as revision 12.` That version is the note this machine holds, or an edit of it that continues the note. An edit waiting in conflict with the note never goes back over it: the edit becomes a conflict copy, and the note goes back. When it has none, the version is kept aside, shown under `Unsorted/<item id>.md`, and nothing is sent. Either way the note stays marked. The save count is no reason to refuse: a version with a higher count is the note, and a container this machine already synced, handed back at another revision, is a replay and gets nothing. `dropitx vault status` says how many notes met a version on the server that is not the note. A pull needs no key, so the check runs in the next command that has one.
+- **Marks.** A note that breaks a rule of the format is still opened, and is marked: it has no front matter, its front matter cannot be read, its path is not valid (it is under `Unsorted/<item id>.md`), its path cannot exist beside another note, two notes have one path, its path differs from the one in its container, its save count is missing, or the server had a version of it that could not be read, handed back a container this machine already synced at another revision, held a version from a device that had not seen your last change, or brought the note back after a delete. `dropitx vault search` shows a marked note's marks in words on its first line; `dropitx vault status` counts each mark when the passphrase is given without a prompt. A title or a tag that is not valid is no mark: the file name is the title then, and the tag is left out.
+- **The trash.** The last version of a deleted note is kept for 30 days, as ciphertext. `dropitx vault trash` lists the notes in the trash, and `dropitx vault restore <vault> <id>` brings one back as a new version of the same note, at the next free path when another note has taken its path. When the note is back already, because another device brought it back, the trash copy becomes a conflict copy instead. An edit of the note that was waiting to put it back becomes a conflict copy too, so a restore never drops it. When the server holds a version of it that cannot be read, it is not brought back and stays in the trash.
+- **When the server refuses a write** (storage full, an item too large, the item limit, too many writes in a minute), the note stays on this machine and `dropitx vault push` sends it later. The message says so, with the numbers. The fifth limit, the vault limit, is answered when a vault is created, so no note is involved then.
+- **The passphrase** comes as for every encrypted command: `--key-stdin`, `DROPITX_PASSPHRASE`, or the hidden prompt. A command asks for it only when a step needs it. `pull`, `status` and `trash` never ask. So to name the vault for one of them by its name, give the passphrase with `--key-stdin` or `DROPITX_PASSPHRASE`; without it they exit 2 and say so, and a vault can always be named by its id. With a passphrase given to `pull` or `push` without a prompt, what the server answered is checked at once.
+- **A pull is bounded.** It stops with an error if the server keeps saying there is more while its cursor does not move, and after 10,000 pages; both times it says to run `dropitx vault pull` again, and what the pages brought is kept.
+- **On this machine** the cache is `~/.dropitx/vaults/<vault id>/`, ciphertext only: `items/` holds what the server answered last, `accepted/` the versions that passed the check (the only ones shown and searched), `refused/` the versions kept aside, `trash/` the deleted notes, and `state.json` the cursor and the writes waiting to be sent. If `state.json` cannot be read, no command writes anything: each stops and says so, because the writes waiting in that file would be lost. Search and backlinks run over the notes decrypted in memory; nothing decrypted is written to disk.
+
+#### Links and tags
+
+The CLI finds `[[links]]` and `#tags` with the web app's own pass over the note's text: that pass is copied unchanged into this package, so `dropitx vault search` by tag and `dropitx vault backlinks` answer the same as the web app. The format's corpus, 44 notes with the links and tags each must give, is part of this package's tests, and so are the web app's own test vectors.
 
 ### `dropitx config`
 

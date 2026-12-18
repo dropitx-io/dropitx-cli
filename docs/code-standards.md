@@ -22,14 +22,15 @@ must run on Node 20 must not pull a dependency whose `engines` excludes it
 ## Structure
 
 - `program.ts` owns the command tree and receives a `CliIO`; it must not read
-  `process.stdin`/`process.stdout` directly. Five files touch `process`, each
+  `process.stdin`/`process.stdout` directly. Six files touch `process`, each
   for one thing: `cli.ts` builds the `CliIO` and sets the exit code;
   `config.ts` reads the `DROPITX_*` environment variables; `prompt.ts` reads
   the controlling terminal (stdin and stderr when there is none) and hears
   the hang-up signal while a passphrase is typed; `account-key.ts` reads
-  `DROPITX_PASSPHRASE` once and deletes it from the environment; and
+  `DROPITX_PASSPHRASE` once and deletes it from the environment;
   `mcp-server.ts` gives the prompt the terminal's streams and wipes the key
-  when the process exits (on its signals and at the end of stdin).
+  when the process exits (on its signals and at the end of stdin); and
+  `process-info.ts` says what this process is for the lock of a vault folder.
 - Actions signal failure by printing to stderr and throwing the internal
   `Exit` error; `run()` turns it into an exit code. Never call
   `process.exit()` from library code.
@@ -37,6 +38,11 @@ must run on Node 20 must not pull a dependency whose `engines` excludes it
   stay consistent.
 - `mcp-server.ts` must not write to stdout outside the transport. Tool bodies
   go through `run()`/`json()` so failures become `isError` results.
+- `src/vault/format.ts` is the only module that depends on the web app's
+  vault item format, and the only one that uses YAML. A format choice goes
+  there, with a fixture test that quotes the document.
+- `src/vault/web/` is the web app's `lib/vault/` copied as is: never edit a
+  file of it here. A rule of the format changes only by a new copy.
 
 ## Output
 

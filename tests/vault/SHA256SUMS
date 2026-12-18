@@ -1,0 +1,3 @@
+# Fixtures of the vault item format, copied unchanged: the web's own files of dropitx-io/dropitx, branch feat/vault-item-format-module, commit b7c41de65bed13f2b0e2e1e6d9717cbe42dcee2d (lib/vault/vectors.json and lib/vault/corpus-links-expected.json).
+160dcee308cb62c7f089ee5915e57cdeab26f4df93f3680b83ac005154b1aeca  web-vectors.json
+aec763186bd64a8cb32588463f87966134cc14ff0aaa1f3edc681dc8ca311104  web-corpus.json
