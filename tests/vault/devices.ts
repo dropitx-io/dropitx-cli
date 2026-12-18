@@ -84,8 +84,6 @@ export class Device {
   /** The edits this device wrote or pulled, and those it has seen the user delete since. */
   readonly seen = new Set<Edit>();
   readonly seenGone = new Set<Edit>();
-  /** The live items whose text held each edit, the last time the device looked at the server. */
-  private readonly carriers = new Map<Edit, Set<string>>();
 
   constructor(
     readonly name: string,
@@ -107,8 +105,12 @@ export class Device {
     return held;
   }
 
-  /** Comes back: what `vault push` does (pull, check, send), until nothing waits. */
-  async sync(): Promise<void> {
+  /**
+   * Comes back: what `vault push` does (pull, check, send), until nothing waits. Against a
+   * server that keeps changing, a push can end by leaving a write for a later one: with
+   * `settled` false that is not held against the device (the write is on it, waiting).
+   */
+  async sync(settled = true): Promise<void> {
     await pullUnlocked(this.cache, { now: this.world.now });
     await this.saw();
     for (let round = 0; round < 5; round++) {
@@ -116,7 +118,7 @@ export class Device {
       // A copy kept on this machine is a note that is never sent: it does not wait.
       if (this.cache.state().outbox.every((entry) => entry.state === "kept")) break;
     }
-    expect(this.cache.state().outbox.filter((entry) => entry.state !== "kept"), `${this.name}: writes still wait after it came back`).toEqual([]);
+    if (settled) expect(this.cache.state().outbox.filter((entry) => entry.state !== "kept"), `${this.name}: writes still wait after it came back`).toEqual([]);
     await this.saw();
   }
 
@@ -143,19 +145,28 @@ export class Device {
    * What the device has seen of the server, looked at after each pull and after each push.
    * A text that arrived in a container the device never synced is seen from here on: the
    * device must hold it, whatever it pushes over it itself. An edit is deleted for the
-   * device once an item that carried it is a tombstone here and nothing live carries it any
-   * more: the user's delete. (No story has a device take out a line another wrote; that
-   * would be an edit like any other.)
+   * device once an item that ever carried it on the server is a tombstone here and nothing
+   * live carries it any more: the user's delete, of whichever note held the text by then.
+   * The item coming back with another text does not undo it.
+   * (No story has a device take out a line another wrote; that would be an edit like any
+   * other.)
    */
   private async saw(): Promise<void> {
+    const live = await this.world.live();
     const known = this.cache.state().containers;
     for (const edit of this.world.edits) {
-      const carriers = (await this.world.live()).filter((item) => holds(item.lines, edit.lines));
-      if (carriers.some((item) => !(known[item.id] ?? []).includes(item.hash ?? ""))) this.seen.add(edit);
-      const before = this.carriers.get(edit);
-      if (carriers.length === 0 && before !== undefined && [...before].some((id) => this.cache.item(id)?.kind === "deleted")) this.seenGone.add(edit);
-      if (carriers.length > 0) this.seenGone.delete(edit);
-      this.carriers.set(edit, new Set(carriers.map((item) => item.id)));
+      const carriers = live.filter((item) => holds(item.lines, edit.lines));
+      // A text that arrived in a container the device never synced is seen from here on.
+      const fresh = (item: LiveItem): boolean => !(known[item.id] ?? []).includes(item.hash ?? "");
+      if (carriers.some(fresh)) this.seen.add(edit);
+      const ever = this.world.carried.get(edit) ?? new Set<string>();
+      for (const item of carriers) ever.add(item.id);
+      this.world.carried.set(edit, ever);
+      // Live for this device: the server holds the text in a container it never synced, or in one it knows while it still has a version of the item. A container it knows, handed back after it saw the item deleted, is a replay: the note stays in its trash.
+      const liveHere = carriers.some((item) => fresh(item) || this.cache.accepted(item.id) !== null);
+      // A delete stays a delete, whatever the item holds later: only the text being live again brings it back.
+      if (liveHere) this.seenGone.delete(edit);
+      else if ([...ever].some((id) => this.cache.item(id)?.kind === "deleted")) this.seenGone.add(edit);
     }
   }
 
@@ -182,6 +193,8 @@ export class World {
   readonly devices: Device[] = [];
   /** Every text a device wrote, in order. */
   readonly edits: Edit[] = [];
+  /** The items whose text held each edit on the server, at any time. */
+  readonly carried = new Map<Edit, Set<string>>();
   private tick = 0;
   private ids = 1;
   /** What the server holds live, read once for each state of the server. */
