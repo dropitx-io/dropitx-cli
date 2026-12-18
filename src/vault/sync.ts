@@ -1120,12 +1120,23 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
 
       // Before a conflict copy, the merge: the local edit and the server's version, line by line, against
       // the version the edit started from. It needs that version as the base, and the server's version
-      // live and accepted. When a merge was sent and the note changed again, one more is tried; a third
-      // change is left for a later push, as is a second merge that cannot be made.
+      // live and accepted, and one ours can be read as starting from too: written after the base (its
+      // save count says so, since a device counts what it has seen), or holding the base's own text.
+      // A concurrent version with another text, with a lower count or the same in another container,
+      // did not start from the base (section 9): merged with it, every line it never saw is lost. That
+      // is the conflict's else: the server's version keeps the item and our text becomes a copy. When a
+      // merge was sent and the note changed again, one more is tried; a third change is left for a later
+      // push, as is a second merge that cannot be made.
       const current = live.byId.get(entry.id);
       const merged = merges.get(entry.id) ?? 0;
       if (current !== undefined && entry.base_blob !== undefined && entry.base_dek_wrapped !== undefined) {
-        const attempt = merged < MERGE_MOST ? mergeNotes(await sealedText(entry.base_blob, entry.base_dek_wrapped, account), local.content, current.content, Math.max(local.saveCount ?? 0, current.saveCount ?? 0) + 1) : { merged: false as const };
+        const base = parseNote(await sealedText(entry.base_blob, entry.base_dek_wrapped, account), entry.id);
+        const stands = (current.saveCount ?? 0) > (base.saveCount ?? 0) || sameNoteText(current.content, base.content);
+        const attempt = !stands
+          ? { merged: false as const }
+          : merged < MERGE_MOST
+            ? mergeNotes(base.content, local.content, current.content, Math.max(local.saveCount ?? 0, current.saveCount ?? 0) + 1)
+            : { merged: false as const };
         if (attempt.merged) {
           const accepted = cache.accepted(entry.id);
           // The merged text is a new version of the item on the server's revision. That version is the base of the next merge.
