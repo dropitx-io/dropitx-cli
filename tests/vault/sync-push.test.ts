@@ -551,6 +551,66 @@ describe("the conflict path", () => {
     }
   });
 
+  it("rule 19: one item gets at most three requests in one run, whatever the server answers: a 429, a 409 and a 429 again stop at three", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      api.tombstone(VAULT_1, itemId(1));
+      let puts = 0;
+      api.setOverride(async (request) => {
+        if (request.method !== "PUT") return undefined;
+        puts += 1;
+        if (puts % 2 === 1) return { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "1" } };
+        // Every even request meets a tombstone newer than the one before.
+        await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
+        api.tombstone(VAULT_1, itemId(1));
+        return undefined;
+      });
+      const d = deps();
+      const result = await pushUnlocked(local, d);
+      // Three requests: the 429, its retry that met a tombstone, and one 429 more. A 429 counts as a request, so there is no second retry.
+      expect(puts).toBe(3);
+      expect(pushes()).toEqual(["2", "2", "4"]);
+      expect(result.pushed).toEqual([]);
+      expect(result.failure).toBe(`The server still limits writes: wait 1 seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
+      expect(d.waits).toEqual([1]);
+      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 4 })]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("rule 19: when the third request meets a changed version again, that 409 body is left for the next run, and the note is marked so", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      api.tombstone(VAULT_1, itemId(1));
+      let met = 0;
+      api.setOverride(async (request) => {
+        if (request.method !== "PUT" || met >= 3) return undefined;
+        met += 1;
+        await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
+        api.tombstone(VAULT_1, itemId(1));
+        return undefined;
+      });
+      const result = await pushUnlocked(local, deps());
+      expect(result.failure).toBe(`The note changed again on the server while it was being put back; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`);
+      expect(pushes()).toEqual(["2", "4", "6"]);
+      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 8 })]);
+      expect(local.state().marks[itemId(1)]).toContain("left-for-next-run");
+      // The next run settles it: the third 409 body gave the revision the entry is sent on.
+      const next = await pushUnlocked(local, deps());
+      expect(summary(next)).toEqual({ pushed: [{ id: itemId(1), revision: 9 }], copies: [], same: 0, waiting: 0, failure: undefined });
+      expect(pushes()).toEqual(["2", "4", "6", "8"]);
+    } finally {
+      await stop();
+    }
+  });
+
   it("a note edited again after its delete was pulled is staged on the same item, not as a second note at the path", async () => {
     await start();
     try {

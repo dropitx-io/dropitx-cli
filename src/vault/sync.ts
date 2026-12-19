@@ -45,8 +45,12 @@ import { type ProcessView, withLock } from "./lock.js";
 const PAGE_LIMIT = 100;
 /** After a 429 the push waits the seconds Retry-After names, at most this, and retries once. */
 const WAIT_MAX_SECONDS = 60;
-/** The most times one push sends an entry that puts a deleted note back: each time after the first needs the note to be deleted again meanwhile. */
-const RESTORE_SENDS = 3;
+/**
+ * Rule 19 (the format document, section 11): a client sends at most three requests to
+ * push one item in one sync run, whatever the server answers. A 429 that is waited for
+ * and tried again is a second request.
+ */
+export const MAX_REQUESTS_PER_ITEM = 3;
 
 /** A push-back the server took: this machine's version went back over a refused one. The path is that version's, when the push could read it. */
 export interface Repaired {
@@ -832,9 +836,20 @@ function networkStopped(error: VaultClientError): VaultClientError {
   });
 }
 
-/** Sends one entry with the revision it is based on. A 429 is waited for and tried once more. */
-async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds: number) => Promise<void>): Promise<Sent> {
+/** What sending an entry answered, and how many requests that cost: a 429 that is tried again is a second request (rule 19). */
+interface SentRequests {
+  answered: Sent;
+  requests: number;
+}
+
+/**
+ * Sends one entry with the revision it is based on. A 429 is waited for and tried once
+ * more when `budget`, the requests left for the item in this run, allows a second one.
+ */
+async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds: number) => Promise<void>, budget = MAX_REQUESTS_PER_ITEM): Promise<SentRequests> {
+  let requests = 0;
   const send = async (): Promise<Attempt> => {
+    requests += 1;
     try {
       const { container, dekWrapped } = sealedParts(entry);
       return { outcome: "pushed", meta: await putItem(cache.vaultId, entry.id, { container, dekWrapped, expectedRevision: entry.base_revision }) };
@@ -845,13 +860,14 @@ async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds
       return { outcome: "limited", seconds: error.retryAfterSeconds };
     }
   };
+  const stillLimited = (seconds: number | null): SentRequests => ({ answered: { outcome: "stopped", message: `The server still limits writes: wait ${seconds ?? WAIT_MAX_SECONDS} seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}` }, requests });
   const first = await send();
-  if (first.outcome !== "limited") return first;
+  if (first.outcome !== "limited") return { answered: first, requests };
+  if (budget < 2) return stillLimited(first.seconds);
   await wait(Math.min(WAIT_MAX_SECONDS, first.seconds ?? WAIT_MAX_SECONDS));
   const second = await send();
-  if (second.outcome !== "limited") return second;
-  const seconds = second.seconds ?? first.seconds ?? WAIT_MAX_SECONDS;
-  return { outcome: "stopped", message: `The server still limits writes: wait ${seconds} seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}` };
+  if (second.outcome !== "limited") return { answered: second, requests };
+  return stillLimited(second.seconds ?? first.seconds);
 }
 
 /**
@@ -982,11 +998,19 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
     let failure: string | null = null;
     /** Set once the edit over a tombstone was looked at: its count and its path are right. */
     let filed = false;
+    /** The requests this run sent for the item: at most MAX_REQUESTS_PER_ITEM, whatever the server answered (rule 19). */
+    let spent = 0;
+    /** Rule 19: the item has no request left in this run. The last 409 body is left for the next run: its revision is kept, and the note is marked. */
+    const leftForNextRun = (): string => {
+      state = { ...state, marks: { ...state.marks, [entry.id]: withMark(state.marks[entry.id], "left-for-next-run") }, outbox: withEntry(state.outbox, entry) };
+      cache.saveState(state);
+      return CHANGED_AGAIN;
+    };
     settle: for (;;) {
       // Sent as it is until the server takes it or keeps another version. An entry that puts a
       // deleted note back is sent again when the answer shows a tombstone (the first one, or a newer
-      // one), at most RESTORE_SENDS times.
-      for (let sends = 1; entry.state !== "conflict"; sends += 1) {
+      // one), as long as the item has a request left in this run (rule 19).
+      while (entry.state !== "conflict") {
         if (entry.state === "restore" && entry.base_revision < 1) {
           // The server restores an item only from a revision of 1 or more.
           failure = `The server says the note was deleted but gives no revision to put it back from. Nothing was sent. ${KEPT_NOTE_SENTENCE}`;
@@ -1015,7 +1039,8 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         }
         const sentBase = entry.base_revision;
         const restoring = entry.state === "restore" && entry.answers === undefined;
-        const answered = await sendEntry(cache, entry, wait);
+        const { answered, requests } = await sendEntry(cache, entry, wait, MAX_REQUESTS_PER_ITEM - spent);
+        spent += requests;
         if (answered.outcome === "stopped") {
           failure = answered.message;
           break settle;
@@ -1064,27 +1089,27 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         }
         const marked = markedFromCache(cache, entry);
         entry = marked.entry;
-        // The check met a replay and gave the entry the revision the server reports: the entry goes out again on it, at most RESTORE_SENDS times.
+        // The check met a replay and gave the entry the revision the server reports: the entry goes out again on it, as long as the item has a request left.
         if (entry.state === "pending" && entry.base_revision !== sentBase && entry.base_revision === cachedRevision(cache.item(entry.id))) {
-          if (sends < RESTORE_SENDS) {
+          if (spent < MAX_REQUESTS_PER_ITEM) {
             state = { ...state, outbox: withEntry(state.outbox, entry) };
             cache.saveState(state);
             continue;
           }
-          failure = CHANGED_AGAIN;
+          failure = leftForNextRun();
           break settle;
         }
         if (entry.state === "restore" && entry.base_revision !== sentBase) {
-          if (sends < RESTORE_SENDS) {
+          if (spent < MAX_REQUESTS_PER_ITEM) {
             state = { ...state, outbox: withEntry(state.outbox, entry) };
             cache.saveState(state);
             continue;
           }
-          failure = CHANGED_AGAIN;
+          failure = leftForNextRun();
           break settle;
         }
         if (entry.state === "restore") {
-          failure = CHANGED_AGAIN;
+          failure = leftForNextRun();
           break settle;
         }
         entry = { ...entry, state: "conflict" };
@@ -1136,7 +1161,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         failure = TOO_LARGE_COPY(size, copy.path);
         break;
       }
-      const created = await sendEntry(cache, copyEntry, wait);
+      const { answered: created } = await sendEntry(cache, copyEntry, wait);
       if (created.outcome === "pushed") {
         state = recordTaken(cache, copyEntry, created.meta);
         taken.add(pathKey(copy.path));
@@ -1263,7 +1288,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
     }
     throw error;
   }
-  const sent = await sendEntry(cache, entry, wait);
+  const { answered: sent } = await sendEntry(cache, entry, wait);
   if (sent.outcome === "conflict") {
     // The item is not at its tombstone's revision any more: the cache holds what it is now.
     if (sent.current) cache.saveItem(sent.current);
