@@ -1013,6 +1013,17 @@ describe("vault restore", () => {
     expect(pushes()).toEqual(["0"]);
   });
 
+  it("when the note is back already with the same text as the trash copy, nothing is brought back, the copy stays in the trash, and the command says so", async () => {
+    await trashed();
+    // Another device brought the note back with the same text, in another container.
+    await api.restore(VAULT_1, itemId(1), note("a.md", "Gone.", 2), { saveCount: 2 });
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect(restored.code).toBe(0);
+    expect(outLines(restored.io)).toEqual(["The note is back already, and it has the same text as the trash copy: there is nothing to bring back. The copy stays in the trash for its 30 days."]);
+    expect(pushes()).toEqual([]);
+    expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
+  });
+
   it("when the server refuses the copy of the trash copy with a sentence of its own, that sentence is printed with a format character as a visible escape, never as it came", async () => {
     await trashed();
     await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));

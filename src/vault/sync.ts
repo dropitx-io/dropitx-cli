@@ -1179,6 +1179,13 @@ export type RestoreOutcome =
    */
   | { kind: "back"; path: string; revision: number; copy?: { id: string; path: string } }
   /**
+   * The item is live again, and the live text on this device is the text of the trash
+   * copy, line for line with the save count left out: there is nothing to bring back
+   * (section 9, "Deletes"). The live note stays, and the copy stays in the trash for
+   * the rest of its 30 days.
+   */
+  | { kind: "same-text" }
+  /**
    * The note is back on this device already, because another device brought it back, so
    * the trash copy did not replace it: it became a conflict copy, a new item `id` at
    * `path`. `revision` is the one the server gave it, null when it was not taken; then
@@ -1205,7 +1212,8 @@ const STAYS_IN_TRASH = "The note stays in the trash: run `dropitx vault restore`
  * tombstone: the API restores the item. When another live note on this device has the path
  * of the trash copy, the restored note gets the next free path. When the note is back on
  * this device already, the trash copy does not replace it: it becomes a conflict copy
- * (`copyTrashed`). An edit of the note that waits to put it back becomes a conflict copy
+ * (`copyTrashed`), unless the live text is the text of the copy: then there is nothing
+ * to bring back (`same-text`). An edit of the note that waits to put it back becomes a conflict copy
  * first, so the restore never drops it. When the server did not take a restore, the entry
  * stays in the trash and nothing else is made for it: no copy, and no entry in the outbox.
  */
@@ -1222,7 +1230,11 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   if (note === null) return { kind: "failed", message: `The trashed copy of the note cannot be opened, so it was not brought back. ${STAYS_IN_TRASH}` };
   if (held.kind !== "deleted") {
     // The item is live on the server. The note is back on this device only when a version of it could be read and was taken as the note.
-    if (cache.accepted(id) === null) return { kind: "changed", revision: held.item.revision };
+    const live = cache.accepted(id);
+    if (live === null) return { kind: "changed", revision: held.item.revision };
+    // The live text is the text of the trash copy, line for line with the save count left out: there is nothing to bring back, and the copy stays.
+    const liveNote = await readStoredItem(live, account);
+    if (liveNote !== null && sameNoteText(liveNote.content, note.content)) return { kind: "same-text" };
     return copyTrashed(cache, account, id, note, { now, wait });
   }
   // Another live note on this device may have the path of the trash copy: the restored note gets the next free path.

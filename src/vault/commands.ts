@@ -44,7 +44,7 @@ import { isItemId, MARKS, MARK_TEXT, type Mark, marksText, VAULT_NAME_META, norm
 import { buildIndex, type NoteRecord, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
-import { type PushResult, type Repaired, pullVault, pushPulled, pushUnlocked, pushVault, restoreTrashed, stageWrite, verifyUnlocked } from "./sync.js";
+import { type PushResult, type Repaired, pullVault, pushPulled, pushUnlocked, pushVault, restoreTrashed, stageWrite, TRASH_DAYS, verifyUnlocked } from "./sync.js";
 
 /** What `program.ts` hands the vault commands, so this module never touches `process`. */
 export interface VaultCommandContext {
@@ -595,6 +595,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           line(`The note is back: ${safe(outcome.path)} (item ${id}, revision ${outcome.revision}).`);
           if (outcome.copy !== undefined) line(`An edit of this note that was waiting to put it back is saved as a conflict copy: ${safe(outcome.copy.path)} (item ${outcome.copy.id}).`);
           return;
+        }
+        if (outcome.kind === "same-text") {
+          return line(`The note is back already, and it has the same text as the trash copy: there is nothing to bring back. The copy stays in the trash for its ${TRASH_DAYS} days.`);
         }
         if (outcome.kind === "copied") {
           if (outcome.revision !== null && outcome.failure === undefined) return line(`The note is back already (another device brought it back), so the trash copy is saved as a conflict copy: ${safe(outcome.path)} (item ${outcome.id}, revision ${outcome.revision}).`);

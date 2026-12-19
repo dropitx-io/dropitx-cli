@@ -304,6 +304,27 @@ describe("a restore from the trash (the fourth draft, section 9, Deletes)", () =
     }
   });
 
+  it.each([
+    [4, "a newer version"],
+    [2, "a concurrent edit"],
+  ] as const)("a restore when the live text of the id is the same text as the trash copy (count %s, %s): there is nothing to bring back, the live note stays and the copy stays in the trash", async (count, _name) => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "Gone.", 3));
+      // Another device brought the note back with the same text, in another container: an answer of a text that did not change.
+      await api.restore(VAULT_1, id, note("a.md", "Gone.", count), { saveCount: count });
+      const outcome = await restoreTrashed(cache, account, id, { now: () => NOW });
+      expect(outcome).toEqual({ kind: "same-text" });
+      expect(pushes()).toEqual([]);
+      expect(api.state.vaults.get(VAULT_1)!.items.size).toBe(1);
+      expect(await serverText(id)).toBe(note("a.md", "Gone.", count));
+      expect(cache.trash(id)).toMatchObject({ item: { revision: 1 } });
+      expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body])).toEqual([["a.md", "Gone.\n"]]);
+    } finally {
+      await stop();
+    }
+  });
+
   it("a restore when the note is back already, because another device brought it back with a newer version: the trash copy does not replace it and becomes a conflict copy", async () => {
     await start();
     try {
