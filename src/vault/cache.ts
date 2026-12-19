@@ -26,7 +26,7 @@
  * the old file or the new one.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { decodeStrictBase64 } from "../page-reader.js";
@@ -477,13 +477,27 @@ export class VaultCache {
   }
 
   /**
+   * The trash is looked at itself before any path under it is used. Every path under
+   * `trash/` goes through it: when it is a symbolic link, nothing under it may be read,
+   * listed, written or deleted, and the refusal is the one sentence every link in the
+   * cache gets. Answers the folder of the trash.
+   */
+  private trashRoot(): string {
+    const root = join(this.dir, TRASH);
+    kindOf(root);
+    return root;
+  }
+
+  /**
    * Every copy the trash holds for the item, the one that came first first; none when it
-   * holds none. A copy file that cannot be read is an error, never skipped.
+   * holds none. A file of the trash that is not a readable copy is skipped with one line,
+   * and nothing is read through a link.
    */
   trashCopies(id: string): TrashCopy[] {
+    const root = this.trashRoot();
     const old = this.oldCopy(id);
     const copies: TrashCopy[] = old === null ? [] : [old];
-    const dir = join(this.dir, TRASH, id);
+    const dir = join(root, id);
     if (kindOf(dir) === "folder") {
       for (const name of listed(dir)) {
         if (!name.endsWith(".json")) continue;
@@ -512,6 +526,7 @@ export class VaultCache {
 
   /** Whether a copy of that container is in the trash for the item. */
   hasTrashCopy(id: string, hash: string): boolean {
+    this.trashRoot();
     if (kindOf(this.copyFile(id, hash)) === "file") return true;
     const old = this.oldCopy(id);
     return old !== null && containerSha256(old.item) === hash;
@@ -536,9 +551,8 @@ export class VaultCache {
     if (this.hasTrashCopy(item.id, hash)) return "there";
     const json = JSON.stringify({ item, came_at: now.toISOString(), why });
     if (opts.bounds !== false && !this.trashHasRoom(item, Buffer.byteLength(json))) return "failed";
-    const trashDir = join(this.dir, TRASH);
-    // The folders the copy goes into are looked at without following a link: a link there is refused.
-    kindOf(trashDir);
+    const trashDir = this.trashRoot();
+    // The folder the copy goes into is looked at without following a link: a link there is refused.
     kindOf(join(trashDir, item.id));
     mkdirSync(join(trashDir, item.id), { recursive: true, mode: DIR_MODE });
     writeFileAtomic(this.copyFile(item.id, hash), json);
@@ -548,6 +562,7 @@ export class VaultCache {
 
   /** Removes the copy of that container. The folder of the item goes with its last copy. */
   removeTrashCopy(id: string, hash: string): void {
+    this.trashRoot();
     try {
       unlinkSync(this.copyFile(id, hash));
     } catch (error) {
@@ -562,6 +577,7 @@ export class VaultCache {
 
   /** Removes every copy of the item. */
   removeTrash(id: string): void {
+    this.trashRoot();
     try {
       unlinkSync(this.file(TRASH, id));
     } catch (error) {
@@ -573,7 +589,7 @@ export class VaultCache {
 
   /** The item ids the trash holds a copy of. */
   trashIds(): string[] {
-    const root = join(this.dir, TRASH);
+    const root = this.trashRoot();
     const ids = new Set<string>();
     for (const name of listed(root)) {
       if (name.endsWith(".json") && isItemId(name.slice(0, -5))) ids.add(name.slice(0, -5));
@@ -584,6 +600,7 @@ export class VaultCache {
 
   /** The copy a trash made before copies were kept apart holds for the item (`trash/<id>.json`): the copy of a delete, with the day of the file. Null when there is none. */
   private oldCopy(id: string): TrashCopy | null {
+    this.trashRoot();
     const old = this.file(TRASH, id);
     if (kindOf(old) !== "file") return null;
     try {
@@ -614,7 +631,7 @@ export class VaultCache {
     if (this.trashUsage === null) {
       let copies = 0;
       let bytes = 0;
-      const root = join(this.dir, TRASH);
+      const root = this.trashRoot();
       for (const name of listed(root)) {
         const path = join(root, name);
         const kind = kindOf(path);
@@ -698,19 +715,31 @@ function listed(dir: string): string[] {
 }
 
 /**
+ * Reads a path of the vault's cache without following a link: null when it is not there,
+ * its stats otherwise. Every read of the cache goes through this or `kindOf`.
+ */
+function statsOf(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw new CacheError(`A folder of this vault's cache cannot be read: ${path} (${errorCode(error)}). Nothing was changed: make it readable, then run the command again.`);
+  }
+}
+
+/** The one refusal for a symbolic link in the vault's cache. */
+const linkRefusal = (path: string): CacheError =>
+  new CacheError(`${path} is a symbolic link, so nothing was read through it and nothing was written over it. Nothing was changed: remove the link, then run the command again.`);
+
+/**
  * What a path of the vault's cache holds, looked at without following a link: null when it
  * is not there, `file` or `folder` otherwise. A symbolic link is refused: nothing is read
  * through it and nothing is written over it, and the message says so.
  */
 function kindOf(path: string): "file" | "folder" | null {
-  let stats;
-  try {
-    stats = lstatSync(path);
-  } catch (error) {
-    if (isMissing(error)) return null;
-    throw new CacheError(`A folder of this vault's cache cannot be read: ${path} (${errorCode(error)}). Nothing was changed: make it readable, then run the command again.`);
-  }
-  if (stats.isSymbolicLink()) throw new CacheError(`${path} is a symbolic link, so nothing was read through it and nothing was written over it. Nothing was changed: remove the link, then run the command again.`);
+  const stats = statsOf(path);
+  if (stats === null) return null;
+  if (stats.isSymbolicLink()) throw linkRefusal(path);
   return stats.isDirectory() ? "folder" : "file";
 }
 

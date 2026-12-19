@@ -2,13 +2,13 @@
  * `dropitx vault …` (src/vault/commands.ts) against the fake API: each command, the
  * three passphrase sources, and that `pull` and `status` never ask for the passphrase.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { unlockAccountKey } from "../../src/account-key.js";
 import { NoTerminalError } from "../../src/prompt.js";
 import { run } from "../../src/program.js";
-import { TRASH_MAX_COPIES, VaultCache, vaultDir } from "../../src/vault/cache.js";
+import { containerSha256, TRASH_MAX_COPIES, VaultCache, vaultDir } from "../../src/vault/cache.js";
 import { type VaultItem } from "../../src/vault/client.js";
 import { stageWrite, TRASH_DAYS } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
@@ -1158,6 +1158,55 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
     expect([locked.code, outLines(locked.io)]).toEqual([0, expect.arrayContaining(["Notes: 1 live, 0 deleted, 1000 in the trash", fullById])]);
     const open = await withKey(["status"]);
     expect([open.code, outLines(open.io)]).toEqual([0, expect.arrayContaining([full, "Marks: the trash is full, so a change from the server was not taken: 1"])]);
+  }, 30_000);
+});
+
+describe("a link at trash/ itself", () => {
+  /** What a folder holds, name and size: the same list after a command says nothing in it changed. */
+  function snapshotOf(root: string): string[] {
+    const walk = (dir: string, prefix: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const path = join(dir, name);
+        const rel = prefix === "" ? name : `${prefix}/${name}`;
+        if (lstatSync(path).isSymbolicLink()) return [`${rel} (a link)`];
+        if (statSync(path).isDirectory()) return walk(path, rel);
+        return [`${rel} ${readFileSync(path).length}`];
+      });
+    return walk(root, "").sort();
+  }
+
+  it("every command that touches the trash refuses it with the one sentence, and nothing in the folder it points at is read, written or deleted", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.seal(VAULT_1, note("b.md", "Other."), { id: itemId(2) });
+    await withKey(["get", "a.md"]);
+    // The folder the link points at, outside the vault: a well-formed copy of another note, and files of its own.
+    const outside = join(vaultDir(VAULT_1), "..", "outside-the-vault");
+    const acceptedB = new VaultCache(VAULT_1).accepted(itemId(2))!;
+    mkdirSync(join(outside, itemId(2)), { recursive: true });
+    writeFileSync(join(outside, itemId(2), `${containerSha256(acceptedB)}.json`), JSON.stringify({ item: acceptedB, came_at: new Date().toISOString(), why: "replaced" }));
+    writeFileSync(join(outside, "junk.json"), "not a copy");
+    writeFileSync(join(outside, "keep-me.txt"), "OUTSIDE-ORIGINAL");
+    const trashLink = join(vaultDir(VAULT_1), "trash");
+    symlinkSync(outside, trashLink);
+    const before = snapshotOf(outside);
+    const commands: { args: string[]; stdin?: string }[] = [
+      { args: ["pull"] },
+      { args: ["trash"] },
+      { args: ["status"] },
+      { args: ["get", "a.md"] },
+      { args: ["search", ""] },
+      { args: ["backlinks", "a.md"] },
+      { args: ["push"] },
+      { args: ["put", "b.md", "-"], stdin: note("b.md") },
+      { args: ["restore", VAULT_1, itemId(2)] },
+    ];
+    for (const { args, stdin } of commands) {
+      const one = await withKey(args, stdin);
+      expect(one.code, `exit code of ${args.join(" ")}`).toBe(1);
+      expect(errors(one.io), `stderr of ${args.join(" ")}`).toEqual([expect.stringContaining("is a symbolic link, so nothing was read through it and nothing was written over it")]);
+      expect(snapshotOf(outside), `the folder outside after ${args.join(" ")}`).toEqual(before);
+    }
+    expect(lstatSync(trashLink).isSymbolicLink()).toBe(true);
   }, 30_000);
 });
 
