@@ -366,18 +366,48 @@ describe("the trash", () => {
     expect(existsSync(join(trashDir(), itemId(1)))).toBe(false);
     cache.removeTrash(itemId(1));
     expect([cache.trashIds(), existsSync(old)]).toEqual([[], false]);
-    // A file without a time cannot be read, and is never skipped.
+    // A file without a time is not a copy that can be read: it is skipped, with one warning line.
     writeFileSync(old, JSON.stringify({ item: first, deleted_at: "yesterday" }));
-    expect(() => cache.trashCopies(itemId(1))).toThrow(CacheError);
+    expect(cache.trashCopies(itemId(1))).toEqual([]);
+    const said = cache.takeSkippedFiles();
+    expect(said).toEqual([`Skipped a copy of the trash that cannot be read: ${old}.`]);
+    expect(cache.takeSkippedFiles()).toEqual([]);
   });
 
-  it("a copy file that is not a copy cannot be read: a time that is not one, or a why that is not one", () => {
+  it("a copy file that cannot be read is skipped with one warning line, and the copies that can be read stay", () => {
     cache.addTrashCopy(first, "delete", day(0));
-    const file = join(trashDir(), itemId(1), `${hashOf(first)}.json`);
-    for (const bad of [{ item: first, came_at: "yesterday", why: "delete" }, { item: first, came_at: day(0).toISOString(), why: "lost" }, { came_at: day(0).toISOString(), why: "delete" }]) {
+    cache.addTrashCopy(second, "replaced", day(1));
+    const file = join(trashDir(), itemId(1), `${hashOf(second)}.json`);
+    for (const bad of [{ item: second, came_at: "yesterday", why: "delete" }, { item: second, came_at: day(0).toISOString(), why: "lost" }, { came_at: day(0).toISOString(), why: "delete" }]) {
+      // Each command of the CLI opens the cache anew, so each finds the damaged file once.
+      const fresh = new VaultCache(VAULT_1);
       writeFileSync(file, JSON.stringify(bad));
-      expect(() => cache.trashCopies(itemId(1)), JSON.stringify(bad)).toThrow(CacheError);
+      expect(fresh.trashCopies(itemId(1)), JSON.stringify(bad)).toEqual([copy(first, "delete", day(0))]);
+      expect(fresh.takeSkippedFiles()).toEqual([`Skipped a copy of the trash that cannot be read: ${file}.`]);
     }
+    // Whole again, it is a copy again.
+    writeFileSync(file, JSON.stringify({ item: second, came_at: day(1).toISOString(), why: "replaced" }));
+    expect(cache.trashCopies(itemId(1))).toEqual([copy(first, "delete", day(0)), copy(second, "replaced", day(1))]);
+    expect(cache.takeSkippedFiles()).toEqual([]);
+  });
+
+  it("a file of the trash that is not a copy (.DS_Store, a temp file) is skipped with one warning line, and takes no room in the bounds", () => {
+    const bounded = new VaultCache(VAULT_1, join(env.home(), "skipping"), { copies: 1, bytes: 1_000_000 });
+    mkdirSync(trashDir(bounded), { recursive: true });
+    writeFileSync(join(trashDir(bounded), ".DS_Store"), "");
+    writeFileSync(join(trashDir(bounded), `${itemId(1)}.json.0123456789abcdef.tmp`), "");
+    // The trash takes its one copy: the two files take no room in the bounds.
+    expect(bounded.addTrashCopy(first, "delete", day(0))).toBe("written");
+    const third = stored(itemId(3), blobOf("third"));
+    expect(bounded.addTrashCopy(third, "delete", day(2))).toBe("failed");
+    const said = bounded.takeSkippedFiles();
+    expect(said).toHaveLength(2);
+    for (const line of said) expect(line).toMatch(/^Skipped a file of the trash that is not a copy: .+\.(DS_Store|tmp)\.$/);
+    // Said once: the lines are taken.
+    expect(bounded.takeSkippedFiles()).toEqual([]);
+    // The copy itself is still there, read with no warning.
+    expect(bounded.trashCopies(itemId(1))).toEqual([copy(first, "delete", day(0))]);
+    expect(bounded.takeSkippedFiles()).toEqual([]);
   });
 
   it("addTrashCopy answers written, there or failed: a copy of that container already in the trash gets nothing, and the trash at its bound of copies takes no more", () => {

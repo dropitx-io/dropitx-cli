@@ -316,6 +316,10 @@ export class VaultCache {
   readonly dir: string;
   /** How many copies the trash holds and how many bytes they take: counted the first time a run asks, and forgotten at each change. */
   private trashUsage: { copies: number; bytes: number } | null = null;
+  /** The lines about files of the trash that a run skipped, each once: the command shows them. */
+  private skippedFiles: string[] = [];
+  /** The paths already said: a file is said once, whatever counts the trash again. */
+  private saidPaths = new Set<string>();
 
   constructor(
     readonly vaultId: string,
@@ -384,6 +388,25 @@ export class VaultCache {
     mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
     const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks, ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }) });
     writeFileAtomic(join(this.dir, STATE_FILE), json);
+  }
+
+  /**
+   * The lines about files of the trash that this run skipped: a file that is not a copy,
+   * a copy that cannot be read. Each is skipped with one line, and nothing stops: the
+   * trash of a vault in use holds what it holds. The lines are taken, so a command says
+   * each once.
+   */
+  takeSkippedFiles(): string[] {
+    const said = this.skippedFiles;
+    this.skippedFiles = [];
+    return said;
+  }
+
+  /** Remembers one line about a file of the trash that was skipped, once per file. */
+  private skip(line: string, path: string): void {
+    if (this.saidPaths.has(path)) return;
+    this.saidPaths.add(path);
+    this.skippedFiles.push(line);
   }
 
   /** Stores an item as the server answered it: a live one in full, a tombstone as its record. */
@@ -460,7 +483,14 @@ export class VaultCache {
       for (const name of listed(dir)) {
         if (!name.endsWith(".json")) continue;
         if (kindOf(join(dir, name)) !== "file") continue;
-        const copy = readJson(join(dir, name), toTrashCopy, `The trash copy for item ${id} cannot be read`);
+        const file = join(dir, name);
+        let copy: TrashCopy | null = null;
+        try {
+          copy = readJson(file, toTrashCopy, `The trash copy for item ${id} cannot be read`);
+        } catch (error) {
+          if (!(error instanceof CacheError)) throw error;
+          this.skip(`Skipped a copy of the trash that cannot be read: ${file}.`, file);
+        }
         if (copy !== null) copies.push(copy);
       }
     }
@@ -551,7 +581,13 @@ export class VaultCache {
   private oldCopy(id: string): TrashCopy | null {
     const old = this.file(TRASH, id);
     if (kindOf(old) !== "file") return null;
-    return readJson(old, (raw) => toOldTrashCopy(raw, statSync(old).mtime.toISOString()), `The trash copy for item ${id} cannot be read`);
+    try {
+      return readJson(old, (raw) => toOldTrashCopy(raw, statSync(old).mtime.toISOString()), `The trash copy for item ${id} cannot be read`);
+    } catch (error) {
+      if (!(error instanceof CacheError)) throw error;
+      this.skip(`Skipped a copy of the trash that cannot be read: ${old}.`, old);
+      return null;
+    }
   }
 
   /** The file of one copy, `trash/<id>/<sha256>.json`: nothing but an item id and a container hash becomes a path part. */
@@ -578,8 +614,13 @@ export class VaultCache {
         const path = join(root, name);
         const kind = kindOf(path);
         if (kind === "file") {
-          copies += 1;
-          bytes += lstatSync(path).size;
+          // A file of the old layout (trash/<id>.json) is a copy. One that is not (.DS_Store, a temp file of a write that was killed) is skipped, with one warning line.
+          if (name.endsWith(".json")) {
+            copies += 1;
+            bytes += lstatSync(path).size;
+          } else {
+            this.skip(`Skipped a file of the trash that is not a copy: ${path}.`, path);
+          }
         } else if (kind === "folder") {
           for (const file of listed(path)) {
             const inner = join(path, file);

@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { unlockAccountKey } from "../../src/account-key.js";
 import { NoTerminalError } from "../../src/prompt.js";
 import { run } from "../../src/program.js";
-import { TRASH_MAX_COPIES, VaultCache } from "../../src/vault/cache.js";
+import { TRASH_MAX_COPIES, VaultCache, vaultDir } from "../../src/vault/cache.js";
 import { type VaultItem } from "../../src/vault/client.js";
 import { stageWrite } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
@@ -980,6 +980,19 @@ describe("vault trash", () => {
       [expect.stringMatching(/^The note has another text now \(it changed on another device\), so the trash copy is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}, revision 1\)\.$/)],
     ]);
     expect((await withKey(["get", "a.md"])).out).toBe("---\npath: a.md\ndx-save-count: 2\n---\nSecond.\n");
+  });
+
+  it("a file of the trash that is not a copy stops nothing: the change from the server is still taken, and one warning says so", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    mkdirSync(join(vaultDir(VAULT_1), "trash"), { recursive: true });
+    writeFileSync(join(vaultDir(VAULT_1), "trash", ".DS_Store"), "");
+    // Another device saves the note: its copy of the text this machine had is written first, with the file that is not a copy skipped.
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 });
+    const pulled = await withKey(["pull"]);
+    expect([pulled.code, errLines(pulled.io).filter((line) => line.startsWith("Warning"))]).toEqual([0, [expect.stringContaining("not a copy")]]);
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Second.", 2));
+    expect(errors((await withKey(["search", ""])).io).filter((line) => line.startsWith("Error"))).toEqual([]);
   });
 
   it("a trash entry whose container is not a note's is listed as one that cannot be opened, and restore leaves it in the trash", async () => {

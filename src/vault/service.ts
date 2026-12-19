@@ -111,6 +111,8 @@ export interface OpenedVault {
   syncError: string | null;
   /** The push-backs the server took while opening: this machine's version went back over a refused one. */
   repaired: Repaired[];
+  /** The lines about files of the trash that this opening skipped: a file that is not a copy, a copy that cannot be read. Set only when there are some. */
+  warnings?: string[];
 }
 
 /**
@@ -137,14 +139,20 @@ export async function openVault(vaultId: string, account: UnlockedAccount, proc:
       const staged = (await verifyUnlocked(cache, account)).staged.map((back) => back.id);
       // A read command pushes in this one case: a refused version met with the key already unlocked.
       const repaired = staged.length === 0 ? [] : (await pushPulled(cache, { unlock: async () => account, keyAtHand: true }, staged)).repaired;
-      return { index: await read(), syncError: null, repaired };
+      const opened: OpenedVault = { index: await read(), syncError: null, repaired };
+      const said = cache.takeSkippedFiles();
+      if (said.length > 0) opened.warnings = said;
+      return opened;
     });
   } catch (error) {
     if (error instanceof VaultClientError && error.kind === "network" && existsSync(join(cache.dir, "state.json"))) {
       // What the cache holds can still be checked: that takes the key, not the server. A push-back it stages waits for the next push.
       return await withLock(cache.dir, proc, async () => {
         await verifyUnlocked(cache, account);
-        return { index: await read(), syncError: error.message, repaired: [] };
+        const opened: OpenedVault = { index: await read(), syncError: error.message, repaired: [] };
+        const said = cache.takeSkippedFiles();
+        if (said.length > 0) opened.warnings = said;
+        return opened;
       });
     }
     throw error;

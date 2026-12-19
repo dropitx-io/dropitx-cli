@@ -96,6 +96,8 @@ export interface PullResult {
    * is marked, and each run looks at its change again.
    */
   stopped: { id: string; path: string }[];
+  /** The lines about files of the trash that this run skipped: a file that is not a copy, a copy that cannot be read. Set only when there are some. */
+  warnings?: string[];
 }
 
 /** The most pages one pull reads. A pull that reaches it stops and says to run `pull` again, so a server that keeps answering "more" never keeps a pull for good. */
@@ -128,6 +130,8 @@ export async function pullVault(vaultId: string, proc: ProcessView, opts: SyncCl
       const staged = found.staged.map((back) => back.id);
       if (staged.length > 0) result.repaired = (await pushPulled(cache, { unlock: async () => account, keyAtHand: true, now: opts.now }, staged)).repaired;
     }
+    const said = cache.takeSkippedFiles();
+    if (said.length > 0) result.warnings = said;
     return result;
   });
 }
@@ -1053,6 +1057,8 @@ export interface PushResult {
   waiting: number;
   /** Why the push stopped, as the sentence the CLI and the tools show. Absent when it ran to the end. */
   failure?: string;
+  /** The lines about files of the trash that this run skipped: a file that is not a copy, a copy that cannot be read. Set only when there are some. */
+  warnings?: string[];
 }
 
 type Sent =
@@ -1168,7 +1174,10 @@ export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {
     if (error instanceof VaultClientError && error.kind === "network") throw networkStopped(error);
     throw error;
   }
-  return pushPulled(cache, deps, only);
+  const result = await pushPulled(cache, deps, only);
+  const said = cache.takeSkippedFiles();
+  if (said.length > 0) result.warnings = said;
+  return result;
 }
 
 /**
