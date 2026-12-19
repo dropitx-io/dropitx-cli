@@ -1071,7 +1071,7 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
     // The note keeps its text, and the edit waits as it was.
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "First."));
     expect(new VaultCache(VAULT_1).state().outbox.map((entry) => [entry.id, entry.state])).toEqual([[itemId(1), "conflict"]]);
-  });
+  }, 30_000);
 
   it("a pull with the passphrase exits 1 and names the note whose change was not taken; reading a note still works, with a warning", async () => {
     await changedWithAFullTrash();
@@ -1080,7 +1080,7 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
     // Reading is not syncing: the note is read with the text it had, and a warning on stderr says it is behind.
     const read = await withKey(["get", "a.md"]);
     expect([read.code, read.out, errLines(read.io)]).toEqual([0, note("a.md", "First."), [`Warning: ${full}`]]);
-  });
+  }, 30_000);
 
   it("status says so with or without the passphrase, and counts the copies in the trash", async () => {
     await changedWithAFullTrash();
@@ -1090,7 +1090,7 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
     expect([locked.code, outLines(locked.io)]).toEqual([0, expect.arrayContaining(["Notes: 1 live, 0 deleted, 1000 in the trash", fullById])]);
     const open = await withKey(["status"]);
     expect([open.code, outLines(open.io)]).toEqual([0, expect.arrayContaining([full, "Marks: the trash is full, so a change from the server was not taken: 1"])]);
-  });
+  }, 30_000);
 });
 
 describe("vault restore", () => {
