@@ -178,7 +178,12 @@ export async function planSave(cache: VaultCache, index: VaultIndex, account: Un
   const live = index.noteAt(path);
   // A kept copy is a note of this machine only, and its item id may be another note's on the server: saving its path again makes a new note there.
   if (live?.kept === true) return { id: newItemId(), baseRevision: 0, saveCount: 1, replacesKept: live.id };
-  if (live) return { id: live.id, baseRevision: live.revision, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
+  if (live) {
+    // The version the server took is gone again (a 404 `item_not_found` on a replace): the entry waits as a create, and this save continues it, on no revision (section 9, "Other answers to a write").
+    const waiting = cache.state().outbox.find((entry) => entry.id === live.id && entry.state === "pending" && entry.base_revision === 0 && entry.answers === undefined && entry.is_copy !== true);
+    if (waiting !== undefined) return { id: live.id, baseRevision: 0, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
+    return { id: live.id, baseRevision: live.revision, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
+  }
   for (const entry of cache.state().outbox) {
     if (entry.state === "conflict" || (entry.state === "pending" && entry.base_revision !== 0)) continue;
     const staged = await openEntry(entry, account);

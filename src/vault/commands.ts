@@ -243,7 +243,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     }
     const again = result.recreate[0];
     if (again) {
-      line(`The server holds no item ${again.id} any more, so nothing was sent. The text is kept on this machine, and \`dropitx vault push\` creates it again.`);
+      line(`The server holds no item ${again.id} any more, so nothing was sent. The text is kept on this machine: \`dropitx vault push\` creates it again, and so does saving the note again.`);
       return;
     }
     const pushed = result.pushed[0];

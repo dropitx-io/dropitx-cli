@@ -637,6 +637,31 @@ describe("the conflict path", () => {
     }
   });
 
+  it("the user saves the same note again before that next run: the save continues the create that waits, and the note is created (L284)", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      // The server holds no row for the id any more, and the run that finds out keeps the version as a create.
+      api.state.vaults.get(VAULT_1)!.items.delete(itemId(1));
+      const first = await pushUnlocked(local, deps());
+      expect(first.recreate).toEqual([{ id: itemId(1) }]);
+      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "pending", base_revision: 0 })]);
+      // The user saves the note again before that run: the save is the note at the path, and it continues the create that waits. The server did not change, so no conflict copy is made.
+      const plan = await planSave(local, await buildIndex(local, account), account, "a.md");
+      expect(plan).toEqual({ id: itemId(1), baseRevision: 0, saveCount: 2 });
+      await stageWrite(local, account, { id: plan.id, baseRevision: plan.baseRevision, content: note("a.md", "Edited here again.", 2) });
+      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "pending", base_revision: 0 })]);
+      const next = await pushUnlocked(local, deps());
+      expect(summary(next)).toEqual({ pushed: [{ id: itemId(1), revision: 1 }], copies: [], same: 0, waiting: 0, failure: undefined });
+      expect(pushes()).toEqual(["1", "0"]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here again.", 2));
+    } finally {
+      await stop();
+    }
+  });
+
   it("a note edited again after its delete was pulled is staged on the same item, not as a second note at the path", async () => {
     await start();
     try {

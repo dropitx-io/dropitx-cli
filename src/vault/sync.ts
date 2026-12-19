@@ -372,12 +372,14 @@ export async function stageWrite(
   const previous = cache.state().outbox.find((other) => other.id === write.id);
   const pushingBack = previous?.state === "restore" && previous.answers !== undefined;
   const overTombstone = !pushingBack && held?.kind === "deleted";
+  // The entry waits as a create: the server holds no row for the id (a 404 `item_not_found` on a replace), and the next run sends the version as a create (section 9). The save continues that create, whatever revision the note here is at.
+  const recreating = previous !== undefined && previous.state === "pending" && previous.base_revision === 0 && previous.answers === undefined && previous.is_copy !== true;
   const entry = await sealEntry(
     cache,
     account,
     {
       id: write.id,
-      baseRevision: pushingBack ? previous.base_revision : overTombstone ? held.revision : write.baseRevision,
+      baseRevision: pushingBack ? previous.base_revision : overTombstone ? held.revision : recreating ? 0 : write.baseRevision,
       content: write.content,
       state: pushingBack || overTombstone ? "restore" : "pending",
       ...(pushingBack ? { answers: previous.answers } : {}),
@@ -386,7 +388,7 @@ export async function stageWrite(
   );
   // The entry keeps the version the edit started from: the accepted one at the revision it is based on.
   const accepted = cache.accepted(write.id);
-  if (previous?.base_blob !== undefined && previous.base_dek_wrapped !== undefined && entry.state === "pending") {
+  if (!recreating && previous?.base_blob !== undefined && previous.base_dek_wrapped !== undefined && entry.state === "pending") {
     // A save that replaces a write still waiting continues that edit: it started from the version that write started from, not from one accepted since. When the note moved on since, it is a conflict for the push to settle: sent as it stands, it would write over a change the edit never saw.
     entry.base_blob = previous.base_blob;
     entry.base_dek_wrapped = previous.base_dek_wrapped;
