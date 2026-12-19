@@ -643,7 +643,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const outcome = await orFail(() =>
           withLock(cache.dir, proc, async () => {
             const done = await restoreTrashed(cache, account, id);
-            return { done, said: cache.takeSkippedFiles() };
+            // restore follows put and push: every live note of the vault still behind for a full trash is named, and the command fails, whatever this run brought back.
+            const behind = (await buildIndex(cache, account)).notes.filter((note) => note.marks.includes("trash-full")).map((note) => ({ id: note.id, path: note.path }));
+            return { done, behind, said: cache.takeSkippedFiles() };
           }),
         );
         saySkipped(outcome.said);
@@ -656,28 +658,25 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           line(`The note is back: ${safe(outcome.done.path)} (item ${id}, revision ${outcome.done.revision}).`);
           if (outcome.done.copy !== undefined) line(`An edit of this note that was waiting to put it back is saved as a conflict copy: ${safe(outcome.done.copy.path)} (item ${outcome.done.copy.id}).`);
           keptCopies(outcome.done);
-          return;
-        }
-        if (outcome.done.kind === "same-text") {
-          return line(`The note is back already, and it has the same text as the trash copy: there is nothing to bring back. The copy stays in the trash for its ${TRASH_DAYS} days.`);
-        }
-        if (outcome.done.kind === "copied") {
+        } else if (outcome.done.kind === "same-text") {
+          line(`The note is back already, and it has the same text as the trash copy: there is nothing to bring back. The copy stays in the trash for its ${TRASH_DAYS} days.`);
+        } else if (outcome.done.kind === "copied") {
           // The item is live with another text: another device brought the deleted note back, or changed the note whose earlier text is in the trash.
           const why = outcome.done.why === "delete" ? "The note is back already (another device brought it back), so the trash copy is saved as a conflict copy" : "The note has another text now (it changed on another device), so the trash copy is saved as a conflict copy";
           if (outcome.done.revision !== null && outcome.done.failure === undefined) {
             line(`${why}: ${safe(outcome.done.path)} (item ${outcome.done.id}, revision ${outcome.done.revision}).`);
             keptCopies(outcome.done);
-            return;
+          } else {
+            keptCopies(outcome.done);
+            return ctx.fail(`Error: ${outcome.done.why === "delete" ? "The note is back already, so the trash copy became a conflict copy" : `${why.replace(" is saved as", " became")}`}: ${safe(outcome.done.path)}. ${safe(outcome.done.failure ?? "It was not pushed.")}`);
           }
-          keptCopies(outcome.done);
-          return ctx.fail(`Error: ${outcome.done.why === "delete" ? "The note is back already, so the trash copy became a conflict copy" : `${why.replace(" is saved as", " became")}`}: ${safe(outcome.done.path)}. ${safe(outcome.done.failure ?? "It was not pushed.")}`);
-        }
-        if (outcome.done.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the notes in the trash.");
-        if (outcome.done.kind === "changed") {
+        } else if (outcome.done.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the notes in the trash.");
+        else if (outcome.done.kind === "changed") {
           return ctx.fail(`Error: The note changed on the server after it was deleted${outcome.done.revision === null ? "" : ` (now revision ${outcome.done.revision})`}, so it was not brought back. It stays in the trash.`);
-        }
-        if (outcome.done.kind === "no-revision") return ctx.fail("Error: The server says the note was deleted but gives no revision to bring it back from. It stays in the trash.");
-        return ctx.fail(`Error: ${safe(outcome.done.message)}`);
+        } else if (outcome.done.kind === "no-revision") return ctx.fail("Error: The server says the note was deleted but gives no revision to bring it back from. It stays in the trash.");
+        else return ctx.fail(`Error: ${safe(outcome.done.message)}`);
+        // The copy came back, but a note of this machine is still behind for a full trash: the command did not leave every note in step, and says which, as put and push do.
+        if (outcome.behind.length > 0) ctx.fail(`Error: ${trashFull(namedNotes(outcome.behind))}`);
       });
     });
 }

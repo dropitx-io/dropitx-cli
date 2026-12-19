@@ -41,8 +41,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   writes over a change that edit never saw. When a newer version from another device takes
   the note, the text this machine had goes to the trash for 30 days and the note is marked.
   When the trash is full, that change is not taken: the note keeps its text and is marked,
-  and `vault pull`, `vault push` and `vault put` exit 1 and name the notes that are behind,
-  whenever any note of the vault is behind.
+  and `vault pull`, `vault push`, `vault put` and `vault restore` exit 1 and name the notes
+  that are behind, whenever any note of the vault is behind; the read commands keep their
+  warning and exit 0.
 - An edit of a note that was deleted on another device puts the note back under its own id,
   instead of becoming a conflict copy. When another live note on this machine has the
   edit's path, the note comes back at the next free path (` 2`, ` 3` before `.md`) with a

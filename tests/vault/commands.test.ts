@@ -1133,6 +1133,23 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
     expect(errors(saved.io)).toEqual([`Error: ${full}`]);
   }, 30_000);
 
+  it("a restore brings the copy back, and still exits 1 naming the note the trash leaves behind", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    fillTrash();
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", 2), { saveCount: 2 });
+    // The copy to bring back: a second note deleted on the server while the trash is full — the copy a delete leaves is written all the same.
+    await api.seal(VAULT_1, note("b.md", "Later gone."), { id: itemId(2) });
+    await withKey(["get", "b.md"]);
+    api.tombstone(VAULT_1, itemId(2));
+    await withKey(["pull"]);
+    // The restore brings its own copy back, but one note of the vault is still behind: the command did not leave every note in step, so it exits 1 and names it.
+    const restored = await withKey(["restore", VAULT_1, itemId(2)]);
+    expect(restored.code).toBe(1);
+    expect(outLines(restored.io)).toEqual([`The note is back: b.md (item ${itemId(2)}, revision 3).`]);
+    expect(errors(restored.io)).toEqual([`Error: ${full}`]);
+  }, 30_000);
+
   it("status says so with or without the passphrase, and counts the copies in the trash", async () => {
     await changedWithAFullTrash();
     // Without the passphrase nothing is looked at: status can say only what a command with the key found.
