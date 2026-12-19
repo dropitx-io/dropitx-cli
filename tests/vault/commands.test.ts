@@ -313,6 +313,18 @@ describe("vault push", () => {
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Edited here."));
   });
 
+  it("an edit of ours, and on the server the text the edit started from in another container: the edit is saved again and pushed over it, push says so, and no copy is made", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    await api.replace(VAULT_1, itemId(1), note("a.md", "First.", 1), { saveCount: 1 });
+    const pushed = await withKey(["push"]);
+    expect(pushed.code).toBe(0);
+    expect(outLines(pushed.io)).toEqual(["The server had an earlier text of a.md: nothing changed for yours, and it was saved again as revision 3.", "Still waiting: 0."]);
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Edited here.", 3));
+    expect(outLines((await withKey(["search", "conflict copy"])).io)).toEqual([]);
+  });
+
   it("an edit of a note deleted on another device whose path another live note has: with the passphrase, push puts it back at the next free path, and says so", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await vault(["pull"]);

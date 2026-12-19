@@ -115,22 +115,23 @@ describe("a note with an edit waiting meets a concurrent version of a lower coun
     world.edits.push({ by: "another device", lines: ["C1, by another device"], content: note("one.md", c1, 1) });
     await world.step("the server holds a concurrent version at count 1", () => elsewhere(c1, 1));
     await world.step("a comes back", () => a.sync(false));
-    // The concurrent version keeps the note and our waiting edit becomes a conflict copy. The highest count this device synced for the note does not go down: it is 2, not the concurrent version's 1.
-    expect(a.cache.state().counts[id]).toBe(2);
-    // So a version at count 2, in a container this device never synced, is a concurrent edit too, not a newer version.
+    // Our edit keeps the note (section 9, "On a note this device holds, its own text stays"): it is saved once more, one over the highest of the count seen (2), its own (3) and the concurrent version's (1), and pushed over it; the other text is a conflict copy.
+    expect(a.cache.state().counts[id]).toBe(4);
+    // So a version at count 4, in a container this device never synced, is a concurrent edit too, not a newer version.
     const c2 = `${ROOT}\nC2, by another device`;
-    world.edits.push({ by: "another device", lines: ["C2, by another device"], content: note("one.md", c2, 2) });
-    await world.step("the server holds a version at count 2, in another container", () => elsewhere(c2, 2));
+    world.edits.push({ by: "another device", lines: ["C2, by another device"], content: note("one.md", c2, 4) });
+    await world.step("the server holds a version at count 4, in another container", () => elsewhere(c2, 4));
     await world.step("a comes back", () => a.sync(false));
     const notes = await a.notes();
-    // Our text stays the note, the other version's text is a conflict copy, and our edit is still in its own copy.
+    // Our text stays the note, and each other version's text is a conflict copy: three notes.
     expect(notes).toHaveLength(3);
-    expect(lines(notes.find((entry) => entry.path === "one.md")!.body)).toEqual([...lines(ROOT), "C1, by another device"]);
+    expect(lines(notes.find((entry) => entry.path === "one.md")!.body)).toEqual([...lines(ROOT), "A1, by a", "A2, by a"]);
     const copies = notes.filter((entry) => entry.path !== "one.md").map((entry) => lines(entry.body));
+    expect(copies.some((one) => holds(one, ["C1, by another device"]))).toBe(true);
     expect(copies.some((one) => holds(one, ["C2, by another device"]))).toBe(true);
-    expect(copies.some((one) => holds(one, ["A1, by a", "A2, by a"]))).toBe(true);
+    expect(copies.some((one) => holds(one, ["A2, by a"]))).toBe(false);
     // Our text was saved once more and pushed back: the server holds it again.
-    expect((await world.live()).find((one) => one.id === id)!.lines).toEqual([...lines(ROOT), "C1, by another device"]);
+    expect((await world.live()).find((one) => one.id === id)!.lines).toEqual([...lines(ROOT), "A1, by a", "A2, by a"]);
   });
 });
 
@@ -157,12 +158,18 @@ describe("one device restores from its trash while another edits", () => {
     for (const device of [pair.a, pair.b]) {
       const notes = await device.notes();
       const kept = notes.find((entry) => entry.path === "a.md")!;
-      const copy = notes.find((entry) => entry.path !== "a.md")!;
-      // Two notes: the old text is in one, the edit in the other.
-      expect(notes).toHaveLength(2);
-      expect(lines(kept.body)).toEqual(lines(first === "a" ? OLD : `${OLD}\nfourth line, by b`));
-      expect(lines(copy.body)).toEqual(lines(first === "a" ? `${OLD}\nfourth line, by b` : OLD));
-      expect(copy.path).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)( \d+)?\.md$/);
+      expect(lines(kept.body)).toEqual(lines(`${OLD}\nfourth line, by b`));
+      if (first === "a") {
+        // The edit was written on the text the restore brought back, so nothing changed for it (rule 2 of Conflicts): it was saved once more and pushed over, and no copy is made. One note holds the old lines and the edit.
+        expect(notes).toHaveLength(1);
+        expect(holds(lines(kept.body), lines(OLD))).toBe(true);
+      } else {
+        // The edit came first: it put the note back, so the trash copy does not replace it and became a conflict copy. Two notes: the old text in one, the edit in the other.
+        const copy = notes.find((entry) => entry.path !== "a.md")!;
+        expect(notes).toHaveLength(2);
+        expect(lines(copy.body)).toEqual(lines(OLD));
+        expect(copy.path).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)( \d+)?\.md$/);
+      }
     }
   });
 });

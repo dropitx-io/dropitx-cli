@@ -163,6 +163,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     for (const back of repaired) {
       const what = back.path === null ? `note ${back.id}` : safe(back.path);
       if (back.copy !== undefined) line(`The server had another version of ${what}, written on a device that had not seen your last change. Your version was saved again as revision ${back.revision}, and that one is kept as a conflict copy: ${safe(back.copy.path)}.`);
+      else if (back.over === "concurrent") line(`The server had an earlier text of ${what}: nothing changed for yours, and it was saved again as revision ${back.revision}.`);
       else line(`The server had a version of ${what} that could not be read; your version was saved again as revision ${back.revision}.`);
     }
   };

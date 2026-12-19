@@ -524,7 +524,7 @@ describe("what the check refuses", () => {
     }
   });
 
-  it("a concurrent edit met in a 409 body, with an unpushed edit of ours: the conflict rule decides before any same-text rule, so the server's version keeps the item and our text becomes a conflict copy, also when that version is the one the edit started from", async () => {
+  it("a concurrent edit met in a 409 body, with an unpushed edit of ours, and the version is the one the edit started from: nothing changed for the edit (rule 2), it is saved once more and pushed over it, and no copy is made", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
@@ -534,15 +534,14 @@ describe("what the check refuses", () => {
       await api.replace(VAULT_1, itemId(1), note("a.md", "First.", 1), { saveCount: 1 });
       const otherHash = hashOfServer(itemId(1));
       const result = await pushPulled(cache, deps());
-      const copy = result.conflictCopies[0];
-      expect([result.repaired, result.sameText]).toEqual([[], 0]);
-      expect(result.conflictCopies).toEqual([expect.objectContaining({ path: `a (conflict copy ${STAMP}).md`, because: "changed" })]);
-      expect(result.pushed).toEqual([]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "First.", 1));
-      expect((await buildIndex(cache, account)).noteAt(`a (conflict copy ${STAMP}).md`)?.body).toBe("Edited here.\n");
-      // The item itself was not written to again: one PUT on the old revision, answered 409, then the copy's create.
-      expect(pushes()).toEqual(["1", "0"]);
-      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 1, [copy!.id]: 1 }, containers: { [itemId(1)]: expect.arrayContaining([otherHash]) }, marks: { [itemId(1)]: ["concurrent-edit"] }, outbox: [] });
+      expect([result.conflictCopies, result.sameText, result.pushedCopies]).toEqual([[], 0, []]);
+      expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3, over: "concurrent" }]);
+      // One over the highest of the count seen (1), the edit's (2) and that version's (1).
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 3));
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Edited here.\n");
+      // The item itself was written to once over the other version: one PUT on the old revision, answered 409, then the answer on the revision the server reports.
+      expect(pushes()).toEqual(["1", "2"]);
+      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([otherHash]) }, marks: {}, outbox: [] });
     } finally {
       await stop();
     }

@@ -77,7 +77,6 @@ describe("a concurrent edit on a note this device holds", () => {
   const rows: [string, string, number][] = [
     ["a lower count", "An old version.", 1],
     ["the same count with another text", "Another text.", 2],
-    ["the same count with the same text in another container", "Second.", 2],
   ];
 
   /** Item 1 accepted here as "Second." with count 2 at revision 2, pushed by this machine. */
@@ -171,6 +170,28 @@ describe("a concurrent edit on a note this device holds", () => {
     }
   });
 
+  it("the same count with the same text in another container: the version is this device's own text, so nothing is saved, no copy and no new mark, and only the revision is remembered", async () => {
+    await start();
+    try {
+      const cache = await holdingSecond();
+      // Another device answered a refused version with the text this device already has: the same text, in another container, at the same count.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 });
+      const otherRevision = serverItem(itemId(1)).revision;
+      const otherHash = hashOfServer(itemId(1));
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(await verifyUnlocked(cache, account, { now: () => NOW })).toEqual(NOTHING);
+      // The note is this device's own container, at the revision the server reports; the other container is known, so it is a replay if it comes back.
+      expect(cache.accepted(itemId(1))).toMatchObject({ revision: otherRevision });
+      expect(cache.accepted(itemId(1))?.blob).not.toBe(serverItem(itemId(1)).container!.toString("base64"));
+      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 2 }, marks: {}, outbox: [] });
+      expect(cache.state().containers[itemId(1)]).toContain(otherHash);
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: [] });
+      expect(pushes()).toHaveLength(1);
+    } finally {
+      await stop();
+    }
+  });
+
   it("a copy too large to sync is kept on this machine as a conflict copy; our text still stays and is pushed back", async () => {
     await start();
     try {
@@ -196,7 +217,7 @@ describe("a concurrent edit on a note this device holds", () => {
 
   const BASE = "one\ntwo\nthree";
 
-  it("with an unpushed edit of ours and a version of a lower count, on another line: the server's version keeps the note and our text becomes a conflict copy, also when the lines differ", async () => {
+  it("with an unpushed edit of ours and a version of a lower count, on another line: our text keeps the note and is pushed over it, and the other text becomes a conflict copy", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", BASE, 5), { id: itemId(1) });
@@ -204,20 +225,32 @@ describe("a concurrent edit on a note this device holds", () => {
       await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "ONE\ntwo\nthree", 6) });
       // A device that had seen less of the note saved a version with a count of its own, lower than this device's highest.
       await api.replace(VAULT_1, itemId(1), note("a.md", "one\ntwo\nTHREE", 3), { saveCount: 3 });
+      const otherRevision = serverItem(itemId(1)).revision;
+      const otherHash = hashOfServer(itemId(1));
       await pullUnlocked(cache, { now: () => NOW });
-      expect(await verifyUnlocked(cache, account, { now: () => NOW })).toEqual(NOTHING);
-      expect(cache.accepted(itemId(1))?.revision).toBe(serverItem(itemId(1)).revision);
+      const found = await verifyUnlocked(cache, account, { now: () => NOW });
+      const copyId = found.staged[0]?.copy?.id as string;
+      expect(found).toEqual({ ...NOTHING, staged: [{ id: itemId(1), path: "a.md", copy: { id: copyId, path: COPY, kept: false } }] });
+      // Our text is still the note (section 9, "On a note this device holds, its own text stays"), marked; our edit waits as the answer, one over the highest of the counts seen.
+      expect(cache.accepted(itemId(1))).toMatchObject({ revision: 1 });
       expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toEqual(["concurrent-edit"]);
+      expect(cache.state().outbox).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: copyId, state: "pending", base_revision: 0, is_copy: true, save_count: 1 }),
+          expect.objectContaining({ id: itemId(1), state: "restore", base_revision: otherRevision, save_count: 7, answers: [otherHash] }),
+        ]),
+      );
       const pushed = await pushPulled(cache, deps());
-      // Nothing is written to the item: both texts are kept, each as a note.
-      expect(pushed.repaired).toEqual([]);
-      expect(pushed.pushed).toEqual([]);
-      expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "changed" })]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "one\ntwo\nTHREE", 3));
+      expect(pushed.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: otherRevision + 1, copy: { id: copyId, path: COPY } }]);
+      expect(pushed.conflictCopies).toEqual([{ id: copyId, path: COPY, because: "concurrent" }]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "ONE\ntwo\nthree", 7));
+      expect(await serverText(copyId)).toBe(`---\npath: ${COPY}\ndx-save-count: 1\ndx-conflict-copy-of: ${itemId(1)}\n---\none\ntwo\nTHREE\n`);
+      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 7 }, marks: { [itemId(1)]: ["concurrent-edit"] }, outbox: [] });
+      expect(cache.state().containers[itemId(1)]).toContain(otherHash);
       expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
         [
-          [COPY, "ONE\ntwo\nthree\n"],
-          ["a.md", "one\ntwo\nTHREE\n"],
+          [COPY, "one\ntwo\nTHREE\n"],
+          ["a.md", "ONE\ntwo\nthree\n"],
         ].sort(),
       );
     } finally {
@@ -225,7 +258,7 @@ describe("a concurrent edit on a note this device holds", () => {
     }
   });
 
-  it("with an unpushed edit of ours, and the other version written from an older text that had fewer lines: the lines our text has and that one lacks are not taken for deletions, and our text becomes a conflict copy", async () => {
+  it("with an unpushed edit of ours, and the other version written from an older text that had fewer lines: the lines our text has and that one lacks are not taken for deletions; our text keeps the note and the other becomes a conflict copy", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "one", 5), { id: itemId(1) });
@@ -241,12 +274,12 @@ describe("a concurrent edit on a note this device holds", () => {
       api.state.vaults.get(VAULT_1)!.items.delete(itemId(90));
       api.handBack(VAULT_1, itemId(1), { container: new Uint8Array(old.container!), dekWrapped: old.dekWrapped! });
       const pushed = await pushUnlocked(cache, deps());
-      // No line this device held is gone: the server's version keeps the note, and our text, with every line it had, is a conflict copy.
-      expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "changed" })]);
+      // No line this device held is gone: our text, with every line it had, keeps the note, and the other version is a conflict copy (section 9, "On a note this device holds, its own text stays").
+      expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "concurrent" })]);
       expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
         [
-          [COPY, "one\ntwo\nthree\nfour\n"],
-          ["a.md", "one\nother\n"],
+          [COPY, "one\nother\n"],
+          ["a.md", "one\ntwo\nthree\nfour\n"],
         ].sort(),
       );
     } finally {
@@ -254,7 +287,7 @@ describe("a concurrent edit on a note this device holds", () => {
     }
   });
 
-  it("with an unpushed edit of ours on the same line: the server's version keeps the note and our text becomes a conflict copy", async () => {
+  it("with an unpushed edit of ours on the same line: our text keeps the note and is pushed over it, and the other text becomes a conflict copy", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", BASE, 5), { id: itemId(1) });
@@ -264,14 +297,67 @@ describe("a concurrent edit on a note this device holds", () => {
       await pullUnlocked(cache, { now: () => NOW });
       await verifyUnlocked(cache, account, { now: () => NOW });
       const pushed = await pushPulled(cache, deps());
-      expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "changed" })]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "FIRST\ntwo\nthree", 3));
+      expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "concurrent" })]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "ONE\ntwo\nthree", 7));
       expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
         [
-          [COPY, "ONE\ntwo\nthree\n"],
-          ["a.md", "FIRST\ntwo\nthree\n"],
+          [COPY, "FIRST\ntwo\nthree\n"],
+          ["a.md", "ONE\ntwo\nthree\n"],
         ].sort(),
       );
+    } finally {
+      await stop();
+    }
+  });
+  it("with an unpushed edit of ours, and a concurrent version that has the text the edit started from: nothing changed for the edit, it is saved once more and pushed over, and no copy is made (rule 2)", async () => {
+    await start();
+    try {
+      const cache = await holdingSecond();
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 2, content: note("a.md", "Third.", 3) });
+      // The server holds the text the edit started from, in another container and at a count this device has seen: an answer of another device.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 1), { saveCount: 1 });
+      const otherRevision = serverItem(itemId(1)).revision;
+      const otherHash = hashOfServer(itemId(1));
+      await pullUnlocked(cache, { now: () => NOW });
+      const found = await verifyUnlocked(cache, account, { now: () => NOW });
+      expect(found).toEqual({ ...NOTHING, staged: [{ id: itemId(1), path: "a.md", over: "concurrent" }] });
+      // The edit is the answer: one over the highest of the count seen (2), its own (3) and that version's (1).
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: otherRevision, save_count: 4, answers: [otherHash] })]);
+      expect(state(cache).marks).toEqual({});
+      const pushed = await pushPulled(cache, deps());
+      expect(pushed.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: otherRevision + 1, over: "concurrent" }]);
+      expect([pushed.conflictCopies, pushed.pushedCopies]).toEqual([[], []]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Third.", 4));
+      expect(cache.state().counts).toEqual({ [itemId(1)]: 4 });
+      // The container pushed over is remembered as answered.
+      expect(cache.state().containers[itemId(1)]).toContain(otherHash);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("with an unpushed edit of ours, and a newer version that has the text the edit started from: the edit is saved once more, above the counts seen, its own and that version's, and pushed over; no copy is made (rule 2)", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "T0", 5), { id: itemId(1) });
+      const { cache } = await opened();
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "T1", 6) });
+      // Another device answered a refused version with the first text: the same text, with a count over any this device has seen.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "T0", 7), { saveCount: 7 });
+      const otherRevision = serverItem(itemId(1)).revision;
+      const otherHash = hashOfServer(itemId(1));
+      await pullUnlocked(cache, { now: () => NOW });
+      const found = await verifyUnlocked(cache, account, { now: () => NOW });
+      expect(found).toEqual({ ...NOTHING, staged: [{ id: itemId(1), path: "a.md", over: "concurrent" }] });
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: otherRevision, save_count: 8, answers: [otherHash] })]);
+      // The version from the server does not take the note: the edit is pushed over it.
+      expect(cache.accepted(itemId(1))).toMatchObject({ revision: 1 });
+      const pushed = await pushPulled(cache, deps());
+      expect(pushed.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: otherRevision + 1, over: "concurrent" }]);
+      expect([pushed.conflictCopies, pushed.pushedCopies]).toEqual([[], []]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "T1", 8));
+      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 8 }, marks: {}, outbox: [] });
+      expect(cache.state().containers[itemId(1)]).toContain(otherHash);
     } finally {
       await stop();
     }
