@@ -549,10 +549,25 @@ export class VaultCache {
     return last;
   }
 
-  /** Whether a copy of that container is in the trash for the item. */
+  /**
+   * Whether a copy of that container is in the trash for the item: a file at the copy's
+   * path counts when it reads as a copy of that container, and so does the old layout's
+   * copy. Anything else there — a file that is not a copy, a copy of another container, a
+   * file that cannot be read just now — is not there, and the copy is written over it.
+   */
   hasTrashCopy(id: string, hash: string): boolean {
     this.trashRoot();
-    if (this.trashEntryKind(this.copyFile(id, hash)) === "file") return true;
+    const file = this.copyFile(id, hash);
+    if (this.trashEntryKind(file) === "file") {
+      let copy: TrashCopy | null = null;
+      try {
+        copy = readJson(file, toTrashCopy, `The trash copy for item ${id} cannot be read`);
+      } catch (error) {
+        if (!(error instanceof CacheError)) throw error;
+        this.skip(`Skipped a copy of the trash that cannot be read: ${file}.`, file);
+      }
+      if (copy !== null && containerSha256(copy.item) === hash) return true;
+    }
     const old = this.oldCopy(id);
     return old !== null && containerSha256(old.item) === hash;
   }
@@ -603,15 +618,38 @@ export class VaultCache {
     this.trashUsage = null;
   }
 
-  /** Removes every copy of the item. */
+  /**
+   * Removes every copy of the item that reads as a copy: the old layout's file, each copy
+   * in the folder of the copies, and the folder itself when it holds no .json file. A file
+   * that was skipped because it could not be read stays: a later command reads it again,
+   * and says so.
+   */
   removeTrash(id: string): void {
     this.trashRoot();
-    try {
-      unlinkSync(this.file(TRASH, id));
-    } catch (error) {
-      if (!isMissing(error)) throw error;
+    const old = this.file(TRASH, id);
+    if (this.oldCopy(id) !== null) unlinkSync(old);
+    const dir = join(this.dir, TRASH, id);
+    if (kindOf(dir) === "folder") {
+      const names = listed(dir);
+      if (!names.some((name) => name.endsWith(".json"))) {
+        rmSync(dir, { recursive: true, force: true });
+      } else {
+        for (const name of names) {
+          if (!name.endsWith(".json")) continue;
+          const file = join(dir, name);
+          if (this.trashEntryKind(file) !== "file") continue;
+          let copy: TrashCopy | null = null;
+          try {
+            copy = readJson(file, toTrashCopy, `The trash copy for item ${id} cannot be read`);
+          } catch (error) {
+            if (!(error instanceof CacheError)) throw error;
+            this.skip(`Skipped a copy of the trash that cannot be read: ${file}.`, file);
+          }
+          if (copy !== null) unlinkSync(file);
+        }
+        this.removeEmptyFolder(dir);
+      }
     }
-    rmSync(join(this.dir, TRASH, id), { recursive: true, force: true });
     this.trashUsage = null;
   }
 

@@ -911,3 +911,82 @@ describe("a hard link at a copy's path", () => {
     }
   });
 });
+
+describe("a file at a copy's path that is not a readable copy", () => {
+  it("at the path of the copy a change needs: the copy is written over it, and the text the note had stays readable", async () => {
+    await start();
+    try {
+      const id = itemId(1);
+      await api.seal(VAULT_1, note("a.md", "First."), { id });
+      const cache = new VaultCache(VAULT_1);
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      // A version from the server takes the note: the copy of "First." is written, and "Second." is accepted.
+      await api.replace(VAULT_1, id, note("a.md", "Second.", 2), { saveCount: 2 });
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      const secondHash = containerSha256(cache.accepted(id)!);
+      // A file that is not a copy stands at the path of the copy the NEXT change needs.
+      writeFileSync(join(vaultDir(VAULT_1), "trash", id, `${secondHash}.json`), '{"item":{"id":"');
+      await api.replace(VAULT_1, id, note("a.md", "Third.", 3), { saveCount: 3 });
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Third.\n" });
+      // The copy of "Second." is there and opens; the copy of "First." beside it stays.
+      const copies = cache.trashCopies(id);
+      const second = copies.find((copy) => containerSha256(copy.item) === secondHash)!;
+      expect(second.why).toBe("replaced");
+      expect((await readStoredItem(second.item, account))?.content).toBe(note("a.md", "Second.", 2));
+      expect(copies).toHaveLength(2);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("at the path of the copy a delete needs: the note is removed and its last text is still a copy in the trash", async () => {
+    await start();
+    try {
+      const id = itemId(1);
+      await api.seal(VAULT_1, note("a.md", "First."), { id });
+      const cache = new VaultCache(VAULT_1);
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      const firstHash = containerSha256(cache.accepted(id)!);
+      mkdirSync(join(vaultDir(VAULT_1), "trash", id), { recursive: true });
+      writeFileSync(join(vaultDir(VAULT_1), "trash", id, `${firstHash}.json`), '{"item":{"id":"');
+      api.tombstone(VAULT_1, id);
+      await pullUnlocked(cache, { now: () => NOW });
+      // The note is gone from this machine, as the delete says.
+      expect(cache.accepted(id)).toBeNull();
+      expect(cache.item(id)).toMatchObject({ kind: "deleted" });
+      // Its last text is a copy in the trash, and it opens.
+      const copy = cache.trash(id)!;
+      expect(copy.why).toBe("delete");
+      expect(containerSha256(copy.item)).toBe(firstHash);
+      expect((await readStoredItem(copy.item, account))?.content).toBe(note("a.md", "First."));
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a real copy whose mode is 000, with no change waiting: the next pull leaves it where it is", async () => {
+    if (asRoot) return; // Root reads a file whatever its permissions: the copy would not be unreadable.
+    await start();
+    try {
+      const id = itemId(1);
+      await api.seal(VAULT_1, note("a.md", "First."), { id });
+      const cache = new VaultCache(VAULT_1);
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      await api.replace(VAULT_1, id, note("a.md", "Second.", 2), { saveCount: 2 });
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      const copyPath = join(vaultDir(VAULT_1), "trash", id, `${containerSha256(cache.trashCopies(id)[0]!.item)}.json`);
+      chmodSync(copyPath, 0o000);
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(existsSync(copyPath), "the copy that could not be read just now stays in the trash").toBe(true);
+    } finally {
+      await stop();
+    }
+  });
+});
