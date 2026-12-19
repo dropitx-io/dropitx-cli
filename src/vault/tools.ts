@@ -287,7 +287,9 @@ ${helpers.notice}
         vault is full, keeps its text on this machine, marked, and a later push sends it.
         Every result carries pushed_back: the versions this write pushed back over a
         refused one on the server (a list of {id, path, revision}), empty when there
-        was none.
+        was none. Beside it every result carries notes_behind: every note of the vault
+        the trash still leaves behind (a list of {id, path}), empty when there is none,
+        so the caller can tell the user.
         When vault is left out and the account has more than one, the result is
         {error, vaults, pushed_back}.
 
@@ -307,7 +309,7 @@ ${helpers.notice}
       helpers.json("vault_write", async () => {
         checkedWrite(a);
         const vault = await which(a.vault);
-        if ("ask" in vault) return { ...vault.ask, pushed_back: [] };
+        if ("ask" in vault) return { ...vault.ask, pushed_back: [], notes_behind: [] };
         const path = a.path.normalize("NFC");
         const tags = a.tags === undefined ? undefined : normalizeTags((a.tags as string[]).map((tag) => tag.normalize("NFC")));
         const properties = a.properties as Record<string, unknown> | undefined;
@@ -352,8 +354,8 @@ ${helpers.notice}
         );
         indexes.delete(vault.vaultId);
         const { plan, baseRevision, pushed, now } = outcome;
-        // What this call pushed back over a refused version is in the result, whatever else the write did.
-        const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false, pushed_back: pushed.repaired };
+        // What this call pushed back over a refused version is in the result, whatever else the write did, and so are the notes of the vault the trash still leaves behind: the caller can tell the user.
+        const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false, pushed_back: pushed.repaired, notes_behind: pushed.behind ?? [] };
         // A kept copy is a conflict too: the text is on this machine at `conflict_copy_path`, and is never pushed.
         const kept = pushed.kept[0];
         if (kept !== undefined && kept.because !== "concurrent" && pushed.failure !== undefined) return { ...facts, conflict: true, conflict_copy_path: kept.path, kept: true, error: pushed.failure };
@@ -379,7 +381,7 @@ ${helpers.notice}
         }
         const revision = pushed.pushed[0]?.revision ?? baseRevision;
         const brought = pushed.restored[0];
-        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, ...(brought ? { restored_after_delete: true } : {}), ...(brought?.path === undefined ? {} : { restored_path: brought.path }) };
+        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, notes_behind: pushed.behind ?? [], ...(brought ? { restored_after_delete: true } : {}), ...(brought?.path === undefined ? {} : { restored_path: brought.path }) };
       }),
   );
 
