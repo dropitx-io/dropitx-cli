@@ -381,7 +381,8 @@ describe("what the check refuses", () => {
       const result = await pushPulled(cache, deps());
       expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
       expect([result.conflictCopies, result.sameText]).toEqual([[], 0]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
+      // The edit had count 2, one over the count seen: saved once more over the refused version, it counts 3 (section 9, the save count).
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 3));
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Edited here.\n", marks: ["refused-version"] });
     } finally {
       await stop();
@@ -578,6 +579,27 @@ describe("what the check refuses", () => {
 });
 
 describe("the count of what this machine seals", () => {
+  it("an answer is saved one over the highest of the count seen and the count of an edit this machine holds and has not pushed (section 9, the save count)", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First.", 5), { id: itemId(1) });
+      const { cache } = await opened();
+      expect(state(cache).counts).toEqual({ [itemId(1)]: 5 });
+      // An edit of ours whose count is over any count this machine has seen, and that is not pushed.
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.", 7) });
+      // The server holds a version that cannot be read: our text goes back over it, saved once more.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null });
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", save_count: 8, answers: [hashOfServer(itemId(1))] })]);
+      await pushPulled(cache, deps());
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 8));
+      expect(state(cache).counts).toEqual({ [itemId(1)]: 8 });
+    } finally {
+      await stop();
+    }
+  });
+
   it("stageWrite gives every version the highest count seen for the item, plus one: a missing or lower count in the text is raised", async () => {
     await start();
     try {

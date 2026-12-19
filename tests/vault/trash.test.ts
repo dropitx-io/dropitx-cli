@@ -464,7 +464,8 @@ describe("a deleted note and a refused version of it", () => {
       expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 4 }]);
       expect(result.conflictCopies).toEqual([]);
       expect(result.restored).toEqual([]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
+      // The edit had count 2, one over the count seen: saved once more over the refused version, it counts 3 (section 9, the save count).
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 3));
       expect(pushes()).toEqual(["3"]);
       expect(cache.trash(itemId(1))).toBeNull();
       expect(cache.state().outbox).toEqual([]);

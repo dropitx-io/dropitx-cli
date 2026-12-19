@@ -266,10 +266,11 @@ export class NoteTooLargeError extends Error {
 async function sealEntry(
   cache: VaultCache,
   account: UnlockedAccount,
-  write: { id: string; baseRevision: number; content: string; state: PendingChange["state"]; answers?: string[]; sealedAt?: string },
+  write: { id: string; baseRevision: number; content: string; state: PendingChange["state"]; answers?: string[]; sealedAt?: string; above?: number[] },
   now: () => Date,
 ): Promise<PendingChange> {
-  const highest = cache.state().counts[write.id] ?? 0;
+  // The highest count this machine has seen for the item, and any count the version must be saved above (section 9, "The save count").
+  const highest = Math.max(cache.state().counts[write.id] ?? 0, ...(write.above ?? []));
   const parsed = parseNote(write.content, write.id);
   const count = parsed.saveCount !== null && parsed.saveCount > highest ? parsed.saveCount : highest + 1;
   const content = count === parsed.saveCount ? write.content : withSaveCount(write.content, parsed.path, count);
@@ -518,10 +519,14 @@ async function refuse(cache: VaultCache, account: UnlockedAccount, id: string, i
  */
 async function stageAnswer(cache: VaultCache, account: UnlockedAccount, id: string, revision: number, answers: string[], content: string, now: () => Date, state: VaultState): Promise<PendingChange | null> {
   const existing = state.outbox.find((entry) => entry.id === id);
+  // The count is one over the highest of any count seen for the id and the count of a version this machine holds and has not pushed: an edit, not an answer and not a copy (section 9, "The save count").
+  const above = state.outbox.filter((entry) => entry.id === id && entry.answers === undefined && entry.is_copy !== true).map((entry) => entry.save_count ?? 0);
+  const wanted = Math.max(state.counts[id] ?? 0, ...above) + 1;
   try {
-    if (existing === undefined) return await sealEntry(cache, account, { id, baseRevision: revision, state: "restore", answers, content }, now);
-    if (existing.save_count === (state.counts[id] ?? 0) + 1) return { ...existing, state: "restore", base_revision: revision, answers };
-    return await sealEntry(cache, account, { id, baseRevision: revision, state: "restore", answers, content, sealedAt: existing.sealed_at }, now);
+    if (existing === undefined) return await sealEntry(cache, account, { id, baseRevision: revision, state: "restore", answers, content, above }, now);
+    // An entry that already answers is the version saved once more: with a count at or above the one wanted, it goes back as it is.
+    if (existing.answers !== undefined && (existing.save_count ?? 0) >= wanted) return { ...existing, state: "restore", base_revision: revision, answers };
+    return await sealEntry(cache, account, { id, baseRevision: revision, state: "restore", answers, content, above, sealedAt: existing.sealed_at }, now);
   } catch (error) {
     // Rule 5: this machine's version, saved again with its next count, would be over the limit.
     if (error instanceof NoteTooLargeError) return null;
