@@ -647,9 +647,15 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           }),
         );
         saySkipped(outcome.said);
+        // Said when the trash holds more copies of the item than the one this command brought back: the others can be brought back by no command.
+        const keptCopies = (outcome: { keptCopies?: { count: number; until: string } }): void => {
+          if (outcome.keptCopies === undefined) return;
+          line(`The trash keeps ${outcome.keptCopies.count} copies of this item, and the last of them leaves the trash on ${outcome.keptCopies.until}: this command brings back one copy of the item (the copy of the delete, else the last that came), and no command brings an earlier copy back.`);
+        };
         if (outcome.done.kind === "back") {
           line(`The note is back: ${safe(outcome.done.path)} (item ${id}, revision ${outcome.done.revision}).`);
           if (outcome.done.copy !== undefined) line(`An edit of this note that was waiting to put it back is saved as a conflict copy: ${safe(outcome.done.copy.path)} (item ${outcome.done.copy.id}).`);
+          keptCopies(outcome.done);
           return;
         }
         if (outcome.done.kind === "same-text") {
@@ -658,7 +664,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         if (outcome.done.kind === "copied") {
           // The item is live with another text: another device brought the deleted note back, or changed the note whose earlier text is in the trash.
           const why = outcome.done.why === "delete" ? "The note is back already (another device brought it back), so the trash copy is saved as a conflict copy" : "The note has another text now (it changed on another device), so the trash copy is saved as a conflict copy";
-          if (outcome.done.revision !== null && outcome.done.failure === undefined) return line(`${why}: ${safe(outcome.done.path)} (item ${outcome.done.id}, revision ${outcome.done.revision}).`);
+          if (outcome.done.revision !== null && outcome.done.failure === undefined) {
+            line(`${why}: ${safe(outcome.done.path)} (item ${outcome.done.id}, revision ${outcome.done.revision}).`);
+            keptCopies(outcome.done);
+            return;
+          }
+          keptCopies(outcome.done);
           return ctx.fail(`Error: ${outcome.done.why === "delete" ? "The note is back already, so the trash copy became a conflict copy" : `${why.replace(" is saved as", " became")}`}: ${safe(outcome.done.path)}. ${safe(outcome.done.failure ?? "It was not pushed.")}`);
         }
         if (outcome.done.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the notes in the trash.");

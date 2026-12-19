@@ -10,7 +10,7 @@ import { NoTerminalError } from "../../src/prompt.js";
 import { run } from "../../src/program.js";
 import { TRASH_MAX_COPIES, VaultCache, vaultDir } from "../../src/vault/cache.js";
 import { type VaultItem } from "../../src/vault/client.js";
-import { stageWrite } from "../../src/vault/sync.js";
+import { stageWrite, TRASH_DAYS } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
 import { closedPortUrl, type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
 import { atItemLimit } from "./fixtures.js";
@@ -993,6 +993,26 @@ describe("vault trash", () => {
     expect([pulled.code, errLines(pulled.io).filter((line) => line.startsWith("Warning"))]).toEqual([0, [expect.stringContaining("not a copy")]]);
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Second.", 2));
     expect(errors((await withKey(["search", ""])).io).filter((line) => line.startsWith("Error"))).toEqual([]);
+  });
+
+  it("with several copies of an item, one line says how many the trash keeps, until when, and that only one copy is brought back", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    // Two other devices save the note in turn: the trash keeps the copies of "First." and "Second.".
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 });
+    await withKey(["pull"]);
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Third.", 3), { saveCount: 3 });
+    await withKey(["pull"]);
+    expect(new VaultCache(VAULT_1).trashCopies(itemId(1))).toHaveLength(2);
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect(restored.code).toBe(0);
+    const until = new Date(Date.parse(new VaultCache(VAULT_1).trashCopies(itemId(1))[1]!.cameAt) + TRASH_DAYS * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    expect(outLines(restored.io)).toEqual([
+      expect.stringMatching(/^The note has another text now \(it changed on another device\), so the trash copy is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}, revision 1\)\.$/),
+      `The trash keeps 2 copies of this item, and the last of them leaves the trash on ${until}: this command brings back one copy of the item (the copy of the delete, else the last that came), and no command brings an earlier copy back.`,
+    ]);
+    // The copy of "First." is in no note and can be brought back by no command.
+    expect((await withKey(["search", ""])).out).not.toContain("First.");
   });
 
   it("a trash entry whose container is not a note's is listed as one that cannot be opened, and restore leaves it in the trash", async () => {

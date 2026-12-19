@@ -1528,7 +1528,7 @@ export type RestoreOutcome =
    * had that of the trash copy), the revision the server gave it, and `copy` when an edit
    * of the note was waiting to put it back: that edit became a conflict copy.
    */
-  | { kind: "back"; path: string; revision: number; copy?: { id: string; path: string } }
+  | { kind: "back"; path: string; revision: number; copy?: { id: string; path: string }; keptCopies?: KeptCopies }
   /**
    * The item is live again, and the live text on this device is the text of the trash
    * copy, line for line with the save count left out: there is nothing to bring back
@@ -1543,7 +1543,7 @@ export type RestoreOutcome =
    * one the server gave it, null when it was not taken; then `failure` says why, and the
    * copy waits on this machine.
    */
-  | { kind: "copied"; id: string; path: string; revision: number | null; why: TrashCopy["why"]; failure?: string }
+  | { kind: "copied"; id: string; path: string; revision: number | null; why: TrashCopy["why"]; failure?: string; keptCopies?: KeptCopies }
   /** The trash holds nothing for the id. */
   | { kind: "missing" }
   /** The item changed on the server after its tombstone, so it is live there, at this revision when the answer said it. The entry stays. */
@@ -1552,6 +1552,12 @@ export type RestoreOutcome =
   | { kind: "no-revision" }
   /** Nothing was written, and the entry stays: the sentence says why. */
   | { kind: "failed"; message: string };
+
+/** Said with a restore when the trash holds more copies of the item than the one it brought back: how many there are, and the day the last of them leaves the trash. */
+export interface KeptCopies {
+  count: number;
+  until: string;
+}
 
 /** Said of a restore the server did not take: the note is in the trash, not in the outbox. */
 const STAYS_IN_TRASH = "The note stays in the trash: run `dropitx vault restore` again later.";
@@ -1580,6 +1586,8 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   for (const copy of copies) if (copy.why === "delete") trashed = copy;
   trashed ??= copies[copies.length - 1];
   if (trashed === undefined) return { kind: "missing" };
+  // When the trash holds more copies than the one this command brings back, the command says so: the others can be brought back by no command, and each leaves the trash 30 days after it came.
+  const keptCopies: KeptCopies | undefined = copies.length > 1 ? { count: copies.length, until: new Date(Date.parse(copies[copies.length - 1]!.cameAt) + TRASH_MS).toISOString().slice(0, 10) } : undefined;
   const held = cache.item(id);
   // No item record and a trash copy: the server said it holds no row for the id (404 item_not_found), so the note comes back as a new item.
   const asCreate = held === null;
@@ -1597,7 +1605,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
     // The live text is the text of the trash copy, line for line with the save count left out: there is nothing to bring back, and the copy stays.
     const liveNote = await readStoredItem(live, account);
     if (liveNote !== null && sameNoteText(liveNote.content, note.content)) return { kind: "same-text" };
-    return copyTrashed(cache, account, id, note, trashed.why, { now, wait });
+    return copyTrashed(cache, account, id, note, trashed.why, { now, wait, keptCopies });
   }
   // Another live note on this device may have the path of the trash copy: the restored note gets the next free path.
   const live = await buildIndex(cache, account);
@@ -1648,7 +1656,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
       // The push stopped on the network: the copy is safe in the outbox.
     }
   }
-  return { kind: "back", path, revision: sent.meta.revision, ...(copy === undefined ? {} : { copy }) };
+  return { kind: "back", path, revision: sent.meta.revision, ...(copy === undefined ? {} : { copy }), ...(keptCopies === undefined ? {} : { keptCopies }) };
 }
 
 /**
@@ -1657,13 +1665,13 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
  * conflict copy, a new item with the name of one, and goes out as any copy. The trash
  * copy stays in the trash for the rest of its 30 days.
  */
-async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: string, note: Note, why: TrashCopy["why"], deps: Pick<PushDependencies, "now" | "wait">): Promise<RestoreOutcome> {
+async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: string, note: Note, why: TrashCopy["why"], deps: Pick<PushDependencies, "now" | "wait"> & { keptCopies?: KeptCopies }): Promise<RestoreOutcome> {
   const now = deps.now ?? (() => new Date());
   const live = await buildIndex(cache, account);
   const staged = await stageCopy(account, note, id, now, (path: string) => live.hasPath(path));
   cache.saveState({ ...cache.state(), outbox: withEntry(cache.state().outbox, staged.entry) });
   // The trash copy stays in the trash for the rest of its 30 days (section 9, "Deletes").
-  const copied = (taken: { revision: number | null; failure?: string }): RestoreOutcome => ({ kind: "copied", id: staged.entry.id, path: staged.path, why, ...taken });
+  const copied = (taken: { revision: number | null; failure?: string }): RestoreOutcome => ({ kind: "copied", id: staged.entry.id, path: staged.path, why, ...(deps.keptCopies === undefined ? {} : { keptCopies: deps.keptCopies }), ...taken });
   // Over the limit for one item (rule 5): kept as a note that is not pushed.
   if (staged.kept) return copied({ revision: null, failure: TOO_LARGE_COPY(staged.size, staged.path) });
   const pushed = await pushPulled(cache, { unlock: async () => account, now, wait: deps.wait }, [staged.entry.id]);
