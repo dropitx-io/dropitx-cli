@@ -1095,6 +1095,24 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
     expect([read.code, read.out, errLines(read.io)]).toEqual([0, note("a.md", "First."), [`Warning: ${full}`]]);
   }, 30_000);
 
+  it("a push says the note the trash leaves behind and exits 1, even when nothing of its own waits", async () => {
+    await changedWithAFullTrash();
+    // The change of a.md is refused once: the note keeps its text and is marked.
+    await withKey(["pull"]);
+    // A later push has nothing of its own to send. The note is still behind, so the command did not do all a push is for: it exits 1 and names the note.
+    const pushed = await withKey(["push"]);
+    expect([pushed.code, outLines(pushed.io), errors(pushed.io)]).toEqual([1, ["Nothing to push.", "Still waiting: 0."], [`Error: ${full}`]]);
+  }, 30_000);
+
+  it("a put of another note saves and sends it, and still exits 1 naming the note the trash leaves behind", async () => {
+    await changedWithAFullTrash();
+    await withKey(["pull"]);
+    const saved = await withKey(["put", "b.md", "-"], note("b.md"));
+    expect(saved.code).toBe(1);
+    expect(outLines(saved.io)).toEqual([expect.stringMatching(new RegExp(`^Saved b\\.md \\(item ${ITEM_ANY}, revision 1\\)\\.$`))]);
+    expect(errors(saved.io)).toEqual([`Error: ${full}`]);
+  }, 30_000);
+
   it("status says so with or without the passphrase, and counts the copies in the trash", async () => {
     await changedWithAFullTrash();
     // Without the passphrase nothing is looked at: status can say only what a command with the key found.

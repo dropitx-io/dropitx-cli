@@ -173,6 +173,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     for (const one of warnings ?? []) io.err(`${p.yellow(`Warning: ${safe(one)}`)}\n`);
   };
 
+  /** The notes behind for a full trash, named as the sentences name them: by their path when the key could read it, else by their item. */
+  const namedNotes = (notes: readonly { id: string; path: string | null }[]): string[] => notes.map((note) => (note.path === null ? `item ${note.id}` : `"${safe(note.path)}"`));
+
   /** Whether a passphrase is at hand that needs no prompt (`--key-stdin` or the environment). */
   const keyGiven = (flags: KeyFlags): boolean => flags.keyStdin || passphraseInEnv();
 
@@ -357,8 +360,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         line(`Still waiting: ${result.waiting}.`);
         saySkipped(result.warnings);
         if (result.failure !== undefined) ctx.fail(`Error: ${safe(result.failure)}`);
-        // A note left undone is a failure of the command, though the other entries went: a script that reads the exit code must not believe that every note was pushed.
-        if (result.notCarried.length > 0) ctx.fail(`Error: ${trashFull(result.notCarried.map((note) => `"${safe(note.path)}"`))}`);
+        // A note the trash leaves behind is a failure of the command, though the other entries went, and though this push had nothing of its own to send: a script that reads the exit code must not believe that every note is in step.
+        if (result.behind !== undefined && result.behind.length > 0) ctx.fail(`Error: ${trashFull(namedNotes(result.behind))}`);
       });
     });
 
@@ -494,12 +497,12 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           return ctx.failUsage(`Error: The file's front matter names another path: "${safe(outcome.path)}". Pass that path, or remove the path line from the file.`, usage);
         }
         if (outcome.result.failure !== undefined) ctx.fail(`Error: ${safe(outcome.result.failure)}`);
-        // The save was sent, but a note of this machine was left undone for a full trash: the command did not do all it was asked.
-        if (outcome.result.notCarried.length > 0) ctx.fail(`Error: ${trashFull(outcome.result.notCarried.map((note) => `"${safe(note.path)}"`))}`);
         reportSave(outcome.result, notePath);
         // A push-back of this very save is said by the line above; the others are said here.
         reportRepaired(outcome.result.repaired.filter((back) => back.id !== outcome.id));
         saySkipped(outcome.result.warnings);
+        // The save was sent, but a note of this machine is still behind for a full trash: the command did not do all a save is for, and says which, even when it is another note.
+        if (outcome.result.behind !== undefined && outcome.result.behind.length > 0) ctx.fail(`Error: ${trashFull(namedNotes(outcome.result.behind))}`);
       });
     });
 

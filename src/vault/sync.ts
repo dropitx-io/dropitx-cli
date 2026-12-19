@@ -1053,6 +1053,14 @@ export interface PushResult {
    * the rule once the trash has room. The other entries went.
    */
   notCarried: { id: string; path: string }[];
+  /**
+   * Every note of the vault the trash still leaves behind (section 9), with its path when
+   * the key could read it: each keeps its text and is marked, and a later run takes its
+   * change once the trash has room. A command that was asked to change something says them
+   * and fails, whatever this run sent. A marked id whose note is gone has nothing to take
+   * any more, and is not behind.
+   */
+  behind?: { id: string; path: string | null }[];
   /** The entries still in the outbox when the push stopped, to be sent by a later push. A kept copy is not among them. */
   waiting: number;
   /** Why the push stopped, as the sentence the CLI and the tools show. Absent when it ran to the end. */
@@ -1500,6 +1508,13 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       result.failure = failure;
       break;
     }
+  }
+  // The notes this machine still keeps behind for a full trash (section 9): a command that was asked to change something says them and fails, whatever this run sent. A marked id whose note is gone has nothing to take any more, and is not behind.
+  const behind = Object.entries(cache.state().marks).filter(([, marks]) => marks.includes("trash-full")).map(([id]) => id).filter((id) => cache.item(id)?.kind === "live");
+  if (behind.length > 0) {
+    const account = deps.unlock === undefined ? null : await key();
+    const index = account === null ? null : await buildIndex(cache, account);
+    result.behind = behind.map((id) => ({ id, path: index?.byId.get(id)?.path ?? null }));
   }
   // A kept copy is not waiting: it is never sent.
   result.waiting = state.outbox.filter((entry) => entry.state !== "kept").length;
