@@ -429,7 +429,8 @@ describe("vault_write", () => {
     // The write of another note goes out; the result carries the notes of the vault still behind, so an agent that calls it can tell the user.
     const result = parsed(await call("vault_write", { path: "b.md", body: "Written here." }));
     expect(result).toEqual({ path: "b.md", item_id: expect.stringMatching(ITEM), revision: 1, pushed: true, pushed_back: [], notes_behind: [{ id: itemId(1), path: "a.md" }] });
-  });
+    // The 1,000 copies the trash is filled with take longer than the default limit when the suite runs together.
+  }, 30_000);
 
   it("the limits: an invalid or too long path, a body over 8 MiB, more than 100 tags or a tag that is not one, properties over 64 KiB or holding the format's keys", async () => {
     const cases: { args: Record<string, unknown>; why: string }[] = [
