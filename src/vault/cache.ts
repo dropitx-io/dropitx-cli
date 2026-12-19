@@ -100,7 +100,12 @@ export interface PendingChange {
 }
 
 export interface VaultState {
-  v: 1;
+  /**
+   * The version of the state file. This version writes 2: a state file an older CLI cannot
+   * read (its reader takes 1 only), so a note never loses its mark to one. Version 1 is
+   * still read: a machine can move here from an older CLI.
+   */
+  v: 1 | 2;
   vault_id: string;
   cursor: number;
   pulled_at: string | null;
@@ -349,15 +354,15 @@ export class VaultCache {
     try {
       text = readFileSync(file, "utf8");
     } catch (error) {
-      if (isMissing(error)) return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
+      if (isMissing(error)) return { v: 2, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
       throw new CacheError(`The local state of this vault cannot be read: ${file} (${errorCode(error)}). Nothing was changed. The writes this machine staged wait in that file, so do not delete it: make it readable, then run the command again.`);
     }
     try {
       const raw: unknown = JSON.parse(text);
-      if (!isObject(raw) || raw.v !== 1 || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
+      if (!isObject(raw) || (raw.v !== 1 && raw.v !== 2) || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
       const cameBack = toCameBack(raw.came_back);
-      const state: VaultState = { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
+      const state: VaultState = { v: raw.v, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
       if (cameBack !== undefined) state.cameBack = cameBack;
       return state;
     } catch {
@@ -386,7 +391,7 @@ export class VaultCache {
       throw new CacheError("The counts, the containers, the marks or the items that came back of this vault cannot be stored.");
     }
     mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks, ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }) });
+    const json = JSON.stringify({ v: 2, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks, ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }) });
     writeFileAtomic(join(this.dir, STATE_FILE), json);
   }
 

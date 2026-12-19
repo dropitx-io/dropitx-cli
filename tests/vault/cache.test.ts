@@ -75,8 +75,26 @@ describe("where the cache lives", () => {
 
 describe("state", () => {
   it("is read before it exists: cursor 0, no pull time, an empty outbox, no counts, and nothing is written for a read", () => {
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} });
+    expect(cache.state()).toEqual({ v: 2, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} });
     expect(existsSync(vaultsRoot())).toBe(false);
+  });
+
+  it("the state file is written as version 2, which an older CLI refuses; versions 1 and 2 are both read", () => {
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 4, pulled_at: null, outbox: [pending(1)], counts: {}, containers: {}, marks: {} });
+    const saved = JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8"));
+    expect(saved.v).toBe(2);
+    expect(cache.state().cursor).toBe(4);
+    // What a CLI of main wrote, an older state of version 1, is read too: the machine can move to this version.
+    mkdirSync(vaultDir(VAULT_1), { recursive: true });
+    writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ v: 1, vault_id: VAULT_1, cursor: 7, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} }));
+    expect(cache.state().cursor).toBe(7);
+  });
+
+  it("a state file of a version that is neither 1 nor 2 is not a state this version can read", () => {
+    mkdirSync(vaultDir(VAULT_1), { recursive: true });
+    writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ v: 3, vault_id: VAULT_1, cursor: 1, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} }));
+    expect(() => cache.state()).toThrow(CacheError);
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).cursor).toBe(1);
   });
 
   it("round-trips through state.json, which holds exactly the eight keys and the sealed outbox entries", () => {
@@ -91,7 +109,7 @@ describe("state", () => {
     expect(saved.counts).toEqual({ [itemId(3)]: 5 });
     expect(saved.containers).toEqual({ [itemId(3)]: ["b".repeat(64)] });
     expect(saved.marks).toEqual({ [itemId(3)]: ["refused-version"] });
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, containers: { [itemId(3)]: ["b".repeat(64)] }, marks: { [itemId(3)]: ["refused-version"] } });
+    expect(cache.state()).toEqual({ v: 2, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, containers: { [itemId(3)]: ["b".repeat(64)] }, marks: { [itemId(3)]: ["refused-version"] } });
   });
 
   it("a state file without `counts`, `containers` and `marks` reads as empty ones", () => {
