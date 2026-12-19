@@ -246,7 +246,8 @@ describe("a replay", () => {
       const pushed = await pushPulled(cache, deps(), [itemId(1)]);
       expect([pushed.pushed, pushed.restored, pushed.conflictCopies]).toEqual([[{ id: itemId(1), revision: 4 }], [{ id: itemId(1), revision: 4 }], []]);
       expect(pushes()).toEqual(["3"]);
-      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version"] });
+      // The edit was made here after the delete and puts the note back: the note is marked so (section 9), next to the mark of the replay.
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version", "edited-here-after-delete-elsewhere"] });
     } finally {
       await stop();
     }
@@ -519,6 +520,27 @@ describe("what the check refuses", () => {
       expect(index.noteAt(`a (conflict copy ${STAMP}).md`)).toMatchObject({ body: "one\ntwo\nthree\n", conflictCopyOf: itemId(1) });
       expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 4 }]);
       expect(cache.state().outbox).toEqual([]);
+      // The note says where our edit went: "When the edit becomes a conflict copy, the note is marked: your edit is a conflict copy."
+      expect(cache.state().marks).toEqual({ [itemId(1)]: ["your-edit-is-a-conflict-copy", "refused-version"] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a refused version the server reports without a revision to replace: nothing is sent, the check says so, and the note is marked", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
+      // An answer outside the contract: a live item at revision 0.
+      serverItem(itemId(1)).revision = 0;
+      await pullUnlocked(cache);
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
+      expect(pushes()).toEqual([]);
+      // "A client sends one only when the revision the server reports is 1 or more; with 0 or no revision it sends nothing and marks the note."
+      expect(cache.state().marks).toEqual({ [itemId(1)]: ["no-revision-to-replace"] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toEqual(["no-revision-to-replace"]);
     } finally {
       await stop();
     }

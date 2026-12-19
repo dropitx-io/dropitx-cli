@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { CacheError, CONTAINERS_KEPT, containerSha256, type PendingChange, VaultCache, vaultDir, vaultsRoot, withContainer } from "../../src/vault/cache.js";
 import { type VaultItem } from "../../src/vault/client.js";
+import { type Mark } from "../../src/vault/format.js";
 import { itemId, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -119,6 +120,32 @@ describe("state", () => {
       expect(() => cache.saveState(state as never), JSON.stringify(state)).toThrow(CacheError);
       writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify(state));
       expect(() => cache.state(), JSON.stringify(state)).toThrow(CacheError);
+    }
+  });
+
+  it("every mark of section 9 is a state: it is written and read back, each name as the format has it", () => {
+    const marks: Record<string, Mark[]> = {
+      [itemId(1)]: ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere"],
+    };
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks });
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).marks).toEqual(marks);
+    expect(cache.state().marks).toEqual(marks);
+  });
+
+  it("`came_back`, the items a live version arrived for while this machine held them as tombstones: a state without it reads as none, one with it keeps the ids, and another shape is not a state", () => {
+    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
+    // Nothing came back: the file does not say so, as one written before the field does not.
+    cache.saveState(base);
+    expect(Object.keys(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")))).toEqual(["v", "vault_id", "cursor", "pulled_at", "outbox", "counts", "containers", "marks"]);
+    expect(cache.state().cameBack).toBeUndefined();
+    // An item came back.
+    cache.saveState({ ...base, cameBack: [itemId(3)] });
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).came_back).toEqual([itemId(3)]);
+    expect(cache.state().cameBack).toEqual([itemId(3)]);
+    for (const cameBack of [["../x"], "x", [itemId(3), itemId(3)]]) {
+      expect(() => cache.saveState({ ...base, cameBack } as never), JSON.stringify(cameBack)).toThrow(CacheError);
+      writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ ...base, came_back: cameBack }));
+      expect(() => cache.state(), JSON.stringify(cameBack)).toThrow(CacheError);
     }
   });
 

@@ -250,7 +250,7 @@ export async function readStoredItem(item: { id: string; blob: string; dek_wrapp
 export async function buildIndex(cache: VaultCache, account: UnlockedAccount): Promise<VaultIndex> {
   const notes: NoteRecord[] = [];
   let unreadable = 0;
-  // Section 9: the marks the state keeps for an item, from the day this machine met a refused, a replayed or a concurrent version of it, or the note came back after a delete.
+  // Section 9: the marks the state keeps for an item, from the day this machine met a refused, a replayed or a concurrent version of it, the note came back after a delete, an edit became a conflict copy, or a replace could not be sent.
   const remembered = cache.state().marks;
   const record = (item: VaultItem, note: Note, extra: readonly Mark[] = []): NoteRecord => ({ ...note, marks: [...note.marks, ...(remembered[item.id] ?? []), ...extra], id: item.id, revision: item.revision, seq: item.seq, updatedAt: item.updated_at, duplicate: false, refused: false, links: [] });
   for (const id of cache.acceptedIds()) {

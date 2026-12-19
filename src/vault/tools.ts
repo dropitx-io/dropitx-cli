@@ -19,7 +19,7 @@ import { z } from "zod";
 import { type UnlockedAccount } from "../account-key.js";
 import { utf8Encode } from "../crypto/index.js";
 import { VaultCache } from "./cache.js";
-import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, PROPERTY_KEY_MAX_CODE_POINTS, serializeNote, tagFilterProblem, titleProblem } from "./format.js";
+import { isDxKey, isTag, MARKS, normalizeTags, notePathProblem, propertiesYamlBytes, PROPERTY_KEY_MAX_CODE_POINTS, serializeNote, tagFilterProblem, titleProblem } from "./format.js";
 import { type NoteRecord, type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, VaultChoiceError, findVaultId, openVault, planSave } from "./service.js";
@@ -215,9 +215,7 @@ ${helpers.notice}
         Dict with path, title, tags, properties, body, content (the stored text: the
         front matter and the body), revision, updated_at, conflict_copy_of (the item id
         this note is a conflict copy of, by its dx-conflict-copy-of key, or null) and
-        marks (what marks the note, in the names of the format: no-front-matter,
-        front-matter-unreadable, path-invalid, path-rule7, duplicate-path,
-        meta-path-mismatch, save-count-invalid, refused-version, kept-not-pushed), and
+        marks (what marks the note, in the names of the format: ${MARKS.join(", ")}), and
         pushed_back (the versions this call pushed back over a refused one on the
         server: a list of {id, path, revision}, empty when there was none). Pass
         revision to vault_write as expected_revision, so a write that would overwrite a

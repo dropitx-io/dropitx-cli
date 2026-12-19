@@ -260,6 +260,21 @@ describe("restore", () => {
     }
   });
 
+  it("a tombstone the server reports without a revision: nothing is sent, the entry stays, and the note is marked", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed();
+      // An answer outside the contract, as the cache would hold it: the tombstone at revision 0.
+      cache.saveItem({ id, revision: 0, seq: 3, deleted: true, enc_version: 1, size_bytes: 0, created_at: "c", updated_at: "u", dek_wrapped: null, blob: null });
+      expect(await restoreTrashed(cache, account, id, { now: () => NOW })).toEqual({ kind: "no-revision" });
+      expect(pushes()).toEqual([]);
+      // A restore from the trash is a replace too: "with 0 or no revision it sends nothing and marks the note."
+      expect(cache.state().marks).toEqual({ [id]: ["no-revision-to-replace"] });
+    } finally {
+      await stop();
+    }
+  });
+
   it("a note whose next version would be over the limit is not brought back (rule 5): nothing is sent, and it stays in the trash", async () => {
     await start();
     try {
@@ -451,6 +466,22 @@ describe("a restore from the trash (the fourth draft, section 9, Deletes)", () =
       await stop();
     }
   });
+
+  it("with an edit of the same note waiting to put it back, the edit becomes a conflict copy: the note that comes back is marked, your edit is a conflict copy", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "Gone.", 3));
+      // The user edited the deleted note on this machine; the edit waits to put it back.
+      await stageWrite(cache, account, { id, baseRevision: 2, content: note("a.md", "Gone.\nEdited here.", 4) });
+      const outcome = await restoreTrashed(cache, account, id, { now: () => NOW, wait: async () => undefined });
+      expect(outcome).toMatchObject({ kind: "back", copy: { path: COPY } });
+      // The edit is never dropped: it is a conflict copy, and the note it was an edit of says so (section 9).
+      expect(cache.state().marks).toEqual({ [id]: ["your-edit-is-a-conflict-copy"] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Gone.\n", marks: ["your-edit-is-a-conflict-copy"] });
+    } finally {
+      await stop();
+    }
+  });
 });
 
 describe("a deleted note and a refused version of it", () => {
@@ -493,6 +524,24 @@ describe("a deleted note and a refused version of it", () => {
       // The note is back on this device; the trash copy does not replace it and stays (section 9).
       expect(cache.trash(id)).not.toBeNull();
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Back elsewhere.\n");
+    } finally {
+      await stop();
+    }
+  });
+
+  it("after its trash copy is gone, a note whose last synced state is a tombstone is still never pushed over: a refused version of it is ignored and the note is marked, not kept aside", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "First."));
+      // Thirty days passed, and the trash copy is gone; the note is still one this machine synced and saw deleted.
+      cache.removeTrash(id);
+      await api.restore(VAULT_1, id, note("a.md", "Bad version.", 0), { saveCount: 0 });
+      await pullUnlocked(cache, { now: () => NOW });
+      const found = await verifyUnlocked(cache, account, { now: () => NOW });
+      expect([found.refused, found.ignored, found.aside, cache.refusedIds()]).toEqual([[id], [id], [], []]);
+      expect(cache.state().marks).toEqual({ [id]: ["refused-version-ignored"] });
+      expect((await buildIndex(cache, account)).notes).toEqual([]);
+      expect(pushes()).toEqual([]);
     } finally {
       await stop();
     }

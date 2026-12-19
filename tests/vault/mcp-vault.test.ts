@@ -11,6 +11,7 @@ import { unlockAccountKey } from "../../src/account-key.js";
 import { type UnlockedAccount } from "../../src/account-key.js";
 import { createServer } from "../../src/mcp-server.js";
 import { VaultCache } from "../../src/vault/cache.js";
+import { MARKS } from "../../src/vault/format.js";
 import { type FakeApi, itemId, PASSPHRASE, spellings, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -79,6 +80,12 @@ describe("the registry", () => {
     expect(Object.keys((tools.find((tool) => tool.name === "vault_read")!.inputSchema.properties as object)).sort()).toEqual(["path", "vault"]);
     expect(Object.keys((tools.find((tool) => tool.name === "vault_write")!.inputSchema.properties as object)).sort()).toEqual(["body", "expected_revision", "path", "properties", "tags", "title", "vault"]);
     expect(Object.keys((tools.find((tool) => tool.name === "vault_backlinks")!.inputSchema.properties as object)).sort()).toEqual(["path", "vault"]);
+  });
+
+  it("the description of vault_read names every mark its result can carry", async () => {
+    const { tools } = await client.listTools();
+    const description = tools.find((tool) => tool.name === "vault_read")!.description!;
+    for (const mark of MARKS) expect(description, mark).toContain(mark);
   });
 });
 

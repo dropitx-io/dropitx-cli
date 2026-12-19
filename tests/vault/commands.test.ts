@@ -575,6 +575,25 @@ describe("vault status", () => {
     expect((await withKey(["status"])).out).toContain("Marks: none\n");
   });
 
+  it("counts the marks of section 9, and counts as notes that met another version only the marks that say so", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.seal(VAULT_1, note("b.md", "Second."), { id: itemId(2) });
+    await vault(["pull"]);
+    // a.md is edited here, then deleted on another device: the edit brings it back, and the note is marked so.
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    api.tombstone(VAULT_1, itemId(1));
+    // b.md is edited here, and changed on another device before the push: the edit becomes a conflict copy, and the note is marked so.
+    await stageOffline(itemId(2), 1, note("b.md", "Edited here too."));
+    await api.replace(VAULT_1, itemId(2), note("b.md", "Edited elsewhere.", 2), { saveCount: 2 });
+    const pushed = await withKey(["push"]);
+    expect(pushed.code).toBe(0);
+    const { code, out } = await withKey(["status"]);
+    expect(code).toBe(0);
+    expect(out).toContain("Marks: your edit is a conflict copy: 1, edited here after it was deleted on another device: 1\n");
+    // Neither note met a version that is not the note: one was put back by an edit made here, the other is the server's text.
+    expect(out).not.toContain("met a version on the server");
+  });
+
   it("an unknown vault id leaves nothing behind: the folder this run made for its lock is removed once the lock is released", async () => {
     const unknown = itemId(99);
     const pulled = await withKey(["pull", unknown]);
@@ -684,7 +703,8 @@ describe("vault status", () => {
     expect((await withKey(["get", keptPath])).out).toMatch(/^---\npath: a \(conflict copy .+ UTC\)\.md\ndx-save-count: 1\ndx-conflict-copy-of: 10000000-0000-4000-8000-000000000001\n---\nEdited here\.\n$/);
     const status = (await withKey(["status"])).out;
     expect(status).toContain("Local changes: 0 waiting, 0 in conflict, 0 to restore, 1 kept, not pushed\n");
-    expect(status).toContain("Marks: kept on this machine, not pushed: 1\n");
+    // The note says where our edit went (section 9), and the copy is counted as the kept note it is.
+    expect(status).toContain("Marks: your edit is a conflict copy: 1, kept on this machine, not pushed: 1\n");
     api.setOverride(() => undefined);
     expect(outLines((await withKey(["push", VAULT_1])).io)).toEqual(["Nothing to push.", "Still waiting: 0."]);
     // Saving its path again gets the note to the server under that path, as a new note: the kept copy gives way to it.
@@ -696,7 +716,8 @@ describe("vault status", () => {
     expect(outLines((await withKey(["search", "saved again"])).io)).toEqual([`${keptPath}  ${keptPath.slice(0, -3)}  5: Edited here, and saved again.`]);
     const after = (await withKey(["status"])).out;
     expect(after).toContain("Local changes: 0 waiting, 0 in conflict, 0 to restore\n");
-    expect(after).toContain("Marks: none\n");
+    // The copy is a synced note now; the note it was an edit of keeps the mark of what happened to that edit.
+    expect(after).toContain("Marks: your edit is a conflict copy: 1\n");
   });
 
   it("counts the local edits that wait to put a deleted note back, among the local changes", async () => {

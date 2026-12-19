@@ -606,6 +606,8 @@ describe("the conflict path", () => {
       const next = await pushUnlocked(local, deps());
       expect(summary(next)).toEqual({ pushed: [{ id: itemId(1), revision: 9 }], copies: [], same: 0, waiting: 0, failure: undefined });
       expect(pushes()).toEqual(["2", "4", "6", "8"]);
+      // The next run settled it, and put the note back by an edit made here: the mark of the wait is gone, and the note carries the mark of that.
+      expect(local.state().marks).toEqual({ [itemId(1)]: ["edited-here-after-delete-elsewhere"] });
     } finally {
       await stop();
     }
@@ -739,6 +741,76 @@ describe("the conflict path", () => {
       const again = await pushUnlocked(local, deps());
       // The first copy is live now, so the second copy of the same note in the same second takes ` 2` after UTC.
       expect(again.conflictCopies.map((copy) => copy.path)).toEqual([`a/plan (conflict copy ${STAMP} 2).md`]);
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("the marks of section 9 that the push sets", () => {
+  it("an edit that puts a deleted note back marks it: edited here after it was deleted on another device", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      expect(local.state().marks).toEqual({});
+      api.tombstone(VAULT_1, itemId(1));
+      const result = await pushUnlocked(local, deps());
+      expect(result.restored).toEqual([{ id: itemId(1), revision: 3 }]);
+      // "It pushes its version again with the tombstone's revision ..., and it marks the note: edited here after it was deleted on another device."
+      expect(local.state().marks).toEqual({ [itemId(1)]: ["edited-here-after-delete-elsewhere"] });
+      expect((await buildIndex(local, account)).noteAt("a.md")?.marks).toEqual(["edited-here-after-delete-elsewhere"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a delete the server reports without a revision to put the note back from: nothing is sent, the entry stays, and the note is marked", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      api.tombstone(VAULT_1, itemId(1));
+      serverItem(itemId(1))!.revision = 0;
+      await pushUnlocked(local, deps());
+      expect(pushes()).toEqual([]);
+      // "A client sends one only when the revision the server reports is 1 or more; with 0 or no revision it sends nothing and marks the note."
+      expect(local.state().marks).toEqual({ [itemId(1)]: ["no-revision-to-replace"] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("when our edit becomes a conflict copy, the note is marked: your edit is a conflict copy", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      // The server holds a newer version: it keeps the item, and our edit becomes a conflict copy.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", 2), { saveCount: 2 });
+      const result = await pushUnlocked(local, deps());
+      expect(result.conflictCopies).toEqual([expect.objectContaining({ path: `a (conflict copy ${STAMP}).md`, because: "changed" })]);
+      // The note is the server's text now; it says where our edit went.
+      expect(local.state().marks).toEqual({ [itemId(1)]: ["your-edit-is-a-conflict-copy"] });
+      expect((await buildIndex(local, account)).noteAt("a.md")).toMatchObject({ body: "Edited elsewhere.\n", marks: ["your-edit-is-a-conflict-copy"] });
+      expect((await buildIndex(local, account)).noteAt(`a (conflict copy ${STAMP}).md`)).toMatchObject({ body: "Edited here.\n", marks: [] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a new note whose path a live note has becomes a conflict copy, and no note is marked: there is no note of that id on this machine", async () => {
+    await start();
+    try {
+      const local = cache();
+      await stageWrite(local, account, { id: itemId(5), baseRevision: 0, content: note("ideas/new.md", "Written offline.") }, { now: () => new Date("2026-12-17T14:00:00.000Z") });
+      await api.seal(VAULT_1, note("ideas/new.md", "Created elsewhere."), { id: itemId(6) });
+      const result = await pushUnlocked(local, deps());
+      expect(result.conflictCopies.map((copy) => copy.because)).toEqual(["path-taken"]);
+      expect(local.state().marks).toEqual({});
     } finally {
       await stop();
     }

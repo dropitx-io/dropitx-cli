@@ -40,7 +40,7 @@ import type { CliIO } from "../program.js";
 import { terminalSafe } from "../terminal.js";
 import { VaultCache } from "./cache.js";
 import { createVault, getAccount, listVaults } from "./client.js";
-import { isItemId, MARKS, MARK_TEXT, type Mark, marksText, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, tagFilterProblem, vaultNameProblem, visibleEscapes } from "./format.js";
+import { isItemId, MARKS, MARK_TEXT, type Mark, marksText, OTHER_VERSION_MARKS, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, tagFilterProblem, vaultNameProblem, visibleEscapes } from "./format.js";
 import { buildIndex, type NoteRecord, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, type OpenedVault, VaultChoiceError, VaultUsageError, findVaultId, openVault, planSave, vaultName } from "./service.js";
@@ -366,8 +366,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
             const aside = cache.refusedIds();
             const trashed = cache.trashIds().length;
             const pushingBack = held.outbox.filter((entry) => entry.answers !== undefined).map((entry) => entry.id);
-            // A version met now counts too, as one ignored for a deleted note does: its copy is in the trash.
-            const bad = new Set([...Object.keys(held.marks), ...aside, ...pushingBack, ...refusedNow]);
+            // The notes whose marks say the server held a version that is not the note. A version met now counts too, as one ignored for a deleted note does: its copy is in the trash.
+            const other = Object.entries(held.marks).filter(([, marks]) => marks.some((mark) => OTHER_VERSION_MARKS.includes(mark))).map(([id]) => id);
+            const bad = new Set([...other, ...aside, ...pushingBack, ...refusedNow]);
             return { state: held, live, deleted, trashed, cache, bad, aside, repaired };
           });
         });

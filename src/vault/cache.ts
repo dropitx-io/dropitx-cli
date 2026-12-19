@@ -112,6 +112,14 @@ export interface VaultState {
   containers: Record<string, string[]>;
   /** For each item id, the marks of section 9 that outlive a command: names from STATE_MARKS. */
   marks: Record<string, Mark[]>;
+  /**
+   * The item ids a live version arrived for while this machine held the item as a
+   * tombstone: the last synced state on this machine for it was a tombstone, so the check
+   * marks the note "back after a delete" when it takes that version (section 9). Each
+   * leaves the list when the check takes a version of it, or when a push of this machine's
+   * makes the item live. Absent when there are none, and in a state file written before this field.
+   */
+  cameBack?: string[];
 }
 
 /** The most containers the state remembers for one item (format document, section 9: at least the last 128). */
@@ -232,6 +240,19 @@ function toMarks(raw: unknown): Record<string, Mark[]> {
   return marks;
 }
 
+/** `came_back` from JSON: item ids, each once. Absent reads as none. */
+function toCameBack(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || !raw.every((id) => isText(id) && isItemId(id)) || new Set(raw).size !== raw.length) throw new Error("shape");
+  return raw as string[];
+}
+
+/** A list of item ids without `id`: none left reads as undefined. */
+export function withoutId(ids: readonly string[] | undefined, id: string): string[] | undefined {
+  const rest = ids?.filter((one) => one !== id) ?? [];
+  return rest.length === 0 ? undefined : rest;
+}
+
 /** Writes a file whole: into a temp file in the same folder, then renamed over the target. A failed write leaves the target as it was. */
 function writeFileAtomic(target: string, data: string): void {
   const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
@@ -285,7 +306,10 @@ export class VaultCache {
       const raw: unknown = JSON.parse(text);
       if (!isObject(raw) || raw.v !== 1 || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
-      return { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
+      const cameBack = toCameBack(raw.came_back);
+      const state: VaultState = { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
+      if (cameBack !== undefined) state.cameBack = cameBack;
+      return state;
     } catch {
       throw new CacheError(`The local state of this vault cannot be read: ${file}.`);
     }
@@ -302,15 +326,17 @@ export class VaultCache {
     let counts: Record<string, number>;
     let containers: Record<string, string[]>;
     let marks: Record<string, Mark[]>;
+    let cameBack: string[] | undefined;
     try {
       counts = toCounts(state.counts);
       containers = toHashes(state.containers);
       marks = toMarks(state.marks);
+      cameBack = toCameBack(state.cameBack === undefined ? undefined : [...state.cameBack]);
     } catch {
-      throw new CacheError("The counts, the containers or the marks of this vault cannot be stored.");
+      throw new CacheError("The counts, the containers, the marks or the items that came back of this vault cannot be stored.");
     }
     mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks });
+    const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks, ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }) });
     writeFileAtomic(join(this.dir, STATE_FILE), json);
   }
 

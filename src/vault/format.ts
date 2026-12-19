@@ -838,18 +838,29 @@ function editableDocument(block: string | null): ParsedDocument | null {
 /**
  * A mark: what marks a note, in the words of the format. The first seven are the problems
  * of section 8 that mark a note, with the names the format's own library gives them (a
- * title or a tag that is not valid is a problem but no mark). The last two are of
- * section 9: the server held a refused version of the note, and the note stays marked
- * after this machine's version went back over it, or while the refused one is kept aside;
- * and a conflict copy this machine keeps as a note that is not pushed.
+ * title or a tag that is not valid is a problem but no mark). The others are of section 9,
+ * in the order the section names them, and then this package's own: the server held a
+ * refused version of the note; a replace could not be sent because the server reported no
+ * revision to send it from; a refused version was ignored because the note was deleted; a
+ * later 409 body was left for the next run; the server handed a version back that this
+ * device already had; the note came back after a delete; a version made on a device that
+ * had not seen this one was kept as a conflict copy; an edit of this device became a
+ * conflict copy; the note was edited here after a delete on another device; and a conflict
+ * copy this machine keeps as a note that is not pushed.
  */
-export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "replayed-version" | "back-after-delete" | "concurrent-edit" | "left-for-next-run" | "kept-not-pushed";
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "kept-not-pushed";
 
 /** The problems that mark a note. */
 const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid"]);
 
-/** The marks of section 9 that a device keeps in its state for an item, in the order the section names them. They stay. */
-export const STATE_MARKS: readonly Mark[] = ["refused-version", "replayed-version", "back-after-delete", "concurrent-edit", "left-for-next-run"];
+/** The marks of section 9 that a device keeps in its state for an item, in the order the section names them. */
+export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere"];
+
+/** The marks of section 9 that tell of a wait: each ends when the wait ends. The other marks stay, as what happened to the note. */
+export const WAITING_MARKS: ReadonlySet<Mark> = new Set<Mark>(["left-for-next-run"]);
+
+/** The marks that say the server held a version of the note that is not the note: refused, handed back, concurrent, or changed again while it was being saved. */
+export const OTHER_VERSION_MARKS: readonly Mark[] = ["refused-version", "refused-version-ignored", "left-for-next-run", "replayed-version", "concurrent-edit"];
 
 /** The marks in the order the format names what they mean: section 8's rows, then section 9, then this package's own. */
 export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", ...STATE_MARKS, "kept-not-pushed"];
@@ -864,10 +875,14 @@ export const MARK_TEXT: Readonly<Record<Mark, string>> = {
   "meta-path-mismatch": "a path that differs from the one in its container",
   "save-count-invalid": "no valid save count",
   "refused-version": "a refused version on the server",
+  "no-revision-to-replace": "a replace not sent, the server reporting no revision to send it from",
+  "refused-version-ignored": "a refused version on the server, ignored after the delete: nothing is pushed over it",
+  "left-for-next-run": "changed again on the server while it was being saved: the next push settles it",
   "replayed-version": "a version the server handed back, one this device already had",
   "back-after-delete": "back after a delete",
   "concurrent-edit": "a version made on a device that had not seen this one, kept as a conflict copy",
-  "left-for-next-run": "changed again on the server while it was being saved: the next push settles it",
+  "your-edit-is-a-conflict-copy": "your edit is a conflict copy",
+  "edited-here-after-delete-elsewhere": "edited here after it was deleted on another device",
   "kept-not-pushed": "kept on this machine, not pushed",
 };
 

@@ -31,13 +31,19 @@
  * text becomes a conflict copy. No line merge is made: a save count cannot prove which text
  * a save started from, since a version of another lineage can carry a higher count. A merge
  * is not safe until the format can prove it.
+ *
+ * Marks (section 9): the state keeps for each item what happened to its note, and a read
+ * shows them with it. Most stay, as what happened: a refused version was met, the note came
+ * back after a delete, an edit became a conflict copy. Those that tell of a wait end with
+ * the wait (WAITING_MARKS): a 409 body left for the next run is marked until that run
+ * settles the entry.
  */
 import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
-import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type VaultState, withContainer } from "./cache.js";
+import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type VaultState, withContainer, withoutId } from "./cache.js";
 import { KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
-import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, conflictCopy, nextFreePath, containerBytes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
+import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, WAITING_MARKS, conflictCopy, nextFreePath, containerBytes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
 import { buildIndex, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 
@@ -155,12 +161,28 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
 function applyChange(cache: VaultCache, change: VaultChange, result: PullResult): void {
   const cached = cache.item(change.id);
   if (cached !== null && cachedSeq(cached) >= change.seq) return;
-  cache.saveItem(change);
+  holdItem(cache, change);
   if (change.deleted) {
     onTombstone(cache, change.id, change.updated_at);
     if (cached?.kind === "live") result.deleted += 1;
   } else if (cached === null) result.added += 1;
   else result.changed += 1;
+}
+
+/**
+ * Stores a change as the server answered it. A live version that arrives over a tombstone
+ * is remembered in the state: the last synced state on this machine for the item was a
+ * tombstone, and the check marks the note "back after a delete" when it takes that version
+ * (section 9, "Versions that did not see each other"). The list is saved first, so a run
+ * that stops midway leaves the fact or nothing, never the one without the other.
+ */
+function holdItem(cache: VaultCache, change: VaultChange): void {
+  const held = cache.item(change.id);
+  if (held?.kind === "deleted" && !change.deleted) {
+    const state = cache.state();
+    if (state.cameBack?.includes(change.id) !== true) cache.saveState({ ...state, cameBack: [...(state.cameBack ?? []), change.id] });
+  }
+  cache.saveItem(change);
 }
 
 /** How long the trash keeps the last version of a deleted note. */
@@ -428,7 +450,9 @@ const STATE_SAVE_EVERY = 100;
  *    reason to refuse.
  * 2. A container this machine already synced, back at another revision, is a replay (`replay`).
  * 3. A valid version in a container not in the list, with a count over the highest seen for
- *    the id, or for an id never seen, is newer: it is accepted and becomes the note.
+ *    the id, or for an id never seen, is newer: it is accepted and becomes the note. When
+ *    the last synced state on this device was a tombstone, the note is marked: back after
+ *    a delete.
  * 4. A valid version in a container not in the list, with a count lower than the highest or
  *    equal to it in another container, is a concurrent edit (`concurrent`).
  *
@@ -452,7 +476,14 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     }
   }
   // An item handed back at a revision this machine already synced is not a change.
-  if (accepted !== null && accepted.revision === item.revision) return { kind: "nothing" };
+  if (accepted !== null && accepted.revision === item.revision) {
+    // A run that took the version and stopped before it saved the state: the note's mark is set now.
+    if (state.cameBack?.includes(id) === true) {
+      noteCameBack(state, id);
+      cache.saveState(state);
+    }
+    return { kind: "nothing" };
+  }
   if (accepted === null && cache.refused(id)?.blob === item.blob) return { kind: "aside" };
   const hash = containerSha256(item);
   const note = hash === null ? null : await readStoredItem(item, account);
@@ -471,6 +502,8 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     // Rule 2 of Conflicts holds on this road too: when the version has the text the waiting edit started from, the edit is pushed over it, and the version does not take the note.
     const settled = await overBase(cache, account, id, item, note, hash, now, pass);
     if (settled !== null) return settled;
+    // "When the last synced state on this device was a tombstone, this is how the note comes back, the note is then marked: back after a delete" (section 9). Asked before the count of this version is counted as seen: after that, nothing tells a note that comes back from one seen for the first time.
+    if (afterDelete(cache, state, id, accepted)) noteCameBack(state, id);
     cache.saveAccepted(item);
     cache.removeRefused(id);
     // An entry that waited to push this machine's version back is no longer the check's: the server's version is good now.
@@ -493,7 +526,9 @@ function waitingEdit(outbox: readonly PendingChange[], id: string): PendingChang
  * goes back over the refused one, once per refused container: the entry is staged and saved
  * before this returns. A refused container this machine answered already gets nothing. An
  * item whose last synced state is a tombstone is never pushed over: the refused version is
- * ignored and the trash copy stays. With neither, the refused version is kept aside.
+ * ignored, the trash copy stays, and the note is marked. A replace goes out only from a
+ * revision of 1 or more: with less, nothing is sent and the note is marked. With neither
+ * a version of this machine's nor a tombstone, the refused version is kept aside.
  */
 async function refuse(cache: VaultCache, account: UnlockedAccount, id: string, item: VaultItem, hash: string | null, now: () => Date, pass: Pass): Promise<Verdict> {
   const { state } = pass;
@@ -502,13 +537,21 @@ async function refuse(cache: VaultCache, account: UnlockedAccount, id: string, i
   const own = accepted !== null || waiting !== undefined;
   if (own && hash !== null && (state.containers[id] ?? []).includes(hash)) return { kind: "unanswered", refused: true };
   if (!own) {
-    // An item whose last synced state is a tombstone is never pushed over by this rule: the trash copy stays.
-    if (cache.trash(id) !== null) return { kind: "ignored" };
+    // An item whose last synced state is a tombstone is never pushed over by this rule: the refused version is ignored, the trash copy stays, and the note is marked (section 9).
+    if (afterDelete(cache, state, id, accepted)) {
+      state.marks = marksWith(state.marks, id, "refused-version-ignored");
+      cache.saveState(state);
+      return { kind: "ignored" };
+    }
     cache.saveRefused(item);
     return { kind: "aside" };
   }
-  // A push-back is a replace: it goes out only from a revision of 1 or more.
-  if (hash === null || item.revision < 1) return { kind: "unanswered", refused: true };
+  // A push-back is a replace: it goes out only from a revision of 1 or more. "With 0 or no revision it sends nothing and marks the note."
+  if (hash === null || item.revision < 1) {
+    state.marks = marksWith(state.marks, id, "no-revision-to-replace");
+    cache.saveState(state);
+    return { kind: "unanswered", refused: true };
+  }
   // This machine's version is the note it holds, or an edit of it that continues it, keeping it as the base. An edit that waits in conflict with the note did not start from it: sent back over the refused one it would write over the note, and its lines would be gone. It becomes a conflict copy, as it was going to, and the note goes back.
   let edit = waiting;
   if (accepted !== null && waiting?.state === "conflict" && waiting.base_blob !== accepted.blob) {
@@ -516,6 +559,8 @@ async function refuse(cache: VaultCache, account: UnlockedAccount, id: string, i
     pass.filed(staged.path);
     state.outbox = withEntry(withoutEntry(state.outbox, id), staged.entry);
     edit = undefined;
+    // The edit became a conflict copy: the note says so (section 9).
+    state.marks = marksWith(state.marks, id, "your-edit-is-a-conflict-copy");
   }
   const ours = edit === undefined ? await readStoredItem(accepted as VaultItem, account) : await openEntry(edit, account);
   if (ours === null) return { kind: "unanswered", refused: true };
@@ -594,9 +639,10 @@ function conflictUndone(entry: PendingChange, accepted: VaultItem | null, trashe
  * seen for the id, or equal to it in another container. It is never refused and never
  * dropped, and it never replaces a text this device holds.
  *
- * - After a delete it brings the note back: it is the note, and the device counts on from
- *   its count. The trash copy stays. An edit of ours that waited to put the note back
- *   becomes a conflict copy, as any conflict does.
+ * - After a delete it brings the note back: it is the note, the device counts on from
+ *   its count, and the note is marked: back after a delete. The trash copy stays. An
+ *   edit of ours that waited to put the note back becomes a conflict copy, as any
+ *   conflict does.
  * - On a note this device holds, its own text stays, whether that is an edit of ours that
  *   is not pushed or the last version this device synced. With the same text, the version
  *   is this device's own: nothing is saved, no copy and no new mark, and only the
@@ -619,9 +665,9 @@ async function concurrent(cache: VaultCache, account: UnlockedAccount, id: strin
     state.containers = { ...state.containers, [id]: withContainer(state.containers[id], hash) };
   };
   if (accepted === null) {
-    // After a delete the device counts on from the version's count (section 9, "After a delete, the note can come back").
+    // After a delete the device counts on from the version's count (section 9, "After a delete, the note can come back"), and the note is marked: back after a delete. That the count is not over the highest seen says a version of the item was synced here before, and none is held now: the last synced state was a tombstone.
     takeAsTheNote(note.saveCount as number);
-    state.marks = { ...state.marks, [id]: withMark(state.marks[id], "back-after-delete") };
+    noteCameBack(state, id);
     if (waiting !== undefined) {
       const { base_blob: _blob, base_dek_wrapped: _dek, ...edit } = waiting;
       state.outbox = withEntry(state.outbox, { ...edit, state: "conflict", base_revision: item.revision });
@@ -668,8 +714,11 @@ async function concurrent(cache: VaultCache, account: UnlockedAccount, id: strin
     cache.saveState(state);
     return { kind: "unanswered", refused: false, copy };
   };
-  // A push-back is a replace: it goes out only from a revision of 1 or more.
-  if (item.revision < 1) return nothingToSend();
+  // A push-back is a replace: it goes out only from a revision of 1 or more. "With 0 or no revision it sends nothing and marks the note."
+  if (item.revision < 1) {
+    state.marks = marksWith(state.marks, id, "no-revision-to-replace");
+    return nothingToSend();
+  }
   const answers = [...new Set([...(existing?.answers ?? []), hash])];
   const entry = await stageAnswer(cache, account, id, item.revision, answers, ours.content, now, state, note.saveCount as number);
   if (entry === null) return nothingToSend();
@@ -757,6 +806,42 @@ function withoutAnswers(entry: PendingChange): PendingChange {
 /** A list of marks with `mark` in it, once. */
 function withMark(marks: readonly Mark[] | undefined, mark: Mark): Mark[] {
   return marks?.includes(mark) === true ? [...marks] : [...(marks ?? []), mark];
+}
+
+/** The marks of every item with those of `id` holding each of `marks`, once. */
+function marksWith(all: Record<string, Mark[]>, id: string, ...marks: Mark[]): Record<string, Mark[]> {
+  return { ...all, [id]: marks.reduce((list, mark) => withMark(list, mark), all[id]) };
+}
+
+/** The marks of every item without those of `id` that told of a wait: the wait is over. An item left with no mark has no key. */
+function marksSettled(all: Record<string, Mark[]>, id: string): Record<string, Mark[]> {
+  const marks = all[id];
+  if (marks === undefined || !marks.some((mark) => WAITING_MARKS.has(mark))) return all;
+  const rest = marks.filter((mark) => !WAITING_MARKS.has(mark));
+  const next = { ...all };
+  if (rest.length === 0) delete next[id];
+  else next[id] = rest;
+  return next;
+}
+
+/**
+ * Whether the last synced state of an item on this device was a tombstone, now that a
+ * live version of it is here: the state remembers that the version arrived over the
+ * tombstone, or the device synced a version of the item before and holds none now, or it
+ * keeps the delete's trash copy.
+ */
+function afterDelete(cache: VaultCache, state: VaultState, id: string, accepted: VaultItem | null): boolean {
+  return state.cameBack?.includes(id) === true || (accepted === null && (state.counts[id] !== undefined || cache.trash(id) !== null));
+}
+
+/**
+ * The note comes back after a delete (section 9, "Versions that did not see each other"):
+ * it is marked so, and the item leaves the list of those that came back. The state is the
+ * caller's to save.
+ */
+function noteCameBack(state: VaultState, id: string): void {
+  state.cameBack = withoutId(state.cameBack, id);
+  state.marks = marksWith(state.marks, id, "back-after-delete");
 }
 
 /**
@@ -951,7 +1036,8 @@ function recordTaken(cache: VaultCache, entry: PendingChange, meta: VaultItemMet
   if (entry.save_count !== null && entry.save_count > (counts[entry.id] ?? 0)) counts[entry.id] = entry.save_count;
   // The refused containers the entry answered come first: this machine met them before it pushed the answer.
   const containers = { ...state.containers, [entry.id]: withContainer(state.containers[entry.id], ...(entry.answers ?? []), containerSha256(entry) ?? "") };
-  const next = { ...state, counts, containers, outbox: withoutEntry(state.outbox, entry.id) };
+  // A mark that told of a wait for the entry is gone with the wait. So is the memory of a version that came back over a tombstone: the item is live by this machine's own push now.
+  const next: VaultState = { ...state, counts, containers, outbox: withoutEntry(state.outbox, entry.id), marks: marksSettled(state.marks, entry.id), cameBack: withoutId(state.cameBack, entry.id) };
   cache.saveState(next);
   return next;
 }
@@ -1079,7 +1165,9 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       // one), as long as the item has a request left in this run (rule 19).
       while (entry.state !== "conflict") {
         if (entry.state === "restore" && entry.base_revision < 1) {
-          // The server restores an item only from a revision of 1 or more.
+          // The server restores an item only from a revision of 1 or more: nothing is sent, and the note is marked (section 9).
+          state = { ...state, outbox: withEntry(state.outbox, entry), marks: marksWith(state.marks, entry.id, "no-revision-to-replace") };
+          cache.saveState(state);
           failure = `The server says the note was deleted but gives no revision to put it back from. Nothing was sent. ${KEPT_NOTE_SENTENCE}`;
           break settle;
         }
@@ -1126,7 +1214,12 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           state = recordTaken(cache, entry, answered.meta);
           result.pushed.push({ id: entry.id, revision: answered.meta.revision });
           if (entry.is_copy === true) result.pushedCopies.push(entry.id);
-          if (restoring) result.restored.push({ id: entry.id, revision: answered.meta.revision, ...(movedPaths.has(entry.id) ? { path: movedPaths.get(entry.id) } : {}) });
+          if (restoring) {
+            // The edit was made here after the note was deleted on another device, and it puts the note back: the note is marked so (section 9).
+            state = { ...state, marks: marksWith(state.marks, entry.id, "edited-here-after-delete-elsewhere") };
+            cache.saveState(state);
+            result.restored.push({ id: entry.id, revision: answered.meta.revision, ...(movedPaths.has(entry.id) ? { path: movedPaths.get(entry.id) } : {}) });
+          }
           if (entry.answers !== undefined) {
             const copy = copies.get(entry.id);
             result.repaired.push({ id: entry.id, path: paths.get(entry.id) ?? null, revision: answered.meta.revision, ...(copy === undefined ? {} : { copy: { id: copy.id, path: copy.path } }), ...(copy === undefined && overs.has(entry.id) ? { over: "concurrent" as const } : {}) });
@@ -1140,7 +1233,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         // decides what the entry becomes: a tombstone sends the text again on that revision, a
         // refused live version gets this machine's version back over it, anything else is a conflict.
         if (answered.current) {
-          cache.saveItem(answered.current);
+          holdItem(cache, answered.current);
           if (answered.current.deleted) onTombstone(cache, entry.id, answered.current.updated_at);
           else {
             // One item, checked on the state as it is on disk now; an accepted version's count is saved with it.
@@ -1212,7 +1305,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       // The other version: the item under this id, or, for a new note, the live note that has its path.
       const server = live.byId.get(entry.id) ?? live.noteAt(local.path) ?? null;
       if (server !== null && sameNoteText(server.content, local.content)) {
-        state = { ...state, outbox: withoutEntry(state.outbox, entry.id) };
+        state = { ...state, outbox: withoutEntry(state.outbox, entry.id), marks: marksSettled(state.marks, entry.id) };
         cache.saveState(state);
         result.sameText += 1;
         break;
@@ -1232,7 +1325,9 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       const { entry: copyEntry, path: copyPath, content: copyContent, size, kept: tooLarge } = await stageCopy(account, local, entry.id, now, isTaken);
       const copy = { path: copyPath, content: copyContent };
       // The entry becomes the copy before the copy is sent: if that fails, the next push sends this copy, not a new one.
-      state = { ...state, outbox: withEntry(withoutEntry(state.outbox, entry.id), copyEntry) };
+      // When the entry was an edit of a note this machine synced, that note says where the edit went: "When the edit becomes a conflict copy, the note is marked: your edit is a conflict copy" (section 9). A new note has no note of its id here to carry a mark.
+      const marks = entry.is_copy !== true && entry.base_revision > 0 ? marksWith(marksSettled(state.marks, entry.id), entry.id, "your-edit-is-a-conflict-copy") : marksSettled(state.marks, entry.id);
+      state = { ...state, outbox: withEntry(withoutEntry(state.outbox, entry.id), copyEntry), marks };
       cache.saveState(state);
       if (tooLarge) {
         result.kept.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
@@ -1335,7 +1430,11 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   const held = cache.item(id);
   // No item record and a trash copy: the server said it holds no row for the id (404 item_not_found), so the note comes back as a new item.
   const asCreate = held === null;
-  if (held?.kind === "deleted" && held.revision < 1) return { kind: "no-revision" };
+  if (held?.kind === "deleted" && held.revision < 1) {
+    // A restore from the trash is a replace: it is sent only from a revision of 1 or more. "With 0 or no revision it sends nothing and marks the note."
+    cache.saveState({ ...cache.state(), marks: marksWith(cache.state().marks, id, "no-revision-to-replace") });
+    return { kind: "no-revision" };
+  }
   const note = await readStoredItem(trashed.item, account);
   if (note === null) return { kind: "failed", message: `The trashed copy of the note cannot be opened, so it was not brought back. ${STAYS_IN_TRASH}` };
   if (held !== null && held.kind === "live") {
@@ -1355,7 +1454,9 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   let copy: { id: string; path: string } | undefined;
   if (waiting !== undefined) {
     const staged = await stageCopy(account, await openEntry(waiting, account), id, now, (other: string) => live.hasPath(other));
-    cache.saveState({ ...cache.state(), outbox: withEntry(withoutEntry(cache.state().outbox, id), staged.entry) });
+    // The edit became a conflict copy: the note that comes back says so (section 9).
+    const state = cache.state();
+    cache.saveState({ ...state, outbox: withEntry(withoutEntry(state.outbox, id), staged.entry), marks: marksWith(marksSettled(state.marks, id), id, "your-edit-is-a-conflict-copy") });
     copy = { id: staged.entry.id, path: staged.path };
   }
   const count = (cache.state().counts[id] ?? 0) + 1;
@@ -1377,7 +1478,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   }
   if (sent.outcome === "conflict") {
     // The item is not at its tombstone's revision any more: the cache holds what it is now.
-    if (sent.current) cache.saveItem(sent.current);
+    if (sent.current) holdItem(cache, sent.current);
     return { kind: "changed", revision: sent.current?.revision ?? null };
   }
   if (sent.outcome === "stopped") {

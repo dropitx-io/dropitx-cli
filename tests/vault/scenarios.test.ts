@@ -95,6 +95,24 @@ describe("one device deletes while the other edits", () => {
     expect(holds(lines(back!.body), edit.lines)).toBe(true);
     await world.converge([pair.a, pair.b], "at the end");
   });
+
+  it.each(ORDERS)("%s deletes and %s edits: the edit puts the note back and marks it on the device that made it, and the device that deleted sees the note come back, marked", async (deleter, editor) => {
+    const id = await world.seed("a.md", OLD);
+    const pair = await two();
+    const d = one(pair, deleter);
+    const e = one(pair, editor);
+    world.delete(id);
+    await world.step(`${deleter} sees the delete`, () => d.sync());
+    await world.step(`${editor} edits, away`, () => e.edit("a.md", `${OLD}\nfourth line, by ${editor}`));
+    expect(e.cache.state().marks[id]).toBeUndefined();
+    await world.step(`${editor} comes back`, () => e.sync());
+    // The edit was made here after the delete, and it put the note back: the note is marked so (section 9), and only then.
+    expect(e.cache.state().marks[id]).toEqual(["edited-here-after-delete-elsewhere"]);
+    expect(d.cache.state().marks[id]).toBeUndefined();
+    await world.step(`${deleter} comes back`, () => d.sync());
+    // The device that deleted held the note and saw the tombstone: for it the note comes back after a delete.
+    expect(d.cache.state().marks[id]).toEqual(["back-after-delete"]);
+  });
 });
 
 describe("a note with an edit waiting meets a concurrent version of a lower count", () => {
@@ -303,6 +321,19 @@ describe("a refused container after a delete", () => {
     expect(a.cache.trash(id)).toEqual(trashed);
     expect((await a.notes()).filter((entry) => entry.path === "a.md")).toEqual([]);
     expect(puts()).toHaveLength(sent);
+  });
+
+  it("the note is marked: a refused version of it is ignored after the delete, and nothing is pushed over it", async () => {
+    const id = await world.seed("a.md", OLD);
+    const a = await world.device("a");
+    await world.step("a syncs", () => a.sync());
+    world.delete(id);
+    await world.step("a sees the delete", () => a.sync());
+    await api.restore(VAULT_1, id, note("a.md", "No count.", null), { saveCount: null });
+    await world.step("the server holds a version without a save count; a syncs", () => a.sync());
+    // "This rule never pushes for an id whose last synced state on this device is a tombstone: a refused version of it is ignored, the trash copy stays in the trash, and the note is marked."
+    expect(a.cache.state().marks).toEqual({ [id]: ["refused-version-ignored"] });
+    expect(a.cache.trash(id)).not.toBeNull();
   });
 });
 

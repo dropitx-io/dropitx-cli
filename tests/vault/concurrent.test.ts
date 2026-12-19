@@ -72,22 +72,22 @@ const state = (cache: VaultCache): Pick<VaultState, "counts" | "containers" | "m
 
 const NOTHING: VerifyResult = { refused: [], aside: [], staged: [], unanswered: [], ignored: [] };
 
+/** Item 1 accepted here as "Second." with count 2 at revision 2, pushed by this machine. */
+async function holdingSecond(): Promise<VaultCache> {
+  await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+  const { cache } = await opened();
+  await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Second.", 2) });
+  await pushUnlocked(cache, deps());
+  expect(state(cache).counts).toEqual({ [itemId(1)]: 2 });
+  return cache;
+}
+
 describe("a concurrent edit on a note this device holds", () => {
   /** The three versions the third draft refused for their count: valid, in a container this device never synced, with a count lower than the highest, or equal to it in another container. */
   const rows: [string, string, number][] = [
     ["a lower count", "An old version.", 1],
     ["the same count with another text", "Another text.", 2],
   ];
-
-  /** Item 1 accepted here as "Second." with count 2 at revision 2, pushed by this machine. */
-  async function holdingSecond(): Promise<VaultCache> {
-    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
-    const { cache } = await opened();
-    await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Second.", 2) });
-    await pushUnlocked(cache, deps());
-    expect(state(cache).counts).toEqual({ [itemId(1)]: 2 });
-    return cache;
-  }
 
   it.each(rows)("%s: a concurrent edit is never refused: our text stays, it is saved once more and pushed on the server's revision, and the other text becomes a conflict copy", async (_name, body, otherCount) => {
     await start();
@@ -429,6 +429,110 @@ describe("a concurrent edit after a delete", () => {
   });
 });
 
+describe("the marks of a note that comes back after a delete (section 9)", () => {
+  it("on a device that held the note and saw the tombstone, a newer version brings it back: the note is marked back after a delete", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "Base.", 1), { id: itemId(1) });
+      const { cache } = await opened();
+      api.tombstone(VAULT_1, itemId(1));
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(cache.trash(itemId(1))).not.toBeNull();
+      // Another device brings the note back with a count over any this device has seen: a newer version.
+      await api.restore(VAULT_1, itemId(1), note("a.md", "Their edit.", 5), { saveCount: 5 });
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(await verifyUnlocked(cache, account, { now: () => NOW })).toEqual(NOTHING);
+      // "When the last synced state on this device was a tombstone, this is how the note comes back, the note is then marked: back after a delete."
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Their edit.\n", marks: ["back-after-delete"] });
+      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 5 }, marks: { [itemId(1)]: ["back-after-delete"] }, outbox: [] });
+      expect(pushes()).toEqual([]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("on a device that never held the note and saw only its tombstone: the note is marked the same", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "Base.", 1), { id: itemId(1) });
+      api.tombstone(VAULT_1, itemId(1));
+      const { cache } = await opened();
+      expect(cache.trash(itemId(1))).toBeNull();
+      expect(cache.item(itemId(1))).toMatchObject({ kind: "deleted" });
+      // "... or it never held that text": the mark does not depend on a trash copy.
+      await api.restore(VAULT_1, itemId(1), note("a.md", "Their edit.", 2), { saveCount: 2 });
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(await verifyUnlocked(cache, account, { now: () => NOW })).toEqual(NOTHING);
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Their edit.\n", marks: ["back-after-delete"] });
+      expect(cache.trash(itemId(1))).toBeNull();
+    } finally {
+      await stop();
+    }
+  });
+
+  it("on a device that never saw the tombstone, the restored version is a newer version like any other: the note is not marked", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "Base.", 1), { id: itemId(1) });
+      const { cache } = await opened();
+      // Deleted and brought back while this device was away: a pull shows an item once, at its latest revision.
+      api.tombstone(VAULT_1, itemId(1));
+      await api.restore(VAULT_1, itemId(1), note("a.md", "Their edit.", 2), { saveCount: 2 });
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(await verifyUnlocked(cache, account, { now: () => NOW })).toEqual(NOTHING);
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Their edit.\n", marks: [] });
+      expect(cache.state().marks).toEqual({});
+    } finally {
+      await stop();
+    }
+  });
+
+  it("with an edit of ours made after the delete, and a newer version that brings the note back: the note comes back marked, the edit becomes a conflict copy, and the note says so", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "Base.", 1), { id: itemId(1) });
+      const { cache } = await opened();
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.", 2) });
+      api.tombstone(VAULT_1, itemId(1));
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore" })]);
+      // Another device brings the note back with a count over any this device has seen.
+      await api.restore(VAULT_1, itemId(1), note("a.md", "Their edit.", 5), { saveCount: 5 });
+      const pushed = await pushUnlocked(cache, deps());
+      // The three rules of Conflicts hold for the edit, whatever the count: the version from the server keeps the note, and the edit is a conflict copy.
+      expect(pushed.conflictCopies).toEqual([expect.objectContaining({ path: COPY, because: "changed" })]);
+      expect(pushed.restored).toEqual([]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Their edit.", 5));
+      // "The note is marked: back after a delete", and: "When the edit becomes a conflict copy, the note is marked: your edit is a conflict copy."
+      expect(cache.state().marks).toEqual({ [itemId(1)]: ["back-after-delete", "your-edit-is-a-conflict-copy"] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Their edit.\n", marks: ["back-after-delete", "your-edit-is-a-conflict-copy"] });
+      expect((await buildIndex(cache, account)).noteAt(COPY)).toMatchObject({ body: "Edited here.\n", conflictCopyOf: itemId(1) });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a concurrent edit that brings the note back, met at a revision of 0: nothing can be sent over it, and the note is marked", async () => {
+    await start();
+    try {
+      const cache = await holdingSecond();
+      await api.replace(VAULT_1, itemId(1), note("a.md", "An old version.", 1), { saveCount: 1 });
+      // An answer outside the contract: the item at revision 0.
+      serverItem(itemId(1)).revision = 0;
+      await pullUnlocked(cache, { now: () => NOW });
+      const found = await verifyUnlocked(cache, account, { now: () => NOW });
+      // The other text is kept as a copy, but a replace goes out only from a revision of 1 or more: nothing is sent for the note.
+      expect(found).toEqual({ ...NOTHING, unanswered: [itemId(1)] });
+      expect(cache.state().outbox.map((entry) => [entry.is_copy === true, entry.state])).toEqual([[true, "pending"]]);
+      expect(pushes()).toHaveLength(1);
+      // "With 0 or no revision it sends nothing and marks the note."
+      expect(cache.state().marks).toEqual({ [itemId(1)]: ["concurrent-edit", "no-revision-to-replace"] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toEqual(["concurrent-edit", "no-revision-to-replace"]);
+    } finally {
+      await stop();
+    }
+  });
+});
 
 /**
  * Two counterexamples the property test found (tests/vault/property.test.ts, run on 240
