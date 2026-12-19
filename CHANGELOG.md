@@ -15,8 +15,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `dropitx vault list|create|pull|push|status|put|get|search|backlinks|trash|restore`. `put`
   saves a note from a file (or stdin) and `get` prints it as it is stored; `search` finds
   text in the title, the path, the tags and the body; `backlinks` lists the notes that link
-  to one; `trash` lists the deleted notes, whose last version is kept for 30 days; `restore
-  <vault> <id>` brings one of them back as a new version of the same note. `<vault>` is a
+  to one; `trash` lists the copies in the trash (the last version of a deleted note, and
+  the text a note had before another device changed it), each kept for 30 days from the
+  day it came, at most 1,000 copies and 1 GiB in a vault; `restore
+  <vault> <id>` brings a copy back: a deleted note as a new version of the same note, any
+  other copy as a conflict copy. `<vault>` is a
   vault's id or its exact name, and is left out when the account has one.
 - `vault pull`, `vault status` and `vault trash` never ask for the passphrase: a `<vault>`
   named by its name needs the passphrase given with `--key-stdin` or `DROPITX_PASSPHRASE`,
@@ -31,7 +34,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the text a save started from, and merged with it, every line it never saw would be lost.
   When the two texts are the same, nothing is copied. A save that replaces a write still
   waiting continues that edit: it is a conflict when the note moved on since, so it never
-  writes over a change that edit never saw.
+  writes over a change that edit never saw. When a newer version from another device takes
+  the note, the text this machine had goes to the trash for 30 days and the note is marked.
+  When the trash is full, that change is not taken: the note keeps its text and is marked,
+  and `vault pull` and `vault push` exit 1 and name the notes that are behind.
 - An edit of a note that was deleted on another device puts the note back under its own id,
   instead of becoming a conflict copy. When another live note on this machine has the
   edit's path, the note comes back at the next free path (` 2`, ` 3` before `.md`) with a
@@ -39,7 +45,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sealed.
 - The save count, and what a version from the server is (format document, section 9,
   "Versions that did not see each other"). Every version carries `dx-save-count`, one over
-  the highest count the machine has seen for the note. What the server answers is opened
+  the highest of any count the machine has seen for the note, the count of a version it
+  holds and has not pushed, and the count of the version from the server that made the
+  save. What the server answers is opened
   and checked before it is shown or searched, and the count is no reason to refuse it. A
   version is refused when it does not open, its meta is not a note's, its text cannot be
   read as a note, or its count is missing or has another form. With a version of its own
@@ -55,15 +63,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   edit, since each device counts what it has seen: it is never refused and never dropped.
   After a delete it brings the note back. On a note this machine holds, its own text stays
   (saved once more and pushed on the revision the server reports) and the other text
-  becomes a conflict copy; with an edit of its own waiting, the conflict rule decides. On
+  becomes a conflict copy, with an edit of its own waiting too. When the version from the
+  server has the text a waiting edit started from, nothing changed for the edit: it is
+  saved once more and pushed over that version, and no copy is made. On
   a live note the highest count this machine has seen never goes down: it stays the higher
   of that one and the concurrent version's count. The
   state keeps the SHA-256 of the last 128 containers of each item (when the list is full,
-  the oldest goes) and the marks of section 9: `refused-version`, `replayed-version`,
-  `back-after-delete` and `concurrent-edit`. The check saves its state once per 100
+  the oldest goes) and the marks of section 9: `refused-version`,
+  `no-revision-to-replace`, `refused-version-ignored`, `left-for-next-run`,
+  `replayed-version`, `earlier-text-in-trash`, `trash-full`, `back-after-delete`,
+  `concurrent-edit`, `your-edit-is-a-conflict-copy` and
+  `edited-here-after-delete-elsewhere`; the two that tell of a wait end with it. A client
+  sends at most three requests to push one item in one sync run. A replace the server
+  answers 404 `item_not_found` is sent as a create by the next run. The check saves its state once per 100
   accepted versions and once at the end of a pass, so a first pull of a large vault is not
   held back by it; a run that stops between two saves loses nothing.
-- The item format follows the web app's format document at commit `dbe1e3b`, with the web
+- The item format follows the web app's format document `docs/vault-item-format.md` (web
+  main `0c4f041`), with the web
   app's own format library and test vectors of `b7c41de`, which are the same files there.
   The web app's
   own format library is copied as is into `src/vault/web/` and finds the links, the body
@@ -81,9 +97,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   call pushed back over a refused one on the server, each with the conflict copy made of
   the server's text (`copy: {id, path}`) when that version was a concurrent edit, so a
   change to the vault is never only on the terminal.
-- Marks. A note that breaks a rule of the format, a note that met a refused, a replayed or
-  a concurrent version on the server or came back after a delete (`refused-version`,
-  `replayed-version`, `back-after-delete`, `concurrent-edit`), and a conflict copy kept on
+- Marks. A note that breaks a rule of the format; a note that met a refused, a replayed or
+  a concurrent version on the server, came back after a delete, was edited here after a
+  delete on another device, has an earlier text in the trash, or whose edit became a
+  conflict copy (`refused-version`, `replayed-version`, `back-after-delete`,
+  `concurrent-edit`, `edited-here-after-delete-elsewhere`, `earlier-text-in-trash`,
+  `your-edit-is-a-conflict-copy`, with the marks of a replace not sent, of a refused
+  version ignored after a delete, of a 409 body left for the next run and of a full
+  trash); and a conflict copy kept on
   this machine are marked, in the names of the format.
   `vault search` shows a marked note's marks in words on its first line and `vault status`
   counts each one. A note is a conflict copy by `dx-conflict-copy-of` alone, never by its
@@ -98,7 +119,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The vault cache in `~/.dropitx/vaults/` holds ciphertext only: `items/` (what the server
   answered last), `accepted/` (the versions that passed the check), `refused/` and `trash/`,
-  one file per item named by its item id, and `state.json`; new files are 0600 and new
+  one file per item named by its item id (`trash/` keeps one file per container of an
+  item, under `trash/<item id>/<sha256>.json`), and `state.json`; new files are 0600 and new
   folders 0700, and every write goes through a temp file and a rename. Two tests search every byte of it, and every part of every
   request the API receives, for note text, the vault name and the passphrase.
 - The account passphrase is asked for only when a step needs it. `vault pull`, `vault

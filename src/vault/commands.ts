@@ -183,6 +183,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       // The sentence of a network error is text from outside too: it reaches the terminal through the same steps as a path or a title.
       io.err(`${p.yellow(`Warning: the server could not be reached (${safe(opened.syncError)}); this is the local copy as of the last pull.`)}\n`);
     }
+    // A note whose change from the server was not taken, because the trash is full, is read with the text it had. Reading is not syncing, so the command goes on; the warning says which notes are behind.
+    const behind = opened.index.notes.filter((note) => note.marks.includes("trash-full"));
+    if (behind.length > 0) io.err(`${p.yellow(`Warning: ${trashFull(behind.map((note) => `"${safe(note.path)}"`))}`)}\n`);
     reportRepaired(opened.repaired);
     return opened.index;
   };
@@ -203,6 +206,18 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
     if (given.at(-1) === undefined) return undefined;
     if (given[0] === undefined) return ctx.failUsage(`Error: That command needs ${given.length - 1} arguments after the vault, when the vault is named.`, usage);
     return given[0];
+  };
+
+  /**
+   * Said when the trash of the vault is full and notes keep their text for it (format
+   * document, section 9): the change from the server was not taken, and a later run takes
+   * it once the trash has room. `notes` names them, each already made safe for the terminal.
+   */
+  const trashFull = (notes: readonly string[]): string => {
+    const one = notes.length === 1;
+    return one
+      ? `The trash of this vault is full, so the change of ${notes[0]} on the server was not taken: nothing was copied and nothing was sent for it. The note keeps its text and its edit stays on this device and goes out with a later run, once the trash has room: a copy leaves it 30 days after it came.`
+      : `The trash of this vault is full, so the changes of ${notes.join(", ")} on the server were not taken: nothing was copied and nothing was sent for them. The notes keep their texts and their edits stay on this device and go out with a later run, once the trash has room: a copy leaves it 30 days after it came.`;
   };
 
   /** What a save became, in one line. */
@@ -297,6 +312,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         line(`Local changes now in conflict: ${result.conflicts}.`);
         if (result.restores > 0) line(`Local edits waiting on a note that was deleted on another device: ${result.restores}. \`dropitx vault push\` puts them back.`);
         reportRepaired(result.repaired);
+        // The pull fetched every change, but one was not taken: the command did not do all it was asked, and says which note is behind.
+        if (result.stopped.length > 0) ctx.fail(`Error: ${trashFull(result.stopped.map((note) => `"${safe(note.path)}"`))}`);
       });
     });
 
@@ -332,6 +349,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         reportRepaired(result.repaired);
         line(`Still waiting: ${result.waiting}.`);
         if (result.failure !== undefined) ctx.fail(`Error: ${safe(result.failure)}`);
+        // A note left undone is a failure of the command, though the other entries went: a script that reads the exit code must not believe that every note was pushed.
+        if (result.notCarried.length > 0) ctx.fail(`Error: ${trashFull(result.notCarried.map((note) => `"${safe(note.path)}"`))}`);
       });
     });
 
@@ -364,7 +383,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
             }
             const held = cache.state();
             const aside = cache.refusedIds();
-            const trashed = cache.trashIds().length;
+            const trashed = cache.trashIds().reduce((count, id) => count + cache.trashCopies(id).length, 0);
             const pushingBack = held.outbox.filter((entry) => entry.answers !== undefined).map((entry) => entry.id);
             // The notes whose marks say the server held a version that is not the note. A version met now counts too, as one ignored for a deleted note does: its copy is in the trash.
             const other = Object.entries(held.marks).filter(([, marks]) => marks.some((mark) => OTHER_VERSION_MARKS.includes(mark))).map(([id]) => id);
@@ -391,6 +410,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           line(`Duplicate paths: ${hint}`);
           line(`Unsorted notes: ${hint}`);
           line(`Marks: ${hint}`);
+          // Notes that keep their text because the trash is full (section 9). Their paths are locked, as the marks are.
+          const behind = Object.keys(state.state.marks).filter((id) => state.state.marks[id]!.includes("trash-full"));
+          if (behind.length > 0) line(trashFull(behind.map((id) => `item ${id}`)));
         } else {
           const index = await orFail(async () => buildIndex(state.cache, await key.get()));
           line(`Duplicate paths: ${index.duplicates().length}`);
@@ -400,6 +422,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           const marks = MARKS.filter((mark) => counted.has(mark)).map((mark) => `${MARK_TEXT[mark]}: ${counted.get(mark)}`);
           line(`Marks: ${marks.length === 0 ? "none" : marks.join(", ")}`);
           if (index.unreadable > 0) line(`Notes that cannot be opened: ${index.unreadable}`);
+          // Notes that keep their text because the trash is full (section 9), each by its path.
+          const behind = index.notes.filter((note) => note.marks.includes("trash-full"));
+          if (behind.length > 0) line(trashFull(behind.map((note) => `"${safe(note.path)}"`)));
         }
         // The storage line is left out when the account cannot be read.
         await getAccount().then(
@@ -460,6 +485,8 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           return ctx.failUsage(`Error: The file's front matter names another path: "${safe(outcome.path)}". Pass that path, or remove the path line from the file.`, usage);
         }
         if (outcome.result.failure !== undefined) ctx.fail(`Error: ${safe(outcome.result.failure)}`);
+        // The save was sent, but a note of this machine was left undone for a full trash: the command did not do all it was asked.
+        if (outcome.result.notCarried.length > 0) ctx.fail(`Error: ${trashFull(outcome.result.notCarried.map((note) => `"${safe(note.path)}"`))}`);
         reportSave(outcome.result, notePath);
         // A push-back of this very save is said by the line above; the others are said here.
         reportRepaired(outcome.result.repaired.filter((back) => back.id !== outcome.id));
@@ -551,7 +578,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
 
   vault
     .command("trash")
-    .description("List the notes in the trash: the last version of each deleted note, kept for 30 days. Paths are shown when the passphrase is given with --key-stdin or DROPITX_PASSPHRASE; this command never asks.")
+    .description("List the copies in the trash, each kept for 30 days from the day it came: the last version of a deleted note, and the text a note had before another device changed it. Paths are shown when the passphrase is given with --key-stdin or DROPITX_PASSPHRASE; this command never asks.")
     .argument("[vault]", "A vault id, or its exact name with the passphrase given with --key-stdin or DROPITX_PASSPHRASE (this command never asks); left out when the account has one vault")
     .option("--key-stdin", KEY_STDIN)
     .action(async (wanted: string | undefined, flags: KeyFlags) =>
@@ -560,22 +587,23 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const entries = await orFail(async () => {
           const cache = new VaultCache(target);
           return withLock(cache.dir, proc, async () => {
-            const rows: { id: string; deletedAt: string; path: string | null }[] = [];
+            const rows: { id: string; cameAt: string; path: string | null; earlier: boolean }[] = [];
             const account = key === null ? null : await key.get();
             for (const id of cache.trashIds()) {
-              const entry = cache.trash(id);
-              if (entry === null) continue;
-              // Without the key the path stays unknown; with it, a copy that does not open says so.
-              const path = account === null ? null : ((await readStoredItem(entry.item, account))?.path ?? "(cannot be opened)");
-              rows.push({ id, deletedAt: entry.deletedAt, path });
+              for (const copy of cache.trashCopies(id)) {
+                // Without the key the path stays unknown; with it, a copy that does not open says so.
+                const path = account === null ? null : ((await readStoredItem(copy.item, account))?.path ?? "(cannot be opened)");
+                rows.push({ id, cameAt: copy.cameAt, path, earlier: copy.why === "replaced" });
+              }
             }
-            // Oldest first: what expires soonest comes first.
-            return rows.sort((left, right) => left.deletedAt.localeCompare(right.deletedAt));
+            // Oldest first: what leaves the trash soonest comes first.
+            return rows.sort((left, right) => left.cameAt.localeCompare(right.cameAt));
           });
         });
         for (const entry of entries) {
-          // The time is the server's text too: it reaches the terminal by the same road as a path.
-          line(entry.path === null ? `${entry.id}  ${safe(entry.deletedAt)}` : `${entry.id}  ${safe(entry.deletedAt)}  ${safe(entry.path)}`);
+          // The time is this machine's own; the path is the server's text: it reaches the terminal by the same road as any path.
+          const said = entry.path === null ? `${entry.id}  ${safe(entry.cameAt)}` : `${entry.id}  ${safe(entry.cameAt)}  ${safe(entry.path)}`;
+          line(entry.earlier ? `${said}  (an earlier text)` : said);
         }
         if (key === null && entries.length > 0) line("Paths are locked: pass the passphrase with --key-stdin, or set DROPITX_PASSPHRASE, to show them.");
       }),
@@ -583,7 +611,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
 
   vault
     .command("restore")
-    .description("Bring a deleted note back from the trash: it is saved again as a new version of the same item, on the revision of its tombstone.")
+    .description("Bring a copy back from the trash: a deleted note as a new version of the same item, on the revision of its tombstone; any other copy as a conflict copy, since it never replaces a live text. Of several copies of an item, the copy of the delete, else the last that came.")
     .usage("<vault> <id>")
     // Both are required (the usage line says so), but the parser takes them as optional: a missing one is then this command's usage error, in its own words.
     .argument("[vault]", "A vault id or its exact name")
@@ -608,8 +636,10 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           return line(`The note is back already, and it has the same text as the trash copy: there is nothing to bring back. The copy stays in the trash for its ${TRASH_DAYS} days.`);
         }
         if (outcome.kind === "copied") {
-          if (outcome.revision !== null && outcome.failure === undefined) return line(`The note is back already (another device brought it back), so the trash copy is saved as a conflict copy: ${safe(outcome.path)} (item ${outcome.id}, revision ${outcome.revision}).`);
-          return ctx.fail(`Error: The note is back already, so the trash copy became a conflict copy: ${safe(outcome.path)}. ${safe(outcome.failure ?? "It was not pushed.")}`);
+          // The item is live with another text: another device brought the deleted note back, or changed the note whose earlier text is in the trash.
+          const why = outcome.why === "delete" ? "The note is back already (another device brought it back), so the trash copy is saved as a conflict copy" : "The note has another text now (it changed on another device), so the trash copy is saved as a conflict copy";
+          if (outcome.revision !== null && outcome.failure === undefined) return line(`${why}: ${safe(outcome.path)} (item ${outcome.id}, revision ${outcome.revision}).`);
+          return ctx.fail(`Error: ${outcome.why === "delete" ? "The note is back already, so the trash copy became a conflict copy" : `${why.replace(" is saved as", " became")}`}: ${safe(outcome.path)}. ${safe(outcome.failure ?? "It was not pushed.")}`);
         }
         if (outcome.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the notes in the trash.");
         if (outcome.kind === "changed") {

@@ -846,18 +846,20 @@ function editableDocument(block: string | null): ParsedDocument | null {
  * device already had; the note came back after a delete; a version made on a device that
  * had not seen this one was kept as a conflict copy; an edit of this device became a
  * conflict copy; the note was edited here after a delete on another device; and a conflict
- * copy this machine keeps as a note that is not pushed.
+ * conflict copy; the note was edited here after a delete on another device; an earlier text
+ * of the note is in the trash; the trash was full, so a change from the server was not
+ * taken; and a conflict copy this machine keeps as a note that is not pushed.
  */
-export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "kept-not-pushed";
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "earlier-text-in-trash" | "trash-full" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "kept-not-pushed";
 
 /** The problems that mark a note. */
 const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid"]);
 
 /** The marks of section 9 that a device keeps in its state for an item, in the order the section names them. */
-export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere"];
+export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "earlier-text-in-trash", "trash-full", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere"];
 
 /** The marks of section 9 that tell of a wait: each ends when the wait ends. The other marks stay, as what happened to the note. */
-export const WAITING_MARKS: ReadonlySet<Mark> = new Set<Mark>(["left-for-next-run"]);
+export const WAITING_MARKS: ReadonlySet<Mark> = new Set<Mark>(["left-for-next-run", "trash-full"]);
 
 /** The marks that say the server held a version of the note that is not the note: refused, handed back, concurrent, or changed again while it was being saved. */
 export const OTHER_VERSION_MARKS: readonly Mark[] = ["refused-version", "refused-version-ignored", "left-for-next-run", "replayed-version", "concurrent-edit"];
@@ -879,6 +881,8 @@ export const MARK_TEXT: Readonly<Record<Mark, string>> = {
   "refused-version-ignored": "a refused version on the server, ignored after the delete: nothing is pushed over it",
   "left-for-next-run": "changed again on the server while it was being saved: the next push settles it",
   "replayed-version": "a version the server handed back, one this device already had",
+  "earlier-text-in-trash": "an earlier text is in the trash",
+  "trash-full": "the trash is full, so a change from the server was not taken",
   "back-after-delete": "back after a delete",
   "concurrent-edit": "a version made on a device that had not seen this one, kept as a conflict copy",
   "your-edit-is-a-conflict-copy": "your edit is a conflict copy",

@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { unlockAccountKey } from "../../src/account-key.js";
 import { NoTerminalError } from "../../src/prompt.js";
 import { run } from "../../src/program.js";
-import { VaultCache } from "../../src/vault/cache.js";
+import { TRASH_MAX_COPIES, VaultCache } from "../../src/vault/cache.js";
+import { type VaultItem } from "../../src/vault/client.js";
 import { stageWrite } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
 import { closedPortUrl, type FakeIO, fakeIO, useIsolatedHome } from "../helpers.js";
@@ -578,18 +579,19 @@ describe("vault status", () => {
   it("counts the marks of section 9, and counts as notes that met another version only the marks that say so", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await api.seal(VAULT_1, note("b.md", "Second."), { id: itemId(2) });
-    await vault(["pull"]);
+    // Read here with the passphrase, so the check ran and the text this machine synced is on it.
+    await withKey(["pull"]);
     // a.md is edited here, then deleted on another device: the edit brings it back, and the note is marked so.
     await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
     api.tombstone(VAULT_1, itemId(1));
-    // b.md is edited here, and changed on another device before the push: the edit becomes a conflict copy, and the note is marked so.
+    // b.md is edited here, and changed on another device before the push: the text it had goes to the trash, the edit becomes a conflict copy, and the note is marked for both.
     await stageOffline(itemId(2), 1, note("b.md", "Edited here too."));
     await api.replace(VAULT_1, itemId(2), note("b.md", "Edited elsewhere.", 2), { saveCount: 2 });
     const pushed = await withKey(["push"]);
     expect(pushed.code).toBe(0);
     const { code, out } = await withKey(["status"]);
     expect(code).toBe(0);
-    expect(out).toContain("Marks: your edit is a conflict copy: 1, edited here after it was deleted on another device: 1\n");
+    expect(out).toContain("Marks: an earlier text is in the trash: 1, your edit is a conflict copy: 1, edited here after it was deleted on another device: 1\n");
     // Neither note met a version that is not the note: one was put back by an edit made here, the other is the server's text.
     expect(out).not.toContain("met a version on the server");
   });
@@ -943,23 +945,41 @@ describe("vault put", () => {
 });
 
 describe("vault trash", () => {
-  /** Puts one note in the trash: it is read here, then deleted on another device, and that is pulled. */
+  /** Puts one note in the trash: it is read here, then deleted on another device, and that is pulled. Answers the day the copy came to the trash on this machine. */
   async function trashed(): Promise<string> {
     await api.seal(VAULT_1, note("a.md", "Gone."), { id: itemId(1) });
     await withKey(["get", "a.md"]);
     api.tombstone(VAULT_1, itemId(1));
     await vault(["pull"]);
-    return api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.updatedAt;
+    return new VaultCache(VAULT_1).trash(itemId(1))!.cameAt;
   }
   const lockedPaths = "Paths are locked: pass the passphrase with --key-stdin, or set DROPITX_PASSPHRASE, to show them.";
 
-  it("lists each entry with its id and the time of its delete, and its path when a passphrase is given; without one it says the paths are locked", async () => {
-    const deletedAt = await trashed();
+  it("lists each copy with its id and the day it came to the trash, and its path when a passphrase is given; without one it says the paths are locked", async () => {
+    const cameAt = await trashed();
     const locked = await vault(["trash"]);
     expect(locked.code).toBe(0);
-    expect(outLines(locked.io)).toEqual([`${itemId(1)}  ${deletedAt}`, lockedPaths]);
+    expect(outLines(locked.io)).toEqual([`${itemId(1)}  ${cameAt}`, lockedPaths]);
     const open = await withKey(["trash"]);
-    expect(outLines(open.io)).toEqual([`${itemId(1)}  ${deletedAt}  a.md`]);
+    expect(outLines(open.io)).toEqual([`${itemId(1)}  ${cameAt}  a.md`]);
+  });
+
+  it("lists a copy of an earlier text too and says it is one; restore brings that text back as a conflict copy, since the note has another text now", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    // Another device saves the note, and this machine pulls it: the text it had goes to the trash (section 9).
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 });
+    await withKey(["pull"]);
+    const cameAt = new VaultCache(VAULT_1).trashCopies(itemId(1))[0]!.cameAt;
+    const listed = await withKey(["trash"]);
+    expect(outLines(listed.io)).toEqual([`${itemId(1)}  ${cameAt}  a.md  (an earlier text)`]);
+    // Every trash copy can be brought back, and bringing one back never replaces a live text.
+    const restored = await withKey(["restore", VAULT_1, itemId(1)]);
+    expect([restored.code, outLines(restored.io)]).toEqual([
+      0,
+      [expect.stringMatching(/^The note has another text now \(it changed on another device\), so the trash copy is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}, revision 1\)\.$/)],
+    ]);
+    expect((await withKey(["get", "a.md"])).out).toBe("---\npath: a.md\ndx-save-count: 2\n---\nSecond.\n");
   });
 
   it("a trash entry whose container is not a note's is listed as one that cannot be opened, and restore leaves it in the trash", async () => {
@@ -979,7 +999,7 @@ describe("vault trash", () => {
     expect(pushes()).toEqual([]);
   });
 
-  it("a time of delete from the server that holds a control character is shown without it: nothing that can steer the terminal reaches stdout", async () => {
+  it("the day a copy came is this machine's own: a time of delete from the server that holds a control character is not shown, and nothing that can steer the terminal reaches stdout", async () => {
     await api.seal(VAULT_1, note("a.md", "Gone."), { id: itemId(1) });
     await withKey(["get", "a.md"]);
     api.tombstone(VAULT_1, itemId(1));
@@ -987,7 +1007,9 @@ describe("vault trash", () => {
     api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!.updatedAt = "Dec 17 2026\u000b";
     await vault(["pull"]);
     const listed = await withKey(["trash"]);
-    expect(outLines(listed.io)).toEqual([`${itemId(1)}  Dec 17 2026  a.md`]);
+    const cameAt = new VaultCache(VAULT_1).trash(itemId(1))!.cameAt;
+    expect(outLines(listed.io)).toEqual([`${itemId(1)}  ${cameAt}  a.md`]);
+    expect(cameAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(listed.out).not.toContain("\u000b");
   });
 
@@ -1013,6 +1035,61 @@ describe("vault trash", () => {
     await trashed();
     const { out } = await vault(["status"]);
     expect(out).toContain("Notes: 0 live, 1 deleted, 1 in the trash");
+  });
+});
+
+describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
+  /** A copy of a text some note had earlier, as a vault in use for a month holds many. */
+  const earlierText = (n: number): VaultItem => ({ id: itemId(900), revision: 1, seq: n + 1, deleted: false, enc_version: 1, size_bytes: 300, created_at: "c", updated_at: "u", dek_wrapped: "A".repeat(80), blob: Buffer.from(`an earlier text, number ${n}`).toString("base64") });
+  /** Fills the trash of the vault to its bound. */
+  function fillTrash(): void {
+    const cache = new VaultCache(VAULT_1);
+    for (let n = 0; n < TRASH_MAX_COPIES; n++) expect(cache.addTrashCopy(earlierText(n), "replaced", new Date("2026-12-17T14:00:00Z"), { bounds: false }), `copy ${n}`).toBe("written");
+  }
+  /** Reads one note here (a pull and a check), fills the trash, and has another device save that note. */
+  async function changedWithAFullTrash(): Promise<void> {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await withKey(["get", "a.md"]);
+    fillTrash();
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", 2), { saveCount: 2 });
+  }
+  const full = 'The trash of this vault is full, so the change of "a.md" on the server was not taken: nothing was copied and nothing was sent for it. The note keeps its text and its edit stays on this device and goes out with a later run, once the trash has room: a copy leaves it 30 days after it came.';
+  /** The same sentence without the passphrase, where a path is locked: the note is named by its item. */
+  const fullById = full.replace('"a.md"', `item ${itemId(1)}`);
+
+  it("a push copies nothing and sends nothing for a note whose earlier text could not be copied; the other notes still go, and the command exits 1 and names the note", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await api.seal(VAULT_1, note("b.md", "First."), { id: itemId(2) });
+    await withKey(["get", "a.md"]);
+    fillTrash();
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    await stageOffline(itemId(2), 1, note("b.md", "Edited here too."));
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", 2), { saveCount: 2 });
+    const pushed = await withKey(["push"]);
+    // A command exits 0 only when it did all it was asked: a script that reads the exit code must not believe that every note was pushed.
+    expect([pushed.code, outLines(pushed.io), errors(pushed.io)]).toEqual([1, [`Pushed item ${itemId(2)} (revision 2).`, "Still waiting: 1."], [`Error: ${full}`]]);
+    // The note keeps its text, and the edit waits as it was.
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "First."));
+    expect(new VaultCache(VAULT_1).state().outbox.map((entry) => [entry.id, entry.state])).toEqual([[itemId(1), "conflict"]]);
+  });
+
+  it("a pull with the passphrase exits 1 and names the note whose change was not taken; reading a note still works, with a warning", async () => {
+    await changedWithAFullTrash();
+    const pulled = await withKey(["pull"]);
+    expect([pulled.code, errors(pulled.io)]).toEqual([1, [`Error: ${full}`]]);
+    // Reading is not syncing: the note is read with the text it had, and a warning on stderr says it is behind.
+    const read = await withKey(["get", "a.md"]);
+    expect([read.code, read.out, errLines(read.io)]).toEqual([0, note("a.md", "First."), [`Warning: ${full}`]]);
+  });
+
+  it("status says so with or without the passphrase, and counts the copies in the trash", async () => {
+    await changedWithAFullTrash();
+    // Without the passphrase nothing is looked at: status can say only what a command with the key found.
+    await withKey(["pull"]);
+    const locked = await vault(["status"]);
+    expect([locked.code, outLines(locked.io)]).toEqual([0, expect.arrayContaining(["Notes: 1 live, 0 deleted, 1000 in the trash", fullById])]);
+    const open = await withKey(["status"]);
+    expect([open.code, outLines(open.io)]).toEqual([0, expect.arrayContaining([full, "Marks: the trash is full, so a change from the server was not taken: 1"])]);
   });
 });
 

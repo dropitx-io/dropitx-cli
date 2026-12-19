@@ -793,9 +793,9 @@ describe("the marks of section 9 that the push sets", () => {
       await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", 2), { saveCount: 2 });
       const result = await pushUnlocked(local, deps());
       expect(result.conflictCopies).toEqual([expect.objectContaining({ path: `a (conflict copy ${STAMP}).md`, because: "changed" })]);
-      // The note is the server's text now; it says where our edit went.
-      expect(local.state().marks).toEqual({ [itemId(1)]: ["your-edit-is-a-conflict-copy"] });
-      expect((await buildIndex(local, account)).noteAt("a.md")).toMatchObject({ body: "Edited elsewhere.\n", marks: ["your-edit-is-a-conflict-copy"] });
+      // The note is the server's text now; it says where our edit went, and that the text the note had is in the trash.
+      expect(local.state().marks).toEqual({ [itemId(1)]: ["earlier-text-in-trash", "your-edit-is-a-conflict-copy"] });
+      expect((await buildIndex(local, account)).noteAt("a.md")).toMatchObject({ body: "Edited elsewhere.\n", marks: ["earlier-text-in-trash", "your-edit-is-a-conflict-copy"] });
       expect((await buildIndex(local, account)).noteAt(`a (conflict copy ${STAMP}).md`)).toMatchObject({ body: "Edited here.\n", marks: [] });
     } finally {
       await stop();

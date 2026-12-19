@@ -282,7 +282,9 @@ ${helpers.notice}
         vault_read; to get it to the server, write it again under that path);
         a note the server refused is kept on this machine for \`dropitx vault push\`;
         a note whose item the server holds no row for any more is kept on this machine
-        with recreate_next_run true: the next push creates it again.
+        with recreate_next_run true: the next push creates it again;
+        a note whose change on the server could not be taken, because the trash of the
+        vault is full, keeps its text on this machine, marked, and a later push sends it.
         Every result carries pushed_back: the versions this write pushed back over a
         refused one on the server (a list of {id, path, revision}), empty when there
         was none.
@@ -356,6 +358,9 @@ ${helpers.notice}
         const kept = pushed.kept[0];
         if (kept !== undefined && kept.because !== "concurrent" && pushed.failure !== undefined) return { ...facts, conflict: true, conflict_copy_path: kept.path, kept: true, error: pushed.failure };
         if (pushed.failure !== undefined) return { ...facts, error: pushed.failure };
+        // The trash could not take the text the note had before a change from the server: nothing was copied and nothing was sent for it (section 9).
+        const left = pushed.notCarried[0];
+        if (left !== undefined) return { ...facts, error: "The trash of this vault is full, so nothing was copied and nothing was sent for this note. Its text stays on this machine and the note is marked; a later push sends it once the trash has room: a copy leaves it 30 days after it came." };
         // A copy of the server's text (a concurrent edit) is not this write's conflict.
         const copy = pushed.conflictCopies.find((made) => made.because !== "concurrent");
         if (copy) {

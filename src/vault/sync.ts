@@ -22,9 +22,15 @@
  * refused one is kept aside. A pull needs no key, so the check runs after it, in every
  * command that has the key, and on the item in a 409 body.
  *
- * The trash (section 9, "Deletes"): a tombstone carries no proof, so the last version this
- * machine synced of the item is kept, as ciphertext, for 30 days, and only the user brings
- * the note back from there.
+ * The trash (section 9, "Deletes", and "When a version from the server takes the note"):
+ * a tombstone carries no proof, so the last version this machine synced of the item is
+ * kept, as ciphertext. The same for that last version when a version from the server takes
+ * the note with another text: the copy is written first, and only then does the version
+ * take the note, which is marked. Each copy stays 30 days from the day it came to the
+ * trash, and a vault keeps at most 1,000 copies and 1 GiB of them. When the trash cannot
+ * take a copy that a change from the server needs, the change is not carried out: the note
+ * keeps its text and is marked, and each run looks at the change again. Only the user
+ * brings a copy back.
  *
  * Conflicts (section 9, "Conflicts"): a conflict always makes a copy. When an edit of ours
  * meets another valid live version of the note, the server's version keeps the item and our
@@ -41,7 +47,7 @@
 import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
-import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type VaultState, withContainer, withoutId } from "./cache.js";
+import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type TrashAnswer, type TrashCopy, type VaultState, withContainer, withoutId } from "./cache.js";
 import { KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
 import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, WAITING_MARKS, conflictCopy, nextFreePath, containerBytes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
 import { buildIndex, readStoredItem, type VaultIndex } from "./index.js";
@@ -84,6 +90,12 @@ export interface PullResult {
   restores: number;
   /** When a key was at hand: the push-backs the server took over what the pull brought. */
   repaired: Repaired[];
+  /**
+   * When a key was at hand: the notes whose version from the server was not taken, because
+   * the trash could not take the text this machine had (section 9). Each keeps its text and
+   * is marked, and each run looks at its change again.
+   */
+  stopped: { id: string; path: string }[];
 }
 
 /** The most pages one pull reads. A pull that reaches it stops and says to run `pull` again, so a server that keeps answering "more" never keeps a pull for good. */
@@ -107,23 +119,29 @@ export async function pullVault(vaultId: string, proc: ProcessView, opts: SyncCl
     const result = await pullUnlocked(cache, opts);
     if (opts.keyAtHand) {
       const account = await opts.keyAtHand();
-      const staged = (await verifyUnlocked(cache, account, opts)).staged.map((back) => back.id);
+      const found = await verifyUnlocked(cache, account, opts);
+      // The notes whose change was not taken are named for the command: their paths are in the index.
+      if (found.stopped.length > 0) {
+        const index = await buildIndex(cache, account);
+        result.stopped = found.stopped.map((id) => ({ id, path: index.byId.get(id)?.path ?? "" }));
+      }
+      const staged = found.staged.map((back) => back.id);
       if (staged.length > 0) result.repaired = (await pushPulled(cache, { unlock: async () => account, keyAtHand: true, now: opts.now }, staged)).repaired;
     }
     return result;
   });
 }
 
-/** Pulls into a cache whose folder the caller has locked. Needs no account key. At each pull, a trash entry older than 30 days is deleted. */
+/** Pulls into a cache whose folder the caller has locked. Needs no account key. At each pull, a trash copy more than 30 days past the day it came is deleted. */
 export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Promise<PullResult> {
   const now = opts.now ?? (() => new Date());
   const maxPages = opts.maxPages ?? PULL_MAX_PAGES;
-  const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0, restores: 0, repaired: [] };
+  const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0, restores: 0, repaired: [], stopped: [] };
   let state = cache.state();
   let since = state.cursor;
   for (let pages = 1; ; pages += 1) {
     const page = await getChanges(cache.vaultId, since, PAGE_LIMIT);
-    for (const change of page.items) applyChange(cache, change, result);
+    for (const change of page.items) applyChange(cache, change, result, now);
     // A page that says there is more must move the cursor forward: on one that does not, asking again would
     // fetch the same page forever. The items of the page are kept (the cache takes each change by its seq); the cursor stays.
     if (page.has_more && page.cursor <= since) {
@@ -158,12 +176,12 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
 }
 
 /** Stores a change the cache does not have, or has at a lower seq; counts it. */
-function applyChange(cache: VaultCache, change: VaultChange, result: PullResult): void {
+function applyChange(cache: VaultCache, change: VaultChange, result: PullResult, now: () => Date): void {
   const cached = cache.item(change.id);
   if (cached !== null && cachedSeq(cached) >= change.seq) return;
   holdItem(cache, change);
   if (change.deleted) {
-    onTombstone(cache, change.id, change.updated_at);
+    onTombstone(cache, change.id, now());
     if (cached?.kind === "live") result.deleted += 1;
   } else if (cached === null) result.added += 1;
   else result.changed += 1;
@@ -185,21 +203,24 @@ function holdItem(cache: VaultCache, change: VaultChange): void {
   cache.saveItem(change);
 }
 
-/** How long the trash keeps the last version of a deleted note. */
+/** How long the trash keeps a copy, from the day it came to the trash. */
 export const TRASH_DAYS = 30;
 const TRASH_MS = TRASH_DAYS * 24 * 60 * 60 * 1000;
 
 /**
  * What a tombstone leaves of an item: the last version this machine synced goes to the
- * trash, with the tombstone's time, and nothing of the item is a live note. A version kept
+ * trash, with the day it came, and nothing of the item is a live note. A version kept
  * aside goes too: the server dropped the item. The container this machine had is remembered
  * for the id: handed back by the server, it is a replay and never brings the note back by
  * itself (section 9).
+ *
+ * A tombstone's copy is written whatever the trash holds, as it was before the trash had
+ * bounds: that a full trash stops a tombstone too, with the note marked, is not built yet.
  */
-function onTombstone(cache: VaultCache, id: string, deletedAt: string): void {
+function onTombstone(cache: VaultCache, id: string, now: Date): void {
   const accepted = cache.accepted(id);
   if (accepted !== null) {
-    cache.saveTrash({ item: accepted, deletedAt });
+    cache.addTrashCopy(accepted, "delete", now, { bounds: false });
     const state = cache.state();
     cache.saveState({ ...state, containers: { ...state.containers, [id]: withContainer(state.containers[id], containerSha256(accepted) ?? "") } });
   }
@@ -207,11 +228,16 @@ function onTombstone(cache: VaultCache, id: string, deletedAt: string): void {
   cache.removeRefused(id);
 }
 
-/** At each pull: a trash entry more than 30 days old is deleted. */
+/** At each pull: a trash copy more than 30 days past the day it came to the trash is deleted. */
 function purgeTrash(cache: VaultCache, now: Date): void {
   for (const id of cache.trashIds()) {
-    const entry = cache.trash(id);
-    if (entry !== null && now.getTime() - Date.parse(entry.deletedAt) > TRASH_MS) cache.removeTrash(id);
+    const copies = cache.trashCopies(id);
+    // The folder of an item that holds no copy any more.
+    if (copies.length === 0) cache.removeTrash(id);
+    for (const copy of copies) {
+      const hash = containerSha256(copy.item);
+      if (hash !== null && now.getTime() - Date.parse(copy.cameAt) > TRASH_MS) cache.removeTrashCopy(id, hash);
+    }
   }
 }
 
@@ -414,6 +440,12 @@ export interface VerifyResult {
   unanswered: string[];
   /** Of those, the ones ignored because the note's last synced state is a tombstone: the trash copy stays, and nothing is sent. */
   ignored: string[];
+  /**
+   * The items whose version from the server was not taken as the note, because the trash
+   * could not take the text this machine had (section 9): each note keeps its text and is
+   * marked, and each run looks at its change again.
+   */
+  stopped: string[];
 }
 
 /** What the check decided on one item. `refused` says whether the version could not be read. */
@@ -423,6 +455,12 @@ type Verdict =
   | { kind: "replayed" }
   | { kind: "aside" }
   | { kind: "ignored" }
+  /**
+   * A newer version was not taken as the note: the trash could not take the text this
+   * machine had, which goes to the trash first (section 9). The note keeps its text and is
+   * marked, and nothing is sent.
+   */
+  | { kind: "stopped" }
   | { kind: "unanswered"; refused: boolean; copy?: StagedCopy }
   /** `copy` is a conflict copy staged of the server's text; `over` is set when our text was pushed over a valid version that had the text our edit started from (rule 2 of Conflicts), with no copy. */
   | { kind: "pushing"; path: string; refused: boolean; copy?: StagedCopy; over?: "concurrent" };
@@ -450,9 +488,10 @@ const STATE_SAVE_EVERY = 100;
  *    reason to refuse.
  * 2. A container this machine already synced, back at another revision, is a replay (`replay`).
  * 3. A valid version in a container not in the list, with a count over the highest seen for
- *    the id, or for an id never seen, is newer: it is accepted and becomes the note. When
- *    the last synced state on this device was a tombstone, the note is marked: back after
- *    a delete.
+ *    the id, or for an id never seen, is newer: it is accepted and becomes the note. The
+ *    text this machine had goes to the trash first, when the version has another text; when
+ *    the trash cannot take it, the version is not taken (`stopped`). When the last synced
+ *    state on this device was a tombstone, the note is marked: back after a delete.
  * 4. A valid version in a container not in the list, with a count lower than the highest or
  *    equal to it in another container, is a concurrent edit (`concurrent`).
  *
@@ -502,6 +541,11 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     // Rule 2 of Conflicts holds on this road too: when the version has the text the waiting edit started from, the edit is pushed over it, and the version does not take the note.
     const settled = await overBase(cache, account, id, item, note, hash, now, pass);
     if (settled !== null) return settled;
+    // "When a valid version from the server takes the note and its text is another text: ... the container of the last version it synced goes to the trash, as ciphertext, for its 30 days; and the note is marked: an earlier text is in the trash. The trash copy is written first: the version takes the note, and the note gets that mark, only when the copy is on disk." (section 9)
+    const kept = await keepEarlierText(cache, account, state, id, accepted, note.content, waitingEdit(state.outbox, id), now);
+    if (kept === "stopped") return { kind: "stopped" };
+    // A stop of an earlier run, when the trash was full, is over now.
+    state.marks = kept === "kept" ? marksWith(marksWithout(state.marks, id, "trash-full"), id, "earlier-text-in-trash") : marksWithout(state.marks, id, "trash-full");
     // "When the last synced state on this device was a tombstone, this is how the note comes back, the note is then marked: back after a delete" (section 9). Asked before the count of this version is counted as seen: after that, nothing tells a note that comes back from one seen for the first time.
     if (afterDelete(cache, state, id, accepted)) noteCameBack(state, id);
     cache.saveAccepted(item);
@@ -824,6 +868,56 @@ function marksSettled(all: Record<string, Mark[]>, id: string): Record<string, M
   return next;
 }
 
+/** The marks of every item without those of `id` that are among `marks`. An item left with no mark has no key. The same object when there was nothing to remove. */
+function marksWithout(all: Record<string, Mark[]>, id: string, ...marks: Mark[]): Record<string, Mark[]> {
+  const held = all[id];
+  if (held === undefined) return all;
+  const rest = held.filter((mark) => !marks.includes(mark));
+  if (rest.length === held.length) return all;
+  const next = { ...all };
+  if (rest.length === 0) delete next[id];
+  else next[id] = rest;
+  return next;
+}
+
+/**
+ * The text this machine had for an item goes to the trash before a version from the server
+ * takes the note with another text (section 9, "When a version from the server takes the
+ * note"): the container of the last version this machine synced, as ciphertext. Nothing is
+ * to be kept when there is no such version (a first version, or a note that comes back
+ * after a delete: the copy of the delete is in the trash already), or when the version has
+ * the same text as the note had, the save count line left out: nothing is replaced. The
+ * text the note had is the edit this machine holds and has not pushed, when it has one,
+ * and otherwise the last version it synced.
+ *
+ * Answers `kept` when the copy is on disk or was in the trash already, and `none` when
+ * nothing was to be kept. Answers `stopped` when the trash could not take the copy: then
+ * the version does not take the note, the device keeps the text it has, and the note is
+ * marked (here, and the state is saved): the trash is full. The other marks are the
+ * caller's to set.
+ */
+async function keepEarlierText(
+  cache: VaultCache,
+  account: UnlockedAccount,
+  state: VaultState,
+  id: string,
+  accepted: VaultItem | null,
+  taken: string,
+  waiting: PendingChange | undefined,
+  now: () => Date,
+): Promise<"kept" | "none" | "stopped"> {
+  if (accepted === null) return "none";
+  const earlier = await readStoredItem(accepted, account);
+  // A version this machine accepted and cannot open any more is no text it holds.
+  if (earlier === null) return "none";
+  const shown = waiting === undefined ? earlier : ((await openEntry(waiting, account)) ?? earlier);
+  if (sameNoteText(shown.content, taken)) return "none";
+  if (cache.addTrashCopy(accepted, "replaced", now()) !== "failed") return "kept";
+  state.marks = marksWith(state.marks, id, "trash-full");
+  cache.saveState(state);
+  return "stopped";
+}
+
 /**
  * Whether the last synced state of an item on this device was a tombstone, now that a
  * live version of it is here: the state remembers that the version arrived over the
@@ -854,7 +948,7 @@ function noteCameBack(state: VaultState, id: string): void {
  */
 export async function verifyUnlocked(cache: VaultCache, account: UnlockedAccount, opts: SyncClock = {}): Promise<VerifyResult> {
   const now = opts.now ?? (() => new Date());
-  const result: VerifyResult = { refused: [], aside: [], staged: [], unanswered: [], ignored: [] };
+  const result: VerifyResult = { refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] };
   const state = cache.state();
   /** Accepted items whose count is not saved yet. */
   let unsaved = 0;
@@ -877,6 +971,11 @@ export async function verifyUnlocked(cache: VaultCache, account: UnlockedAccount
   for (const id of cache.itemIds()) {
     const verdict = await checkItem(cache, account, id, now, pass);
     if (verdict.kind === "nothing" || verdict.kind === "replayed") continue;
+    // The trash could not take the text the note had: its change is not taken, the note is marked, and the state was saved there.
+    if (verdict.kind === "stopped") {
+      result.stopped.push(id);
+      continue;
+    }
     if (verdict.kind === "accepted") {
       unsaved += 1;
       if (unsaved >= STATE_SAVE_EVERY) save();
@@ -941,6 +1040,13 @@ export interface PushResult {
   sameText: number;
   /** The entries the server holds no row for any more (404 `item_not_found` on a replace): each is kept and sent as a create by the next push. */
   recreate: { id: string }[];
+  /**
+   * The entries this push left waiting, because the trash could not take the text their
+   * note had before a change from the server (section 9): for them nothing was copied and
+   * nothing was sent. Each note keeps its text and is marked, and a later push carries out
+   * the rule once the trash has room. The other entries went.
+   */
+  notCarried: { id: string; path: string }[];
   /** The entries still in the outbox when the push stopped, to be sent by a later push. A kept copy is not among them. */
   waiting: number;
   /** Why the push stopped, as the sentence the CLI and the tools show. Absent when it ran to the end. */
@@ -1082,7 +1188,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   };
 
   let state: VaultState = cache.state();
-  const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], kept: [], conflictCopies: [], sameText: 0, recreate: [], waiting: 0 };
+  const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], kept: [], conflictCopies: [], sameText: 0, recreate: [], notCarried: [], waiting: 0 };
   /** The entries that are new notes whose path a live note already has: their copy is not about a change on the server. */
   const pathTaken = new Set<string>();
   /** The paths of the copies this push made, so two of one note never share a path. */
@@ -1096,6 +1202,8 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   const copyById = new Map<string, StagedCopy>();
   /** The push-backs that went over a valid version with the text our edit started from (rule 2 of Conflicts): no copy was made, and the sentence says so. */
   const overs = new Set<string>();
+  /** The items whose change from the server was not taken, because the trash could not take the text the note had: for them no rule that needs that copy is carried out in this push (section 9). */
+  const stopped = new Set<string>();
   /** Notes a copy the check staged with the push-back it belongs to: it is sent in this push, or said to be kept. */
   const stagedCopy = (of: string, copy: StagedCopy): void => {
     copies.set(of, copy);
@@ -1111,7 +1219,9 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   const check = async (account: UnlockedAccount): Promise<void> => {
     if (checked) return;
     checked = true;
-    for (const back of (await verifyUnlocked(cache, account, { now })).staged) {
+    const found = await verifyUnlocked(cache, account, { now });
+    for (const id of found.stopped) stopped.add(id);
+    for (const back of found.staged) {
       paths.set(back.id, back.path);
       stagedHere.add(back.id);
       if (back.copy !== undefined) stagedCopy(back.id, back.copy);
@@ -1234,7 +1344,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         // refused live version gets this machine's version back over it, anything else is a conflict.
         if (answered.current) {
           holdItem(cache, answered.current);
-          if (answered.current.deleted) onTombstone(cache, entry.id, answered.current.updated_at);
+          if (answered.current.deleted) onTombstone(cache, entry.id, now());
           else {
             // One item, checked on the state as it is on disk now; an accepted version's count is saved with it.
             const held = cache.state();
@@ -1248,6 +1358,11 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
               filed: (path: string) => void taken.add(pathKey(path)),
             });
             if (verdict.kind === "accepted") cache.saveState(held);
+            if (verdict.kind === "stopped") {
+              // The trash could not take the text the note had, so the server's version is not taken, and nothing is sent for the note (section 9). The entry stays as it was; the other entries go on.
+              stopped.add(entry.id);
+              result.notCarried.push({ id: entry.id, path: (await openEntry(entry, account)).path });
+            }
             if (verdict.kind === "pushing") {
               paths.set(entry.id, verdict.path);
               stagedHere.add(entry.id);
@@ -1258,6 +1373,8 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
           state = cache.state();
           entry = state.outbox.find((other) => other.id === entry.id) ?? entry;
         }
+        // A rule that waits for room in the trash was not carried out: no copy and no push for this note.
+        if (stopped.has(entry.id)) break settle;
         const marked = markedFromCache(cache, entry);
         entry = marked.entry;
         // The check met a replay and gave the entry the revision the server reports: the entry goes out again on it, as long as the item has a request left.
@@ -1300,6 +1417,11 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         continue;
       }
       entry = fresh;
+      // The server's version did not take the note, because the trash could not take the text this machine had: the third rule of Conflicts is not carried out either, no copy and no push. The entry stays, and a later push carries it out once the trash has room (section 9).
+      if (stopped.has(entry.id)) {
+        result.notCarried.push({ id: entry.id, path: (await openEntry(entry, account)).path });
+        break;
+      }
       const live = await buildIndex(cache, account);
       const local = await openEntry(entry, account);
       // The other version: the item under this id, or, for a new note, the live note that has its path.
@@ -1389,12 +1511,13 @@ export type RestoreOutcome =
    */
   | { kind: "same-text" }
   /**
-   * The note is back on this device already, because another device brought it back, so
-   * the trash copy did not replace it: it became a conflict copy, a new item `id` at
-   * `path`. `revision` is the one the server gave it, null when it was not taken; then
-   * `failure` says why, and the copy waits on this machine.
+   * The item is live on this device with another text (another device brought the note
+   * back, or changed it), so the trash copy did not replace it: it became a conflict copy,
+   * a new item `id` at `path`. `why` says which copy it was made from. `revision` is the
+   * one the server gave it, null when it was not taken; then `failure` says why, and the
+   * copy waits on this machine.
    */
-  | { kind: "copied"; id: string; path: string; revision: number | null; failure?: string }
+  | { kind: "copied"; id: string; path: string; revision: number | null; why: TrashCopy["why"]; failure?: string }
   /** The trash holds nothing for the id. */
   | { kind: "missing" }
   /** The item changed on the server after its tombstone, so it is live there, at this revision when the answer said it. The entry stays. */
@@ -1425,8 +1548,12 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   const wait = deps.wait ?? ((seconds: number) => new Promise<void>((resolve) => setTimeout(resolve, seconds * 1000)));
   await pullUnlocked(cache, { now });
   await verifyUnlocked(cache, account, { now });
-  const trashed = cache.trash(id);
-  if (trashed === null) return { kind: "missing" };
+  // Every copy can be brought back. Of several copies of the item, this command brings back the copy of the delete, the last that came; else the last copy that came.
+  const copies = cache.trashCopies(id);
+  let trashed: TrashCopy | undefined;
+  for (const copy of copies) if (copy.why === "delete") trashed = copy;
+  trashed ??= copies[copies.length - 1];
+  if (trashed === undefined) return { kind: "missing" };
   const held = cache.item(id);
   // No item record and a trash copy: the server said it holds no row for the id (404 item_not_found), so the note comes back as a new item.
   const asCreate = held === null;
@@ -1444,7 +1571,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
     // The live text is the text of the trash copy, line for line with the save count left out: there is nothing to bring back, and the copy stays.
     const liveNote = await readStoredItem(live, account);
     if (liveNote !== null && sameNoteText(liveNote.content, note.content)) return { kind: "same-text" };
-    return copyTrashed(cache, account, id, note, { now, wait });
+    return copyTrashed(cache, account, id, note, trashed.why, { now, wait });
   }
   // Another live note on this device may have the path of the trash copy: the restored note gets the next free path.
   const live = await buildIndex(cache, account);
@@ -1504,13 +1631,13 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
  * conflict copy, a new item with the name of one, and goes out as any copy. The trash
  * copy stays in the trash for the rest of its 30 days.
  */
-async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: string, note: Note, deps: Pick<PushDependencies, "now" | "wait">): Promise<RestoreOutcome> {
+async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: string, note: Note, why: TrashCopy["why"], deps: Pick<PushDependencies, "now" | "wait">): Promise<RestoreOutcome> {
   const now = deps.now ?? (() => new Date());
   const live = await buildIndex(cache, account);
   const staged = await stageCopy(account, note, id, now, (path: string) => live.hasPath(path));
   cache.saveState({ ...cache.state(), outbox: withEntry(cache.state().outbox, staged.entry) });
   // The trash copy stays in the trash for the rest of its 30 days (section 9, "Deletes").
-  const copied = (taken: { revision: number | null; failure?: string }): RestoreOutcome => ({ kind: "copied", id: staged.entry.id, path: staged.path, ...taken });
+  const copied = (taken: { revision: number | null; failure?: string }): RestoreOutcome => ({ kind: "copied", id: staged.entry.id, path: staged.path, why, ...taken });
   // Over the limit for one item (rule 5): kept as a note that is not pushed.
   if (staged.kept) return copied({ revision: null, failure: TOO_LARGE_COPY(staged.size, staged.path) });
   const pushed = await pushPulled(cache, { unlock: async () => account, now, wait: deps.wait }, [staged.entry.id]);
