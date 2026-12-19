@@ -6,7 +6,7 @@
  * file and a rename; new files are 0600 and new folders 0700.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { CacheError, CONTAINERS_KEPT, containerSha256, type PendingChange, VaultCache, vaultDir, vaultsRoot, withContainer } from "../../src/vault/cache.js";
@@ -431,6 +431,50 @@ describe("the trash", () => {
     expect(() => cache.addTrashCopy(first, "delete", day(0))).toThrow();
     expect(existsSync(join(trashDir(), itemId(1), `${hashOf(second)}.json`))).toBe(false);
     expect(readdirSync(trashDir(), { recursive: true, encoding: "utf8" }).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  describe("a link in the trash is refused, never followed", () => {
+    let outside: string;
+    beforeEach(() => {
+      outside = join(cache.dir, "..", "outside-of-the-vault");
+      mkdirSync(outside, { recursive: true });
+    });
+
+    it("a link at trash/<id> pointing out of the vault: nothing is written through it", () => {
+      mkdirSync(join(trashDir()), { recursive: true });
+      symlinkSync(outside, join(trashDir(), itemId(1)));
+      expect(() => cache.addTrashCopy(first, "delete", day(0))).toThrow(CacheError);
+      expect(() => cache.trashCopies(itemId(1))).toThrow(CacheError);
+      expect(() => cache.trashIds()).toThrow(CacheError);
+      // The folder the link points at holds nothing: nothing was read or written through the link.
+      expect(filesUnder(outside)).toEqual([]);
+    });
+
+    it("a link at a copy's path pointing at a well-formed copy of another note: it is not taken for the copy, and the copy is not written over it", () => {
+      cache.addTrashCopy(second, "delete", day(0));
+      const ofAnother = join(trashDir(), itemId(1), `${hashOf(second)}.json`);
+      mkdirSync(join(trashDir(), itemId(1)), { recursive: true });
+      symlinkSync(ofAnother, join(trashDir(), itemId(1), `${hashOf(first)}.json`));
+      expect(() => cache.hasTrashCopy(itemId(1), hashOf(first))).toThrow(CacheError);
+      expect(() => cache.addTrashCopy(first, "replaced", day(1))).toThrow(CacheError);
+      // The linked copy of the other note is untouched.
+      expect(cache.hasTrashCopy(itemId(1), hashOf(second))).toBe(true);
+    });
+
+    it("a link at trash/ itself, and one at the old layout's trash/<id>.json: refused, and nothing is read through them", () => {
+      mkdirSync(cache.dir, { recursive: true });
+      symlinkSync(outside, join(cache.dir, "trash"));
+      expect(() => cache.addTrashCopy(first, "delete", day(0))).toThrow(CacheError);
+      expect(filesUnder(outside)).toEqual([]);
+      // The other shape: a link where the old layout kept the copy of a delete. Every read refuses it; the listing of ids reads no bytes and names the id.
+      rmSync(join(cache.dir, "trash"), { force: true });
+      mkdirSync(trashDir(), { recursive: true });
+      writeFileSync(join(outside, "old.json"), JSON.stringify({ item: first, deleted_at: day(-48).toISOString() }));
+      symlinkSync(join(outside, "old.json"), join(trashDir(), `${itemId(1)}.json`));
+      expect(cache.trashIds()).toEqual([itemId(1)]);
+      expect(() => cache.trashCopies(itemId(1))).toThrow(CacheError);
+      expect(() => cache.hasTrashCopy(itemId(1), hashOf(first))).toThrow(CacheError);
+    });
   });
 });
 

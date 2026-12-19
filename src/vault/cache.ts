@@ -26,7 +26,7 @@
  * the old file or the new one.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { decodeStrictBase64 } from "../page-reader.js";
@@ -456,10 +456,13 @@ export class VaultCache {
     const old = this.oldCopy(id);
     const copies: TrashCopy[] = old === null ? [] : [old];
     const dir = join(this.dir, TRASH, id);
-    for (const name of listed(dir)) {
-      if (!name.endsWith(".json")) continue;
-      const copy = readJson(join(dir, name), toTrashCopy, `The trash copy for item ${id} cannot be read`);
-      if (copy !== null) copies.push(copy);
+    if (kindOf(dir) === "folder") {
+      for (const name of listed(dir)) {
+        if (!name.endsWith(".json")) continue;
+        if (kindOf(join(dir, name)) !== "file") continue;
+        const copy = readJson(join(dir, name), toTrashCopy, `The trash copy for item ${id} cannot be read`);
+        if (copy !== null) copies.push(copy);
+      }
     }
     // By the day each came; copies that came in one instant (one clock for a whole test) by the version's seq.
     return copies.sort((left, right) => left.cameAt.localeCompare(right.cameAt) || left.item.seq - right.item.seq || (left.item.blob < right.item.blob ? -1 : 1));
@@ -474,8 +477,7 @@ export class VaultCache {
 
   /** Whether a copy of that container is in the trash for the item. */
   hasTrashCopy(id: string, hash: string): boolean {
-    const file = this.copyFile(id, hash);
-    if (existsSync(file) && statSync(file).isFile()) return true;
+    if (kindOf(this.copyFile(id, hash)) === "file") return true;
     const old = this.oldCopy(id);
     return old !== null && containerSha256(old.item) === hash;
   }
@@ -499,7 +501,11 @@ export class VaultCache {
     if (this.hasTrashCopy(item.id, hash)) return "there";
     const json = JSON.stringify({ item, came_at: now.toISOString(), why });
     if (opts.bounds !== false && !this.trashHasRoom(item, Buffer.byteLength(json))) return "failed";
-    mkdirSync(join(this.dir, TRASH, item.id), { recursive: true, mode: DIR_MODE });
+    const trashDir = join(this.dir, TRASH);
+    // The folders the copy goes into are looked at without following a link: a link there is refused.
+    kindOf(trashDir);
+    kindOf(join(trashDir, item.id));
+    mkdirSync(join(trashDir, item.id), { recursive: true, mode: DIR_MODE });
     writeFileAtomic(this.copyFile(item.id, hash), json);
     this.trashUsage = null;
     return "written";
@@ -536,7 +542,7 @@ export class VaultCache {
     const ids = new Set<string>();
     for (const name of listed(root)) {
       if (name.endsWith(".json") && isItemId(name.slice(0, -5))) ids.add(name.slice(0, -5));
-      else if (isItemId(name) && listed(join(root, name)).some((file) => file.endsWith(".json"))) ids.add(name);
+      else if (isItemId(name) && kindOf(join(root, name)) === "folder" && listed(join(root, name)).some((file) => file.endsWith(".json"))) ids.add(name);
     }
     return [...ids].sort();
   }
@@ -544,6 +550,7 @@ export class VaultCache {
   /** The copy a trash made before copies were kept apart holds for the item (`trash/<id>.json`): the copy of a delete, with the day of the file. Null when there is none. */
   private oldCopy(id: string): TrashCopy | null {
     const old = this.file(TRASH, id);
+    if (kindOf(old) !== "file") return null;
     return readJson(old, (raw) => toOldTrashCopy(raw, statSync(old).mtime.toISOString()), `The trash copy for item ${id} cannot be read`);
   }
 
@@ -568,14 +575,18 @@ export class VaultCache {
       let bytes = 0;
       const root = join(this.dir, TRASH);
       for (const name of listed(root)) {
-        if (name.endsWith(".json")) {
+        const path = join(root, name);
+        const kind = kindOf(path);
+        if (kind === "file") {
           copies += 1;
-          bytes += statSync(join(root, name)).size;
-        } else {
-          for (const file of listed(join(root, name))) {
-            if (!file.endsWith(".json")) continue;
-            copies += 1;
-            bytes += statSync(join(root, name, file)).size;
+          bytes += lstatSync(path).size;
+        } else if (kind === "folder") {
+          for (const file of listed(path)) {
+            const inner = join(path, file);
+            if (kindOf(inner) === "file" && file.endsWith(".json")) {
+              copies += 1;
+              bytes += lstatSync(inner).size;
+            }
           }
         }
       }
@@ -638,6 +649,23 @@ function listed(dir: string): string[] {
     if (isMissing(error)) return [];
     throw new CacheError(`A folder of this vault's cache cannot be read: ${dir} (${errorCode(error)}). Nothing was changed: make it readable, then run the command again.`);
   }
+}
+
+/**
+ * What a path of the vault's cache holds, looked at without following a link: null when it
+ * is not there, `file` or `folder` otherwise. A symbolic link is refused: nothing is read
+ * through it and nothing is written over it, and the message says so.
+ */
+function kindOf(path: string): "file" | "folder" | null {
+  let stats;
+  try {
+    stats = lstatSync(path);
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw new CacheError(`A folder of this vault's cache cannot be read: ${path} (${errorCode(error)}). Nothing was changed: make it readable, then run the command again.`);
+  }
+  if (stats.isSymbolicLink()) throw new CacheError(`${path} is a symbolic link, so nothing was read through it and nothing was written over it. Nothing was changed: remove the link, then run the command again.`);
+  return stats.isDirectory() ? "folder" : "file";
 }
 
 /** The system's own code of a read error (EACCES, EISDIR, ...): it says what is wrong, and it is never a path, a title or text of a note. */
