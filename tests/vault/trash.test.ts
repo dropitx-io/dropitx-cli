@@ -5,12 +5,12 @@
  * copies and 1 GiB in a vault. The user can bring a copy back from there, and a refused
  * version of a deleted note is never pushed over (format document, section 9).
  */
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src/account-key.js";
 import { b64urlDecode, utf8Decode } from "../../src/crypto/index.js";
-import { VaultCache, vaultDir, TRASH_MAX_BYTES } from "../../src/vault/cache.js";
+import { containerSha256, VaultCache, vaultDir, TRASH_MAX_BYTES } from "../../src/vault/cache.js";
 import { buildIndex, readStoredItem } from "../../src/vault/index.js";
 import { pullUnlocked, pushUnlocked, restoreTrashed, stageWrite, verifyUnlocked, type PushDependencies, type VerifyResult } from "../../src/vault/sync.js";
 import { type FakeApi, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
@@ -21,6 +21,8 @@ useIsolatedHome();
 
 const NOW = new Date("2026-12-17T14:30:05Z");
 const DAY = 24 * 60 * 60 * 1000;
+/** Root reads a file whatever its permissions: the test that makes a copy unreadable means nothing there. */
+const asRoot = process.getuid?.() === 0;
 
 let api: FakeApi;
 let account: UnlockedAccount;
@@ -868,6 +870,42 @@ describe("the copy of a replaced version (section 9)", () => {
       expect(copiesOf(cache)).toEqual(["delete"]);
       expect((await buildIndex(cache, account)).notes).toEqual([]);
       expect(cache.state().marks).toEqual({});
+    } finally {
+      await stop();
+    }
+  });
+});
+
+describe("a hard link at a copy's path", () => {
+  it("is not taken for the copy of this note: the copy written there is a file of its own, and the file it shared keeps its text", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      await api.seal(VAULT_1, note("b.md", "Other."), { id: itemId(2) });
+      const cache = new VaultCache(VAULT_1);
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      const firstHash = containerSha256(cache.accepted(itemId(1))!);
+      // A well-formed copy of the OTHER note, outside the vault, hard-linked at this note's copy path.
+      const outside = join(vaultDir(VAULT_1), "..", "outside-the-vault.json");
+      const copyOfB = JSON.stringify({ item: cache.accepted(itemId(2)), came_at: NOW.toISOString(), why: "replaced" });
+      writeFileSync(outside, copyOfB);
+      mkdirSync(join(vaultDir(VAULT_1), "trash", itemId(1)), { recursive: true });
+      const copyPath = join(vaultDir(VAULT_1), "trash", itemId(1), `${firstHash}.json`);
+      linkSync(outside, copyPath);
+      // Another device takes the note with another text: the pull needs a copy of "First." at that very path.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 2), { saveCount: 2 });
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n" });
+      // The copy at the path is this note's own, it opens, and it shares nothing.
+      const copy = cache.trashCopies(itemId(1))[0]!;
+      expect(copy.why).toBe("replaced");
+      expect(containerSha256(copy.item)).toBe(firstHash);
+      expect((await readStoredItem(copy.item, account))?.content).toBe(note("a.md", "First."));
+      expect(lstatSync(copyPath).nlink).toBe(1);
+      // The file the name shared keeps the other note's copy, byte for byte.
+      expect(readFileSync(outside, "utf8")).toBe(copyOfB);
     } finally {
       await stop();
     }

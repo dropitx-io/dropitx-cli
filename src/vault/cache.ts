@@ -489,6 +489,31 @@ export class VaultCache {
   }
 
   /**
+   * What a path of the trash holds, for the question "is this a copy?": `file` when it is
+   * a regular file that shares nothing with another name, `folder` for a folder, null when
+   * it is not there. A file whose `nlink` is over 1 is a hard link, to a file that may live
+   * outside the vault; a copy the CLI writes always has `nlink` 1, so it is not a copy. It
+   * is skipped with one line: nothing is read through it, and a copy that must be written
+   * at its path removes the name first.
+   */
+  private trashEntryKind(path: string): "file" | "folder" | null {
+    const stats = statsOf(path);
+    if (stats === null) return null;
+    if (stats.isSymbolicLink()) throw linkRefusal(path);
+    if (stats.isFile() && stats.nlink > 1) {
+      this.skip(`Skipped a copy of the trash that is a hard link: ${path}.`, path);
+      return null;
+    }
+    return stats.isDirectory() ? "folder" : "file";
+  }
+
+  /** Removes the name of a file of the trash that shares its file with another name, so a copy written next at that path is a file of its own. */
+  private unlinkSharedName(path: string): void {
+    const stats = statsOf(path);
+    if (stats !== null && !stats.isSymbolicLink() && stats.isFile() && stats.nlink > 1) unlinkSync(path);
+  }
+
+  /**
    * Every copy the trash holds for the item, the one that came first first; none when it
    * holds none. A file of the trash that is not a readable copy is skipped with one line,
    * and nothing is read through a link.
@@ -498,10 +523,10 @@ export class VaultCache {
     const old = this.oldCopy(id);
     const copies: TrashCopy[] = old === null ? [] : [old];
     const dir = join(root, id);
-    if (kindOf(dir) === "folder") {
+    if (this.trashEntryKind(dir) === "folder") {
       for (const name of listed(dir)) {
         if (!name.endsWith(".json")) continue;
-        if (kindOf(join(dir, name)) !== "file") continue;
+        if (this.trashEntryKind(join(dir, name)) !== "file") continue;
         const file = join(dir, name);
         let copy: TrashCopy | null = null;
         try {
@@ -527,7 +552,7 @@ export class VaultCache {
   /** Whether a copy of that container is in the trash for the item. */
   hasTrashCopy(id: string, hash: string): boolean {
     this.trashRoot();
-    if (kindOf(this.copyFile(id, hash)) === "file") return true;
+    if (this.trashEntryKind(this.copyFile(id, hash)) === "file") return true;
     const old = this.oldCopy(id);
     return old !== null && containerSha256(old.item) === hash;
   }
@@ -555,7 +580,10 @@ export class VaultCache {
     // The folder the copy goes into is looked at without following a link: a link there is refused.
     kindOf(join(trashDir, item.id));
     mkdirSync(join(trashDir, item.id), { recursive: true, mode: DIR_MODE });
-    writeFileAtomic(this.copyFile(item.id, hash), json);
+    const target = this.copyFile(item.id, hash);
+    // A copy is a file of its own: the name of a hard link goes first, and the file it shared keeps its content.
+    this.unlinkSharedName(target);
+    writeFileAtomic(target, json);
     this.trashUsage = null;
     return "written";
   }
@@ -593,7 +621,7 @@ export class VaultCache {
     const ids = new Set<string>();
     for (const name of listed(root)) {
       if (name.endsWith(".json") && isItemId(name.slice(0, -5))) ids.add(name.slice(0, -5));
-      else if (isItemId(name) && kindOf(join(root, name)) === "folder" && listed(join(root, name)).some((file) => file.endsWith(".json"))) ids.add(name);
+      else if (isItemId(name) && this.trashEntryKind(join(root, name)) === "folder" && listed(join(root, name)).some((file) => file.endsWith(".json"))) ids.add(name);
     }
     return [...ids].sort();
   }
@@ -602,7 +630,7 @@ export class VaultCache {
   private oldCopy(id: string): TrashCopy | null {
     this.trashRoot();
     const old = this.file(TRASH, id);
-    if (kindOf(old) !== "file") return null;
+    if (this.trashEntryKind(old) !== "file") return null;
     try {
       return readJson(old, (raw) => toOldTrashCopy(raw, statSync(old).mtime.toISOString()), `The trash copy for item ${id} cannot be read`);
     } catch (error) {
@@ -634,7 +662,7 @@ export class VaultCache {
       const root = this.trashRoot();
       for (const name of listed(root)) {
         const path = join(root, name);
-        const kind = kindOf(path);
+        const kind = this.trashEntryKind(path);
         if (kind === "file") {
           // A file of the old layout (trash/<id>.json) is a copy. One that is not (.DS_Store, a temp file of a write that was killed) is skipped, with one warning line.
           if (name.endsWith(".json")) {
@@ -646,7 +674,7 @@ export class VaultCache {
         } else if (kind === "folder") {
           for (const file of listed(path)) {
             const inner = join(path, file);
-            if (kindOf(inner) === "file" && file.endsWith(".json")) {
+            if (this.trashEntryKind(inner) === "file" && file.endsWith(".json")) {
               copies += 1;
               bytes += lstatSync(inner).size;
             }
