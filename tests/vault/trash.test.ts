@@ -294,6 +294,25 @@ describe("restore", () => {
       await stop();
     }
   });
+
+  it("a restore whose push gets 404 item_not_found: the copy stays in the trash, and the next restore brings the note back as a new item", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed();
+      // The server holds no row for the id any more.
+      api.state.vaults.get(VAULT_1)!.items.delete(id);
+      const outcome = await restoreTrashed(cache, account, id, deps());
+      expect(outcome).toMatchObject({ kind: "failed", message: expect.stringContaining("The server holds no item") });
+      expect(pushes()).toEqual(["2"]);
+      expect(cache.trash(id)).not.toBeNull();
+      // The next run sends the version as a create: the note is back under its own id, as a new item.
+      expect(await restoreTrashed(cache, account, id, deps())).toEqual({ kind: "back", path: "a.md", revision: 1 });
+      expect(pushes()).toEqual(["2", "0"]);
+      expect(await serverText(id)).toBe(note("a.md", "First.", 2));
+    } finally {
+      await stop();
+    }
+  });
 });
 
 describe("a restore from the trash (the fourth draft, section 9, Deletes)", () => {

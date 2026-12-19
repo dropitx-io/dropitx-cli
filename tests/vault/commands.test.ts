@@ -298,6 +298,21 @@ describe("vault push", () => {
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Edited here."));
   });
 
+  it("an edit the server answers 404 item_not_found: the text stays, push says the next push creates it again, and that push does", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await vault(["pull"]);
+    await stageOffline(itemId(1), 1, note("a.md", "Edited here."));
+    // The server holds no row for the id any more.
+    api.state.vaults.get(VAULT_1)!.items.delete(itemId(1));
+    const pushed = await withKey(["push"]);
+    expect(pushed.code).toBe(0);
+    expect(outLines(pushed.io)).toEqual([`The server holds no item ${itemId(1)} any more: the next push creates it again.`, "Still waiting: 1."]);
+    const next = await withKey(["push"]);
+    expect(next.code).toBe(0);
+    expect(outLines(next.io)).toEqual([`Pushed item ${itemId(1)} (revision 1).`, "Still waiting: 0."]);
+    expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Edited here."));
+  });
+
   it("an edit of a note deleted on another device whose path another live note has: with the passphrase, push puts it back at the next free path, and says so", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await vault(["pull"]);

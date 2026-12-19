@@ -796,6 +796,8 @@ export interface PushResult {
   conflictCopies: { id: string; path: string; because: "changed" | "path-taken" | "concurrent" }[];
   /** The entries dropped because the server's text and the local text were the same. */
   sameText: number;
+  /** The entries the server holds no row for any more (404 `item_not_found` on a replace): each is kept and sent as a create by the next push. */
+  recreate: { id: string }[];
   /** The entries still in the outbox when the push stopped, to be sent by a later push. A kept copy is not among them. */
   waiting: number;
   /** Why the push stopped, as the sentence the CLI and the tools show. Absent when it ran to the end. */
@@ -807,7 +809,9 @@ type Sent =
   /** The server kept another version: the item as it is now, when the answer carried it. */
   | { outcome: "conflict"; current: VaultChange | null; message: string }
   /** Nothing was written and the push must stop. */
-  | { outcome: "stopped"; message: string };
+  | { outcome: "stopped"; message: string }
+  /** The server holds no row for the id (404 `item_not_found` on a replace): the version is kept, and the next run sends it as a create. */
+  | { outcome: "no-row" };
 
 /** One answer of a PUT: a result, or the server's write limit with the seconds Retry-After named. */
 type Attempt = Sent | { outcome: "limited"; seconds: number | null };
@@ -856,6 +860,8 @@ async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds
     } catch (error) {
       if (!(error instanceof VaultClientError)) throw error;
       if (error.kind === "conflict") return { outcome: "conflict", current: error.current, message: error.message };
+      // A replace the server answers 404 item_not_found: it holds no row for the id (section 9, "Other answers to a write").
+      if (error.kind === "not_found" && error.code === "item_not_found" && entry.base_revision > 0) return { outcome: "no-row" };
       if (error.kind !== "rate_limited") return { outcome: "stopped", message: (error.kind === "network" ? networkStopped(error) : error).message };
       return { outcome: "limited", seconds: error.retryAfterSeconds };
     }
@@ -932,7 +938,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   };
 
   let state: VaultState = cache.state();
-  const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], kept: [], conflictCopies: [], sameText: 0, waiting: 0 };
+  const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], kept: [], conflictCopies: [], sameText: 0, recreate: [], waiting: 0 };
   /** The entries that are new notes whose path a live note already has: their copy is not about a change on the server. */
   const pathTaken = new Set<string>();
   /** The paths of the copies this push made, so two of one note never share a path. */
@@ -1043,6 +1049,16 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         spent += requests;
         if (answered.outcome === "stopped") {
           failure = answered.message;
+          break settle;
+        }
+        if (answered.outcome === "no-row") {
+          // The server holds no row for the id: the version stays, and the next run sends it as a create (section 9, "Other answers to a write").
+          entry = { ...entry, state: "pending", base_revision: 0 };
+          state = { ...state, outbox: withEntry(state.outbox, entry) };
+          cache.saveState(state);
+          // What the cache held as the server's last answer is gone with the row: left there, it would read as a change.
+          cache.removeItem(entry.id);
+          result.recreate.push({ id: entry.id });
           break settle;
         }
         if (answered.outcome === "pushed") {
@@ -1186,7 +1202,8 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         failure = COPY_KEPT(copy.path);
         break;
       }
-      failure = created.message;
+      // The server holds no row for a replace only, so a create never gets that answer: should it, the copy waits like any entry the server did not take.
+      failure = created.outcome === "no-row" ? `The server holds no item ${copyEntry.id} any more: the copy waits on this machine, and \`dropitx vault push\` sends it again.` : created.message;
       break;
     }
     if (failure !== null) {
@@ -1254,10 +1271,12 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   const trashed = cache.trash(id);
   if (trashed === null) return { kind: "missing" };
   const held = cache.item(id);
-  if (held === null || (held.kind === "deleted" && held.revision < 1)) return { kind: "no-revision" };
+  // No item record and a trash copy: the server said it holds no row for the id (404 item_not_found), so the note comes back as a new item.
+  const asCreate = held === null;
+  if (held?.kind === "deleted" && held.revision < 1) return { kind: "no-revision" };
   const note = await readStoredItem(trashed.item, account);
   if (note === null) return { kind: "failed", message: `The trashed copy of the note cannot be opened, so it was not brought back. ${STAYS_IN_TRASH}` };
-  if (held.kind !== "deleted") {
+  if (held !== null && held.kind === "live") {
     // The item is live on the server. The note is back on this device only when a version of it could be read and was taken as the note.
     const live = cache.accepted(id);
     if (live === null) return { kind: "changed", revision: held.item.revision };
@@ -1280,7 +1299,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   const count = (cache.state().counts[id] ?? 0) + 1;
   let entry: PendingChange;
   try {
-    entry = await sealEntry(cache, account, { id, baseRevision: held.revision, state: "restore", content: path === note.path ? note.content : withSaveCount(note.content, path, count) }, now);
+    entry = await sealEntry(cache, account, { id, baseRevision: held?.kind === "deleted" ? held.revision : 0, state: asCreate ? "pending" : "restore", content: path === note.path ? note.content : withSaveCount(note.content, path, count) }, now);
   } catch (error) {
     // Rule 5: saved again with its next count, the note would be over the limit for one item.
     if (error instanceof NoteTooLargeError) {
@@ -1289,6 +1308,11 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
     throw error;
   }
   const { answered: sent } = await sendEntry(cache, entry, wait);
+  if (sent.outcome === "no-row") {
+    // The server holds no row for the id (404 item_not_found): what this machine holds stays, and the next run sends the version as a create.
+    cache.removeItem(id);
+    return { kind: "failed", message: `The server holds no item ${id} any more. Run \`dropitx vault restore\` again: the note then comes back as a new item. ${STAYS_IN_TRASH}` };
+  }
   if (sent.outcome === "conflict") {
     // The item is not at its tombstone's revision any more: the cache holds what it is now.
     if (sent.current) cache.saveItem(sent.current);

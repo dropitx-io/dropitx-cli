@@ -321,6 +321,11 @@ export class VaultCache {
     writeFileAtomic(this.file(ITEMS, change.id), JSON.stringify(record));
   }
 
+  /** Forgets what the server answered last for an item: it said it holds no row for the id (404 item_not_found). */
+  removeItem(id: string): void {
+    this.remove(ITEMS, id);
+  }
+
   /** An item of the cache, or null when it has none. */
   item(id: string): CachedItem | null {
     return readJson(this.file(ITEMS, id), (raw) => {

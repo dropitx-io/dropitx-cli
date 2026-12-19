@@ -282,7 +282,9 @@ ${helpers.notice}
         a conflict copy the server did not take is a conflict too, with kept true: it
         stays on this machine at conflict_copy_path and is never pushed (read it with
         vault_read; to get it to the server, write it again under that path);
-        a note the server refused is kept on this machine for \`dropitx vault push\`.
+        a note the server refused is kept on this machine for \`dropitx vault push\`;
+        a note whose item the server holds no row for any more is kept on this machine
+        with recreate_next_run true: the next push creates it again.
         Every result carries pushed_back: the versions this write pushed back over a
         refused one on the server (a list of {id, path, revision}), empty when there
         was none.
@@ -364,6 +366,10 @@ ${helpers.notice}
           const changedTo = now?.kind === "live" ? now.item.revision : null;
           const why = copy.because === "path-taken" ? `A note with this path is already on the server (this machine had not pulled it). ${saved}` : changedTo === null ? `Another note already has this path. ${saved}` : `The note changed on the server (now revision ${changedTo}). ${saved}`;
           return { ...facts, conflict: true, conflict_copy_path: copy.path, current_revision: revisionOf(now), error: why };
+        }
+        // The server holds no row for the item (404 item_not_found on a replace): the text stays here, and the next push creates it again.
+        if (pushed.recreate.some((again) => again.id === plan.id)) {
+          return { ...facts, recreate_next_run: true, error: "The server holds no item for this note any more: nothing was sent. The text is kept on this machine, and `dropitx vault push` creates it again." };
         }
         if (pushed.sameText > 0) {
           return { ...facts, conflict: false, current_revision: revisionOf(now), error: "The server already has this text: nothing was sent." };

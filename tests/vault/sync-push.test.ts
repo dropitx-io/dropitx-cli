@@ -611,6 +611,30 @@ describe("the conflict path", () => {
     }
   });
 
+  it("a replace that gets 404 item_not_found keeps what it holds, and the next run sends the version as a create", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const local = await pulled();
+      await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
+      // The server holds no row for the id any more.
+      api.state.vaults.get(VAULT_1)!.items.delete(itemId(1));
+      const first = await pushUnlocked(local, deps());
+      expect(first.pushed).toEqual([]);
+      expect(first.failure).toBeUndefined();
+      expect(first.recreate).toEqual([{ id: itemId(1) }]);
+      expect(pushes()).toEqual(["1"]);
+      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "pending", base_revision: 0 })]);
+      // The next run: the version goes out as a create, and the rule for a create holds from there.
+      const next = await pushUnlocked(local, deps());
+      expect(summary(next)).toEqual({ pushed: [{ id: itemId(1), revision: 1 }], copies: [], same: 0, waiting: 0, failure: undefined });
+      expect(pushes()).toEqual(["1", "0"]);
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
+    } finally {
+      await stop();
+    }
+  });
+
   it("a note edited again after its delete was pulled is staged on the same item, not as a second note at the path", async () => {
     await start();
     try {

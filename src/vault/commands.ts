@@ -225,6 +225,11 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       line("The server already has this text: nothing was sent.");
       return;
     }
+    const again = result.recreate[0];
+    if (again) {
+      line(`The server holds no item ${again.id} any more, so nothing was sent. The text is kept on this machine, and \`dropitx vault push\` creates it again.`);
+      return;
+    }
     const pushed = result.pushed[0];
     if (pushed) line(`Saved ${safe(path)} (item ${pushed.id}, revision ${pushed.revision}).`);
   };
@@ -321,6 +326,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
           }
         }
         if (result.sameText > 0) line(`Same text already on the server: ${result.sameText} (nothing copied).`);
+        for (const again of result.recreate) line(`The server holds no item ${again.id} any more: the next push creates it again.`);
         if (result.pushed.length === 0 && result.conflictCopies.length === 0 && result.sameText === 0 && result.waiting === 0) line("Nothing to push.");
         reportRepaired(result.repaired);
         line(`Still waiting: ${result.waiting}.`);
