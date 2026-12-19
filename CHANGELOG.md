@@ -17,9 +17,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   text in the title, the path, the tags and the body; `backlinks` lists the notes that link
   to one; `trash` lists the copies in the trash (the last version of a deleted note, and
   the text a note had before another device changed it), each kept for 30 days from the
-  day it came, at most 1,000 copies and 1 GiB in a vault; `restore
+  day it came, at most 1,000 copies and 1 GiB of the copies a replaced text leaves (a
+  deleted note's copy is still written when the trash is full, until a later change stops
+  that too); `restore
   <vault> <id>` brings a copy back: a deleted note as a new version of the same note, any
-  other copy as a conflict copy. `<vault>` is a
+  other copy as a conflict copy; of several copies of an item it brings back one (the copy
+  of the delete, else the last that came), and an earlier copy can be brought back by no
+  command. `<vault>` is a
   vault's id or its exact name, and is left out when the account has one.
 - `vault pull`, `vault status` and `vault trash` never ask for the passphrase: a `<vault>`
   named by its name needs the passphrase given with `--key-stdin` or `DROPITX_PASSPHRASE`,
@@ -37,7 +41,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   writes over a change that edit never saw. When a newer version from another device takes
   the note, the text this machine had goes to the trash for 30 days and the note is marked.
   When the trash is full, that change is not taken: the note keeps its text and is marked,
-  and `vault pull` and `vault push` exit 1 and name the notes that are behind.
+  and `vault pull`, `vault push` and `vault put` exit 1 and name the notes that are behind,
+  whenever any note of the vault is behind.
 - An edit of a note that was deleted on another device puts the note back under its own id,
   instead of becoming a conflict copy. When another live note on this machine has the
   edit's path, the note comes back at the next free path (` 2`, ` 3` before `.md`) with a
