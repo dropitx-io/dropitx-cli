@@ -161,7 +161,7 @@ describe("what the trash holds", () => {
 });
 
 describe("restore", () => {
-  it("brings the note back under its own id and path, with a count one over the highest seen, on the tombstone's revision; the trash entry goes", async () => {
+  it("brings the note back under its own id and path, with a count one over the highest seen, on the tombstone's revision; the trash copy stays for the rest of its 30 days", async () => {
     await start();
     try {
       const { cache, id } = await trashed(note("a.md", "First.", 7));
@@ -171,11 +171,38 @@ describe("restore", () => {
       expect(pushes()).toEqual(["2"]);
       expect(serverItem(id)).toMatchObject({ deleted: false, revision: 3 });
       expect(await serverText(id)).toBe(note("a.md", "First.", 8));
-      expect(cache.trash(id)).toBeNull();
+      // A trash copy that comes back stays in the trash for the rest of its 30 days (section 9, "Deletes").
+      const came = Date.parse(cache.trash(id)!.deletedAt);
+      expect(cache.trash(id)).toMatchObject({ item: { revision: 1 } });
       expect(cache.accepted(id)).toMatchObject({ revision: 3 });
       expect(cache.state()).toMatchObject({ counts: { [id]: 8 }, outbox: [] });
       const index = await buildIndex(cache, account);
       expect(index.noteAt("a.md")).toMatchObject({ id, body: "First.\n", revision: 3 });
+      // Asked again, there is nothing to bring back: the live note has the text of the copy.
+      expect(await restoreTrashed(cache, account, id, { now: () => NOW })).toEqual({ kind: "same-text" });
+      expect(pushes()).toEqual(["2"]);
+      // A minute short of 30 days the copy stays; 30 days and a second after it came, it is gone.
+      await pullUnlocked(cache, { now: () => new Date(came + 30 * DAY - 60_000) });
+      expect(cache.trash(id)).not.toBeNull();
+      await pullUnlocked(cache, { now: () => new Date(came + 30 * DAY + 1_000) });
+      expect(cache.trash(id)).toBeNull();
+    } finally {
+      await stop();
+    }
+  });
+
+  it("an edit of ours that puts the note back over a tombstone leaves the trash copy in the trash", async () => {
+    await start();
+    try {
+      const { cache, id } = await trashed(note("a.md", "First."));
+      const held = cache.item(id);
+      await stageWrite(cache, account, { id, baseRevision: held?.kind === "deleted" ? held.revision : 0, content: note("a.md", "Edited here.") });
+      const pushed = await pushUnlocked(cache, deps());
+      expect(pushed.restored).toEqual([{ id, revision: 3 }]);
+      expect(await serverText(id)).toBe(note("a.md", "Edited here.", 2));
+      // The text this machine had before the delete stays in the trash for its 30 days (section 9, "Deletes").
+      expect(cache.trash(id)).toMatchObject({ item: { revision: 1 } });
+      expect(cache.trashIds()).toEqual([id]);
     } finally {
       await stop();
     }
@@ -297,7 +324,8 @@ describe("a restore from the trash (the fourth draft, section 9, Deletes)", () =
           ["a.md", "New at the path.\n"],
         ].sort(),
       );
-      expect(cache.trash(id)).toBeNull();
+      // A trash copy that comes back stays in the trash for the rest of its 30 days (section 9, "Deletes").
+      expect(cache.trash(id)).not.toBeNull();
       expect(pushes()).toEqual(["2"]);
     } finally {
       await stop();
@@ -337,7 +365,8 @@ describe("a restore from the trash (the fourth draft, section 9, Deletes)", () =
       expect(await serverText(id)).toBe(note("a.md", "Back elsewhere.", 4));
       expect(cache.accepted(id)).toMatchObject({ revision: 3 });
       expect(await serverText(copyId)).toBe(`---\npath: ${COPY}\ndx-save-count: 1\ndx-conflict-copy-of: ${id}\n---\nGone.\n`);
-      expect(cache.trash(id)).toBeNull();
+      // A trash copy that comes back stays in the trash for the rest of its 30 days (section 9, "Deletes").
+      expect(cache.trash(id)).not.toBeNull();
       expect((await buildIndex(cache, account)).notes.map((entry) => [entry.path, entry.body]).sort()).toEqual(
         [
           [COPY, "Gone.\n"],
@@ -359,7 +388,8 @@ describe("a restore from the trash (the fourth draft, section 9, Deletes)", () =
       const outcome = await restoreTrashed(cache, account, id, { now: () => NOW });
       expect(outcome).toMatchObject({ kind: "copied", path: COPY, revision: 1 });
       expect(await serverText(id)).toBe(note("a.md", "Their edit.", 2));
-      expect(cache.trash(id)).toBeNull();
+      // A trash copy that comes back stays in the trash for the rest of its 30 days (section 9, "Deletes").
+      expect(cache.trash(id)).not.toBeNull();
       expect(pushes()).toEqual(["0"]);
     } finally {
       await stop();

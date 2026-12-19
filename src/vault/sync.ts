@@ -865,8 +865,7 @@ function recordTaken(cache: VaultCache, entry: PendingChange, meta: VaultItemMet
   cache.saveItem(item);
   cache.saveAccepted(item);
   cache.removeRefused(entry.id);
-  // The item is live on the server again: whatever the trash kept for it is done with.
-  cache.removeTrash(entry.id);
+  // The trash keeps what it holds: a copy that came back stays for the rest of its 30 days (section 9, "Deletes").
   const state = cache.state();
   const counts = { ...state.counts };
   if (entry.save_count !== null && entry.save_count > (counts[entry.id] ?? 0)) counts[entry.id] = entry.save_count;
@@ -1275,7 +1274,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
     return { kind: "failed", message: `${said} ${STAYS_IN_TRASH}` };
   }
   recordTaken(cache, entry, sent.meta);
-  cache.removeTrash(id);
+  // The trash copy stays in the trash for the rest of its 30 days (section 9, "Deletes").
   // The copy goes out now, as the copies the check stages do. One the server or the network refuses waits for a later push.
   if (copy !== undefined) {
     try {
@@ -1290,15 +1289,15 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
 /**
  * The note is back on this device already, because another device brought it back, so the
  * trash copy does not replace it (format document, section 9, "Deletes"): it becomes a
- * conflict copy, a new item with the name of one, and goes out as any copy. The entry of
- * the trash is gone once the copy is staged: the text lives on in the copy.
+ * conflict copy, a new item with the name of one, and goes out as any copy. The trash
+ * copy stays in the trash for the rest of its 30 days.
  */
 async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: string, note: Note, deps: Pick<PushDependencies, "now" | "wait">): Promise<RestoreOutcome> {
   const now = deps.now ?? (() => new Date());
   const live = await buildIndex(cache, account);
   const staged = await stageCopy(account, note, id, now, (path: string) => live.hasPath(path));
   cache.saveState({ ...cache.state(), outbox: withEntry(cache.state().outbox, staged.entry) });
-  cache.removeTrash(id);
+  // The trash copy stays in the trash for the rest of its 30 days (section 9, "Deletes").
   const copied = (taken: { revision: number | null; failure?: string }): RestoreOutcome => ({ kind: "copied", id: staged.entry.id, path: staged.path, ...taken });
   // Over the limit for one item (rule 5): kept as a note that is not pushed.
   if (staged.kept) return copied({ revision: null, failure: TOO_LARGE_COPY(staged.size, staged.path) });

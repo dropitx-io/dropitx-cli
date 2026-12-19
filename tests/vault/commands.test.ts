@@ -977,13 +977,14 @@ describe("vault restore", () => {
     await vault(["pull"]);
   }
 
-  it("brings the note back under its own id and path and says so; the trash is empty after", async () => {
+  it("brings the note back under its own id and path and says so; the trash copy stays in the trash", async () => {
     await trashed();
     const restored = await withKey(["restore", VAULT_1, itemId(1)]);
     expect(restored.code).toBe(0);
     expect(outLines(restored.io)).toEqual([`The note is back: a.md (item ${itemId(1)}, revision 3).`]);
     expect(pushes()).toEqual(["2"]);
-    expect(outLines((await vault(["trash"])).io)).toEqual([]);
+    // A trash copy that comes back stays in the trash for the rest of its 30 days (section 9, "Deletes").
+    expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Gone.", 2));
   });
 
@@ -1006,10 +1007,10 @@ describe("vault restore", () => {
     const restored = await withKey(["restore", VAULT_1, itemId(1)]);
     expect(restored.code).toBe(0);
     expect(outLines(restored.io)).toEqual([expect.stringMatching(/^The note is back already \(another device brought it back\), so the trash copy is saved as a conflict copy: a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md \(item [0-9a-f-]{36}, revision 1\)\.$/)]);
-    // The note is the other device's; the old text is a note of its own; the trash is empty.
+    // The note is the other device's; the old text is a note of its own; the trash copy stays for the rest of its 30 days.
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "Back elsewhere.", 2));
     expect(outLines((await withKey(["search", "Gone"])).io)).toEqual([expect.stringMatching(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md  a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)  \d+: Gone\.$/)]);
-    expect(outLines((await vault(["trash"])).io)).toEqual([]);
+    expect(outLines((await vault(["trash"])).io)).toHaveLength(2);
     expect(pushes()).toEqual(["0"]);
   });
 

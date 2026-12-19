@@ -145,13 +145,13 @@ describe("one device restores from its trash while another edits", () => {
     if (first === "a") {
       // The restore comes first: the old text is the note again. The edit meets it as a conflict and becomes a copy, since no line merge is made.
       await world.step("a restores from the trash", () => pair.a.restore(id));
-      expect(pair.a.cache.trash(id)).toBeNull();
+      expect(pair.a.cache.trash(id)).not.toBeNull();
       await world.step("b comes back", () => pair.b.sync());
     } else {
       // The edit comes first: it puts the note back, so the trash copy does not replace it and becomes a conflict copy.
       await world.step("b comes back", () => pair.b.sync());
       await world.step("a restores from the trash", () => pair.a.restore(id));
-      expect(pair.a.cache.trash(id)).toBeNull();
+      expect(pair.a.cache.trash(id)).not.toBeNull();
     }
     await world.converge([pair.a, pair.b], "at the end");
     for (const device of [pair.a, pair.b]) {
@@ -393,7 +393,8 @@ describe("the user deletes a note a device wrote", () => {
       expect((await device.notes()).some((entry) => entry.path === "notes.md")).toBe(false);
     }
     await world.step("c restores it from the trash", () => trio.c.restore(id));
-    expect(trio.c.cache.trash(id)).toBeNull();
+    // The copy stays in the trash for the rest of its 30 days (section 9, "Deletes").
+    expect(trio.c.cache.trash(id)).not.toBeNull();
     await world.converge([trio.a, trio.b, trio.c], "at the end");
     for (const device of [trio.a, trio.b, trio.c]) expect(holds(lines((await device.notes()).find((entry) => entry.path === "notes.md")!.body), edit.lines)).toBe(true);
   });
