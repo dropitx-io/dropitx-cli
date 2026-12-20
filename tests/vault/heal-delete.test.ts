@@ -145,6 +145,48 @@ async function seededVault(): Promise<void> {
 
 describe("a delete that a stopped pull left half done, and the trash looked at before anything is held", () => {
   it(
+    "road 1: a link in the trash refuses the pull before anything is held, and once it is removed the next pull carries the delete and the change out",
+    async () => {
+      await seededVault();
+      const outside = join(env.home(), "outside");
+      mkdirSync(outside, { recursive: true });
+      for (const [label, plant] of [
+        ["a link at trash/ itself", () => symlinkSync(outside, trashRoot())],
+        ["a link at trash/<id>, the folder of the deleted note", () => symlinkSync(outside, join(trashRoot(), itemId(3)))],
+      ] as const) {
+        // Another device deletes one note and changes another; the pull meets a link in the trash.
+        const [deleted, changed] = label.startsWith("a link at trash/ itself") ? ([itemId(1), itemId(2)] as const) : ([itemId(3), itemId(4)] as const);
+        plant();
+        api.tombstone(VAULT_1, deleted);
+        await api.replace(VAULT_1, changed, note(`notes/${changed === itemId(2) ? "beta" : "delta"}.md`, "EDITED-ELSEWHERE"));
+        const before = itemsSnapshot();
+        const beforeCursor = cursorOf();
+        const refused = await cli(["vault", "pull", VAULT_1], { passphrase: true });
+        expect(refused.code, label).toBe(1);
+        expect(refused.stderr, label).toContain("Nothing was changed: remove the link, then run the command again");
+        expect(itemsSnapshot(), `${label}: no file under items/ changed`).toBe(before);
+        expect(cursorOf(), `${label}: the cursor stayed`).toBe(beforeCursor);
+        expect(heldTombstone(deleted), `${label}: no tombstone was held`).toBe(false);
+        rmSync(label.startsWith("a link at trash/ itself") ? trashRoot() : join(trashRoot(), itemId(3)));
+        // The link removed, as the sentence says: the next pull carries both out.
+        const again = await cli(["vault", "pull", VAULT_1], { passphrase: true });
+        expect(again.code, label).toBe(0);
+        expect(noteIsLive(deleted), `${label}: the deleted note is gone`).toBe(false);
+        expect(trashCopiesOf(deleted), `${label}: its copy is in the trash`).toHaveLength(1);
+        expect(trashCopiesOf(deleted)[0]?.why).toBe("delete");
+        const read = await cli(["vault", "get", VAULT_1, changed === itemId(2) ? "notes/beta.md" : "notes/delta.md"], { passphrase: true });
+        expect(read.code, label).toBe(0);
+        expect(read.stdout, `${label}: the other note has its change`).toContain("EDITED-ELSEWHERE");
+      }
+      const listed = await cli(["vault", "trash", VAULT_1], { passphrase: true });
+      expect(listed.code).toBe(0);
+      expect(listed.stdout).toContain("notes/alpha.md");
+      expect(listed.stdout).toContain("notes/gamma.md");
+    },
+    120_000,
+  );
+
+  it(
     "road 2: a delete that met a read-only trash waits, and the trash writable again the next pull carries it out",
     async () => {
       if (asRoot) return; // Root writes a folder whatever its permissions.

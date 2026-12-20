@@ -141,6 +141,8 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
   const now = opts.now ?? (() => new Date());
   const maxPages = opts.maxPages ?? PULL_MAX_PAGES;
   const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0, restores: 0, repaired: [], stopped: [] };
+  // The trash is looked at before any change is held and before the cursor moves: a refusal about the trash then leaves the pull with nothing changed.
+  purgeTrash(cache, now());
   // A delete that a stopped run left half done is carried out before the pages are read: every command pulls first, so the next command heals it, with or without a key.
   result.deleted += healHeldDeletes(cache, now());
   let state = cache.state();
@@ -163,7 +165,6 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
     }
     since = page.cursor;
   }
-  purgeTrash(cache, now());
 
   // A staged write is based on a revision. When the server has moved its item on, the two
   // diverged while this machine was not looking, and the entry is marked from the item the cache holds.
