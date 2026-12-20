@@ -190,11 +190,15 @@ describe("no plain text on disk", () => {
 
     // Every byte of ~/.dropitx: the cache folder, and nothing else it might have written.
     const files = filesUnder(join(env.home(), ".dropitx"));
-    // The server's last answers, the accepted versions, the one kept aside, the one in the trash, and the state.
+    // The server's last answers, the accepted versions, the one kept aside, the copies in the trash, and the state.
     expect(files.filter((path) => path.includes("/items/")).length).toBeGreaterThanOrEqual(4);
     // The plan with its conflict copy, and the conflict copy of the links note.
     expect(files.filter((path) => path.includes("/accepted/"))).toHaveLength(3);
-    expect(files.filter((path) => path.includes("/trash/"))).toEqual([join(env.home(), ".dropitx", "vaults", VAULT_2, "trash", `${linkItem.id}.json`)]);
+    // Three copies in the trash, one file per container under the folder of its item (section 9): the text the plan had before a version from the server took it, the text the links note had before one took it, and the last version of the links note at its delete.
+    const trashed = files.filter((path) => path.includes("/trash/"));
+    expect(trashed).toHaveLength(3);
+    expect(trashed.filter((path) => path.includes(join("trash", linkItem.id)))).toHaveLength(2);
+    for (const path of trashed) expect(path).toMatch(/\/trash\/[0-9a-f-]{36}\/[0-9a-f]{64}\.json$/);
     expect(files.filter((path) => path.includes("/refused/"))).toEqual([join(env.home(), ".dropitx", "vaults", VAULT_2, "refused", `${aside.id}.json`)]);
     for (const path of files) {
       // A file is named by an id or by its role, never by a note.

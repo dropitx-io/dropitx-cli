@@ -10,23 +10,28 @@
  *   machine pushed and the server accepted. Only these are shown and searched.
  * - `refused/<id>.json`: a version the check refused, kept aside for an item this machine
  *   has no version of its own for.
- * - `trash/<id>.json`: the last version this machine synced of a deleted item, kept for 30
- *   days, with the time of its tombstone.
+ * - `trash/<id>/<sha256>.json`: the copies the trash keeps of an item, one per container:
+ *   the last version this machine synced before a tombstone, and the last version it
+ *   synced when a version from the server took the note with another text. Each with the
+ *   day it came and why; each stays 30 days from that day. A vault keeps at most 1,000
+ *   copies and 1 GiB of them. (`trash/<id>.json`, from before copies were kept apart, is
+ *   still read.)
  * - `state.json`: the cursor, the time of the last pull, the outbox (the writes this
  *   machine made that the server has not accepted yet, each sealed), the highest save count
- *   synced for each item, the last containers synced for each item, and the marks.
+ *   synced for each item, the last containers synced for each item, the marks, and the
+ *   items a live version arrived for over a tombstone.
  *
  * New folders are 0700 and new files 0600. Every write goes to a temp file in the same
  * folder and is then renamed over its target, so a run that stops midway leaves either
  * the old file or the new one.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { toVaultChange, type VaultChange, type VaultItem } from "./client.js";
-import { isItemId, type Mark, STATE_MARKS } from "./format.js";
+import { ITEM_MAX_CONTAINER_BYTES, isItemId, type Mark, STATE_MARKS } from "./format.js";
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -95,7 +100,12 @@ export interface PendingChange {
 }
 
 export interface VaultState {
-  v: 1;
+  /**
+   * The version of the state file. This version writes 2: a state file an older CLI cannot
+   * read (its reader takes 1 only), so a note never loses its mark to one. Version 1 is
+   * still read: a machine can move here from an older CLI.
+   */
+  v: 1 | 2;
   vault_id: string;
   cursor: number;
   pulled_at: string | null;
@@ -112,6 +122,14 @@ export interface VaultState {
   containers: Record<string, string[]>;
   /** For each item id, the marks of section 9 that outlive a command: names from STATE_MARKS. */
   marks: Record<string, Mark[]>;
+  /**
+   * The item ids a live version arrived for while this machine held the item as a
+   * tombstone: the last synced state on this machine for it was a tombstone, so the check
+   * marks the note "back after a delete" when it takes that version (section 9). Each
+   * leaves the list when the check takes a version of it, or when a push of this machine's
+   * makes the item live. Absent when there are none, and in a state file written before this field.
+   */
+  cameBack?: string[];
 }
 
 /** The most containers the state remembers for one item (format document, section 9: at least the last 128). */
@@ -127,11 +145,33 @@ export function withContainer(hashes: readonly string[] | undefined, ...added: r
   return next.length > CONTAINERS_KEPT ? next.slice(next.length - CONTAINERS_KEPT) : next;
 }
 
-/** A deleted note as the trash keeps it: the last version this machine synced for the item, and when the server deleted it. Ciphertext only. */
-export interface TrashEntry {
+/**
+ * A copy the trash keeps, as ciphertext: a version of an item, the day it came to the trash
+ * on this machine, and why. It stays 30 days from that day.
+ */
+export interface TrashCopy {
   item: VaultItem;
-  deletedAt: string;
+  /** When the copy came to the trash on this device: its 30 days count from this time. */
+  cameAt: string;
+  /**
+   * `delete`: the last version this machine synced of the item before a tombstone.
+   * `replaced`: the last version it synced when a version from the server took the note
+   * with another text.
+   */
+  why: "delete" | "replaced";
 }
+
+/** What adding a copy to the trash answered (format document, section 9, "Deletes"). */
+export type TrashAnswer = "written" | "there" | "failed";
+
+/** The most the trash of one vault keeps (format document, section 9, "Deletes"): at most 1,000 copies and at most 1 GiB. */
+export const TRASH_MAX_COPIES = 1_000;
+export const TRASH_MAX_BYTES = 1024 * 1024 * 1024;
+export interface TrashLimits {
+  copies: number;
+  bytes: number;
+}
+const TRASH_LIMITS: TrashLimits = { copies: TRASH_MAX_COPIES, bytes: TRASH_MAX_BYTES };
 
 /** An item as the cache holds it: a live one in full, or a tombstone's record. */
 export type CachedItem = { kind: "live"; item: VaultItem } | { kind: "deleted"; id: string; revision: number; seq: number };
@@ -152,6 +192,21 @@ export function cachedSeq(item: CachedItem | null): number {
 export function containerSha256(item: { blob: string }): string | null {
   const container = decodeStrictBase64(item.blob);
   return container === null ? null : createHash("sha256").update(container).digest("hex");
+}
+
+/** The bytes of the container a stored item holds, from the length of its base64 blob: no container is decoded for it. */
+const containerBytesOf = (item: { blob: string }): number => Math.floor((item.blob.length * 3) / 4) - (item.blob.endsWith("==") ? 2 : item.blob.endsWith("=") ? 1 : 0);
+
+/** A copy of the trash from the JSON of `trash/<id>/<sha256>.json`: a version, the day it came, and why. */
+function toTrashCopy(raw: unknown): TrashCopy {
+  if (!isObject(raw) || !isText(raw.came_at) || Number.isNaN(Date.parse(raw.came_at)) || (raw.why !== "delete" && raw.why !== "replaced")) throw new Error("shape");
+  return { item: toVersion(raw.item), cameAt: raw.came_at, why: raw.why };
+}
+
+/** A copy as a trash made before copies were kept apart holds it (`trash/<id>.json`): the copy of a delete, with the day given, which is the day of the file. */
+function toOldTrashCopy(raw: unknown, cameAt: string): TrashCopy {
+  if (!isObject(raw) || !isText(raw.deleted_at) || Number.isNaN(Date.parse(raw.deleted_at))) throw new Error("shape");
+  return { item: toVersion(raw.item), cameAt, why: "delete" };
 }
 
 /** Where every vault's cache lives, under the home folder, resolved on every call (as config.ts resolves its file). */
@@ -232,6 +287,19 @@ function toMarks(raw: unknown): Record<string, Mark[]> {
   return marks;
 }
 
+/** `came_back` from JSON: item ids, each once. Absent reads as none. */
+function toCameBack(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || !raw.every((id) => isText(id) && isItemId(id)) || new Set(raw).size !== raw.length) throw new Error("shape");
+  return raw as string[];
+}
+
+/** A list of item ids without `id`: none left reads as undefined. */
+export function withoutId(ids: readonly string[] | undefined, id: string): string[] | undefined {
+  const rest = ids?.filter((one) => one !== id) ?? [];
+  return rest.length === 0 ? undefined : rest;
+}
+
 /** Writes a file whole: into a temp file in the same folder, then renamed over the target. A failed write leaves the target as it was. */
 function writeFileAtomic(target: string, data: string): void {
   const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
@@ -251,10 +319,18 @@ function writeFileAtomic(target: string, data: string): void {
 export class VaultCache {
   /** The folder of this vault's cache. Nothing is made until the first write. */
   readonly dir: string;
+  /** How many copies the trash holds and how many bytes they take: counted the first time a run asks, and forgotten at each change. */
+  private trashUsage: { copies: number; bytes: number } | null = null;
+  /** The lines about files of the trash that a run skipped, each once: the command shows them. */
+  private skippedFiles: string[] = [];
+  /** The paths already said: a file is said once, whatever counts the trash again. */
+  private saidPaths = new Set<string>();
 
   constructor(
     readonly vaultId: string,
     readonly root: string = vaultsRoot(),
+    /** The bounds of the trash: the format's own, unless a test names smaller ones. */
+    readonly trashLimits: TrashLimits = TRASH_LIMITS,
   ) {
     if (!isItemId(vaultId)) throw new CacheError("That is not a vault id.");
     this.dir = join(root, vaultId);
@@ -278,14 +354,17 @@ export class VaultCache {
     try {
       text = readFileSync(file, "utf8");
     } catch (error) {
-      if (isMissing(error)) return { v: 1, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
+      if (isMissing(error)) return { v: 2, vault_id: this.vaultId, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
       throw new CacheError(`The local state of this vault cannot be read: ${file} (${errorCode(error)}). Nothing was changed. The writes this machine staged wait in that file, so do not delete it: make it readable, then run the command again.`);
     }
     try {
       const raw: unknown = JSON.parse(text);
-      if (!isObject(raw) || raw.v !== 1 || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
+      if (!isObject(raw) || (raw.v !== 1 && raw.v !== 2) || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
-      return { v: 1, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
+      const cameBack = toCameBack(raw.came_back);
+      const state: VaultState = { v: raw.v, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
+      if (cameBack !== undefined) state.cameBack = cameBack;
+      return state;
     } catch {
       throw new CacheError(`The local state of this vault cannot be read: ${file}.`);
     }
@@ -302,16 +381,37 @@ export class VaultCache {
     let counts: Record<string, number>;
     let containers: Record<string, string[]>;
     let marks: Record<string, Mark[]>;
+    let cameBack: string[] | undefined;
     try {
       counts = toCounts(state.counts);
       containers = toHashes(state.containers);
       marks = toMarks(state.marks);
+      cameBack = toCameBack(state.cameBack === undefined ? undefined : [...state.cameBack]);
     } catch {
-      throw new CacheError("The counts, the containers or the marks of this vault cannot be stored.");
+      throw new CacheError("The counts, the containers, the marks or the items that came back of this vault cannot be stored.");
     }
     mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    const json = JSON.stringify({ v: 1, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks });
+    const json = JSON.stringify({ v: 2, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks, ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }) });
     writeFileAtomic(join(this.dir, STATE_FILE), json);
+  }
+
+  /**
+   * The lines about files of the trash that this run skipped: a file that is not a copy,
+   * a copy that cannot be read. Each is skipped with one line, and nothing stops: the
+   * trash of a vault in use holds what it holds. The lines are taken, so a command says
+   * each once.
+   */
+  takeSkippedFiles(): string[] {
+    const said = this.skippedFiles;
+    this.skippedFiles = [];
+    return said;
+  }
+
+  /** Remembers one line about a file of the trash that was skipped, once per file. */
+  private skip(line: string, path: string): void {
+    if (this.saidPaths.has(path)) return;
+    this.saidPaths.add(path);
+    this.skippedFiles.push(line);
   }
 
   /** Stores an item as the server answered it: a live one in full, a tombstone as its record. */
@@ -319,6 +419,11 @@ export class VaultCache {
     const record = change.deleted ? { id: change.id, revision: change.revision, seq: change.seq, deleted: true } : change;
     mkdirSync(join(this.dir, ITEMS), { recursive: true, mode: DIR_MODE });
     writeFileAtomic(this.file(ITEMS, change.id), JSON.stringify(record));
+  }
+
+  /** Forgets what the server answered last for an item: it said it holds no row for the id (404 item_not_found). */
+  removeItem(id: string): void {
+    this.remove(ITEMS, id);
   }
 
   /** An item of the cache, or null when it has none. */
@@ -371,26 +476,261 @@ export class VaultCache {
     return this.ids(REFUSED);
   }
 
-  /** The last version of a deleted item, as the trash keeps it; null when there is none. */
-  trash(id: string): TrashEntry | null {
-    return readJson(this.file(TRASH, id), (raw) => {
-      if (!isObject(raw) || !isText(raw.deleted_at) || Number.isNaN(Date.parse(raw.deleted_at))) throw new Error("shape");
-      return { item: toVersion(raw.item), deletedAt: raw.deleted_at };
-    }, `The trash entry for item ${id} cannot be read`);
+  /**
+   * The trash is looked at itself before any path under it is used. Every path under
+   * `trash/` goes through it: when it is a symbolic link, nothing under it may be read,
+   * listed, written or deleted, and the refusal is the one sentence every link in the
+   * cache gets. Answers the folder of the trash.
+   */
+  private trashRoot(): string {
+    const root = join(this.dir, TRASH);
+    kindOf(root);
+    return root;
   }
 
-  /** Keeps a deleted item's last version. An entry for the same item is replaced: the trash keeps the last container. */
-  saveTrash(entry: TrashEntry): void {
-    mkdirSync(join(this.dir, TRASH), { recursive: true, mode: DIR_MODE });
-    writeFileAtomic(this.file(TRASH, entry.item.id), JSON.stringify({ item: entry.item, deleted_at: entry.deletedAt }));
+  /**
+   * What a path of the trash holds, for the question "is this a copy?": `file` when it is
+   * a regular file that shares nothing with another name, `folder` for a folder, null when
+   * it is not there. A file whose `nlink` is over 1 is a hard link, to a file that may live
+   * outside the vault; a copy the CLI writes always has `nlink` 1, so it is not a copy. It
+   * is skipped with one line: nothing is read through it, and a copy that must be written
+   * at its path removes the name first.
+   */
+  private trashEntryKind(path: string): "file" | "folder" | null {
+    const stats = statsOf(path);
+    if (stats === null) return null;
+    if (stats.isSymbolicLink()) throw linkRefusal(path);
+    if (stats.isFile() && stats.nlink > 1) {
+      this.skip(`Skipped a copy of the trash that is a hard link: ${path}.`, path);
+      return null;
+    }
+    return stats.isDirectory() ? "folder" : "file";
   }
 
+  /** Removes the name of a file of the trash that shares its file with another name, so a copy written next at that path is a file of its own. */
+  private unlinkSharedName(path: string): void {
+    const stats = statsOf(path);
+    if (stats !== null && !stats.isSymbolicLink() && stats.isFile() && stats.nlink > 1) unlinkSync(path);
+  }
+
+  /**
+   * Every copy the trash holds for the item, the one that came first first; none when it
+   * holds none. A file of the trash that is not a readable copy is skipped with one line,
+   * and nothing is read through a link.
+   */
+  trashCopies(id: string): TrashCopy[] {
+    const root = this.trashRoot();
+    const old = this.oldCopy(id);
+    const copies: TrashCopy[] = old === null ? [] : [old];
+    const dir = join(root, id);
+    if (this.trashEntryKind(dir) === "folder") {
+      for (const name of listed(dir)) {
+        if (!name.endsWith(".json")) continue;
+        if (this.trashEntryKind(join(dir, name)) !== "file") continue;
+        const file = join(dir, name);
+        let copy: TrashCopy | null = null;
+        try {
+          copy = readJson(file, toTrashCopy, `The trash copy for item ${id} cannot be read`);
+        } catch (error) {
+          if (!(error instanceof CacheError)) throw error;
+          this.skip(`Skipped a copy of the trash that cannot be read: ${file}.`, file);
+        }
+        if (copy !== null) copies.push(copy);
+      }
+    }
+    // By the day each came; copies that came in one instant (one clock for a whole test) by the version's seq.
+    return copies.sort((left, right) => left.cameAt.localeCompare(right.cameAt) || left.item.seq - right.item.seq || (left.item.blob < right.item.blob ? -1 : 1));
+  }
+
+  /** The copy of the delete: the last version this machine synced of the item before a tombstone, the last that came. Null when the trash holds none for the id. */
+  trash(id: string): TrashCopy | null {
+    let last: TrashCopy | null = null;
+    for (const copy of this.trashCopies(id)) if (copy.why === "delete") last = copy;
+    return last;
+  }
+
+  /**
+   * Whether a copy of that container is in the trash for the item: a file at the copy's
+   * path counts when it reads as a copy of that container, and so does the old layout's
+   * copy. Anything else there — a file that is not a copy, a copy of another container, a
+   * file that cannot be read just now — is not there, and the copy is written over it.
+   */
+  hasTrashCopy(id: string, hash: string): boolean {
+    this.trashRoot();
+    const file = this.copyFile(id, hash);
+    if (this.trashEntryKind(file) === "file") {
+      let copy: TrashCopy | null = null;
+      try {
+        copy = readJson(file, toTrashCopy, `The trash copy for item ${id} cannot be read`);
+      } catch (error) {
+        if (!(error instanceof CacheError)) throw error;
+        this.skip(`Skipped a copy of the trash that cannot be read: ${file}.`, file);
+      }
+      if (copy !== null && containerSha256(copy.item) === hash) return true;
+    }
+    const old = this.oldCopy(id);
+    return old !== null && containerSha256(old.item) === hash;
+  }
+
+  /**
+   * The one way into the trash (section 9, "Deletes"). A copy of that container already in
+   * the trash: `there`, and nothing is written. Written now: `written`. Not written, and
+   * nothing changed: `failed`, because the trash cannot take it: it holds 1,000 copies or
+   * 1 GiB already, or the container is over the size limit of section 3.
+   *
+   * A write that fails throws, and the copy is not there: nothing that needed it may go on
+   * as if it were.
+   *
+   * With `bounds` false the bounds are not asked, and the copy is written whatever the
+   * trash holds. A tombstone's copy is written so, as it was before the bounds existed:
+   * that a full trash stops a tombstone too is not built yet.
+   */
+  addTrashCopy(item: VaultItem, why: TrashCopy["why"], now: Date, opts: { bounds?: boolean } = {}): TrashAnswer {
+    const hash = containerSha256(item);
+    if (hash === null) return "failed";
+    if (this.hasTrashCopy(item.id, hash)) return "there";
+    const json = JSON.stringify({ item, came_at: now.toISOString(), why });
+    if (opts.bounds !== false && !this.trashHasRoom(item, Buffer.byteLength(json))) return "failed";
+    const trashDir = this.trashRoot();
+    // The folder the copy goes into is looked at without following a link: a link there is refused.
+    kindOf(join(trashDir, item.id));
+    mkdirSync(join(trashDir, item.id), { recursive: true, mode: DIR_MODE });
+    const target = this.copyFile(item.id, hash);
+    // A copy is a file of its own: the name of a hard link goes first, and the file it shared keeps its content.
+    this.unlinkSharedName(target);
+    writeFileAtomic(target, json);
+    this.trashUsage = null;
+    return "written";
+  }
+
+  /** Removes the copy of that container. The folder of the item goes with its last copy. */
+  removeTrashCopy(id: string, hash: string): void {
+    this.trashRoot();
+    try {
+      unlinkSync(this.copyFile(id, hash));
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+    const old = this.file(TRASH, id);
+    const entry = this.oldCopy(id);
+    if (entry !== null && containerSha256(entry.item) === hash) unlinkSync(old);
+    this.removeEmptyFolder(join(this.dir, TRASH, id));
+    this.trashUsage = null;
+  }
+
+  /**
+   * Removes every copy of the item that reads as a copy: the old layout's file, each copy
+   * in the folder of the copies, and the folder itself when it holds no .json file. A file
+   * that was skipped because it could not be read stays: a later command reads it again,
+   * and says so.
+   */
   removeTrash(id: string): void {
-    this.remove(TRASH, id);
+    this.trashRoot();
+    const old = this.file(TRASH, id);
+    if (this.oldCopy(id) !== null) unlinkSync(old);
+    const dir = join(this.dir, TRASH, id);
+    if (kindOf(dir) === "folder") {
+      const names = listed(dir);
+      if (!names.some((name) => name.endsWith(".json"))) {
+        rmSync(dir, { recursive: true, force: true });
+      } else {
+        for (const name of names) {
+          if (!name.endsWith(".json")) continue;
+          const file = join(dir, name);
+          if (this.trashEntryKind(file) !== "file") continue;
+          let copy: TrashCopy | null = null;
+          try {
+            copy = readJson(file, toTrashCopy, `The trash copy for item ${id} cannot be read`);
+          } catch (error) {
+            if (!(error instanceof CacheError)) throw error;
+            this.skip(`Skipped a copy of the trash that cannot be read: ${file}.`, file);
+          }
+          if (copy !== null) unlinkSync(file);
+        }
+        this.removeEmptyFolder(dir);
+      }
+    }
+    this.trashUsage = null;
   }
 
+  /** The item ids the trash holds a copy of. */
   trashIds(): string[] {
-    return this.ids(TRASH);
+    const root = this.trashRoot();
+    const ids = new Set<string>();
+    for (const name of listed(root)) {
+      if (name.endsWith(".json") && isItemId(name.slice(0, -5))) ids.add(name.slice(0, -5));
+      else if (isItemId(name) && this.trashEntryKind(join(root, name)) === "folder" && listed(join(root, name)).some((file) => file.endsWith(".json"))) ids.add(name);
+    }
+    return [...ids].sort();
+  }
+
+  /** The copy a trash made before copies were kept apart holds for the item (`trash/<id>.json`): the copy of a delete, with the day of the file. Null when there is none. */
+  private oldCopy(id: string): TrashCopy | null {
+    this.trashRoot();
+    const old = this.file(TRASH, id);
+    if (this.trashEntryKind(old) !== "file") return null;
+    try {
+      return readJson(old, (raw) => toOldTrashCopy(raw, statSync(old).mtime.toISOString()), `The trash copy for item ${id} cannot be read`);
+    } catch (error) {
+      if (!(error instanceof CacheError)) throw error;
+      this.skip(`Skipped a copy of the trash that cannot be read: ${old}.`, old);
+      return null;
+    }
+  }
+
+  /** The file of one copy, `trash/<id>/<sha256>.json`: nothing but an item id and a container hash becomes a path part. */
+  private copyFile(id: string, hash: string): string {
+    this.file(TRASH, id);
+    if (!SHA256.test(hash)) throw new CacheError("That is not the hash of a container.");
+    return join(this.dir, TRASH, id, `${hash}.json`);
+  }
+
+  /** Whether the trash can take one copy more: a container not over the size limit of section 3, and room under both bounds. */
+  private trashHasRoom(item: VaultItem, fileBytes: number): boolean {
+    if (containerBytesOf(item) > ITEM_MAX_CONTAINER_BYTES) return false;
+    const holds = this.trashHolds();
+    return holds.copies < this.trashLimits.copies && holds.bytes + fileBytes <= this.trashLimits.bytes;
+  }
+
+  /** What the trash holds now: its copies and their bytes. Counted once a run, and forgotten at each change. */
+  private trashHolds(): { copies: number; bytes: number } {
+    if (this.trashUsage === null) {
+      let copies = 0;
+      let bytes = 0;
+      const root = this.trashRoot();
+      for (const name of listed(root)) {
+        const path = join(root, name);
+        const kind = this.trashEntryKind(path);
+        if (kind === "file") {
+          // A file of the old layout (trash/<id>.json) is a copy. One that is not (.DS_Store, a temp file of a write that was killed) is skipped, with one warning line.
+          if (name.endsWith(".json")) {
+            copies += 1;
+            bytes += lstatSync(path).size;
+          } else {
+            this.skip(`Skipped a file of the trash that is not a copy: ${path}.`, path);
+          }
+        } else if (kind === "folder") {
+          for (const file of listed(path)) {
+            const inner = join(path, file);
+            if (this.trashEntryKind(inner) === "file" && file.endsWith(".json")) {
+              copies += 1;
+              bytes += lstatSync(inner).size;
+            }
+          }
+        }
+      }
+      this.trashUsage = { copies, bytes };
+    }
+    return this.trashUsage;
+  }
+
+  /** Removes a folder when it holds nothing. */
+  private removeEmptyFolder(dir: string): void {
+    try {
+      if (listed(dir).length === 0) rmdirSync(dir);
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
   }
 
   private writeVersion(folder: string, item: VaultItem): void {
@@ -429,6 +769,45 @@ function toVersion(raw: unknown): VaultItem {
 
 /** A read error that says only that the file is not there (or the folder it is in). */
 const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
+
+/** The names in a folder: none when the folder is not there yet. A folder that cannot be read is an error, never an empty list. */
+function listed(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw new CacheError(`A folder of this vault's cache cannot be read: ${dir} (${errorCode(error)}). Nothing was changed: make it readable, then run the command again.`);
+  }
+}
+
+/**
+ * Reads a path of the vault's cache without following a link: null when it is not there,
+ * its stats otherwise. Every read of the cache goes through this or `kindOf`.
+ */
+function statsOf(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw new CacheError(`A folder of this vault's cache cannot be read: ${path} (${errorCode(error)}). Nothing was changed: make it readable, then run the command again.`);
+  }
+}
+
+/** The one refusal for a symbolic link in the vault's cache. */
+const linkRefusal = (path: string): CacheError =>
+  new CacheError(`${path} is a symbolic link, so nothing was read through it and nothing was written over it. Nothing was changed: remove the link, then run the command again.`);
+
+/**
+ * What a path of the vault's cache holds, looked at without following a link: null when it
+ * is not there, `file` or `folder` otherwise. A symbolic link is refused: nothing is read
+ * through it and nothing is written over it, and the message says so.
+ */
+function kindOf(path: string): "file" | "folder" | null {
+  const stats = statsOf(path);
+  if (stats === null) return null;
+  if (stats.isSymbolicLink()) throw linkRefusal(path);
+  return stats.isDirectory() ? "folder" : "file";
+}
 
 /** The system's own code of a read error (EACCES, EISDIR, ...): it says what is wrong, and it is never a path, a title or text of a note. */
 const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException | undefined)?.code ?? "unknown error";

@@ -10,7 +10,9 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { unlockAccountKey } from "../../src/account-key.js";
 import { type UnlockedAccount } from "../../src/account-key.js";
 import { createServer } from "../../src/mcp-server.js";
-import { VaultCache } from "../../src/vault/cache.js";
+import { VaultCache, TRASH_MAX_COPIES } from "../../src/vault/cache.js";
+import { type VaultItem } from "../../src/vault/client.js";
+import { MARKS } from "../../src/vault/format.js";
 import { type FakeApi, itemId, PASSPHRASE, spellings, startFakeApi, VAULT_1, VAULT_2 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -27,6 +29,8 @@ const text = (result: ToolResult): string => result.content.map((part) => part.t
 
 /** A note as a client that follows the format writes it: the save count after the format's keys and before the properties. */
 const note = (path: string, body = "Body.", extra = "", count = 1): string => `---\npath: ${path}\n${extra}dx-save-count: ${count}\n---\n${body}\n`;
+/** A copy of a text some note had earlier, as a vault in use for a month holds many. */
+const earlier = (n: number): VaultItem => ({ id: itemId(900), revision: 1, seq: n + 1, deleted: false, enc_version: 1, size_bytes: 300, created_at: "c", updated_at: "u", dek_wrapped: "A".repeat(80), blob: Buffer.from(`an earlier text, number ${n}`).toString("base64") });
 /** The line a piece of a note's stored text is on, counted from the start of that text. */
 const lineOf = (text: string, needle: string): number => text.slice(0, text.indexOf(needle)).split("\n").length;
 const ITEM = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -79,6 +83,12 @@ describe("the registry", () => {
     expect(Object.keys((tools.find((tool) => tool.name === "vault_read")!.inputSchema.properties as object)).sort()).toEqual(["path", "vault"]);
     expect(Object.keys((tools.find((tool) => tool.name === "vault_write")!.inputSchema.properties as object)).sort()).toEqual(["body", "expected_revision", "path", "properties", "tags", "title", "vault"]);
     expect(Object.keys((tools.find((tool) => tool.name === "vault_backlinks")!.inputSchema.properties as object)).sort()).toEqual(["path", "vault"]);
+  });
+
+  it("the description of vault_read names every mark its result can carry", async () => {
+    const { tools } = await client.listTools();
+    const description = tools.find((tool) => tool.name === "vault_read")!.description!;
+    for (const mark of MARKS) expect(description, mark).toContain(mark);
   });
 });
 
@@ -242,7 +252,7 @@ describe("vault_write", () => {
     const result = parsed(
       await call("vault_write", { path: "ideas/new.md", body: "First body.", title: "New idea", tags: ["work", "idea"], properties: { owner: "Dana", estimate: 3 } }),
     );
-    expect(result).toEqual({ path: "ideas/new.md", item_id: expect.stringMatching(ITEM), revision: 1, pushed: true, pushed_back: [] });
+    expect(result).toEqual({ path: "ideas/new.md", item_id: expect.stringMatching(ITEM), revision: 1, pushed: true, pushed_back: [], notes_behind: [] });
     expect(pushes()).toEqual([{ path: expect.stringMatching(/\/items\/[0-9a-f-]{36}$/), expected: "0" }]);
     const id = result.item_id as string;
     expect(await liveText(id)).toBe("---\npath: ideas/new.md\ntitle: New idea\ntags: [work, idea]\ndx-save-count: 1\nowner: Dana\nestimate: 3\n---\nFirst body.");
@@ -253,11 +263,11 @@ describe("vault_write", () => {
     await api.seal(VAULT_1, note("a.md", "Server one."), { id: itemId(1) });
     await call("vault_read", { path: "a.md" });
     const implicit = parsed(await call("vault_write", { path: "a.md", body: "Local two." }));
-    expect(implicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 2, pushed: true, pushed_back: [] });
+    expect(implicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 2, pushed: true, pushed_back: [], notes_behind: [] });
     expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "1" }]);
 
     const explicit = parsed(await call("vault_write", { path: "a.md", body: "Local three.", expected_revision: 2 }));
-    expect(explicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, pushed_back: [] });
+    expect(explicit).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, pushed_back: [], notes_behind: [] });
     expect(pushes()[1]).toEqual({ path: expect.stringContaining(itemId(1)), expected: "2" });
     // The server's note counts 1: each write is one over what it is based on.
     expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 3\n---\nLocal three.");
@@ -291,6 +301,7 @@ describe("vault_write", () => {
       current_revision: 2,
       error: expect.stringContaining("changed on the server"),
       pushed_back: [],
+      notes_behind: [],
     });
     expect(result.error).toContain(copyPath);
     expect(await liveText(itemId(1))).toBe(note("a.md", "Edited elsewhere.", "", 2));
@@ -307,7 +318,7 @@ describe("vault_write", () => {
     await call("vault_read", { path: "a.md" });
     api.tombstone(VAULT_1, itemId(1));
     const result = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
-    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true, pushed_back: [] });
+    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true, pushed_back: [], notes_behind: [] });
     // The PUT named the tombstone's revision, and no second item was made.
     expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "2" }]);
     expect(await liveText(itemId(1))).toBe("---\npath: a.md\ndx-save-count: 2\n---\nEdited here.");
@@ -322,7 +333,7 @@ describe("vault_write", () => {
     await call("vault_read", { path: "a.md" });
     api.tombstone(VAULT_1, itemId(1));
     const result = parsed(await call("vault_write", { path: "a.md", body: "Edited here.", expected_revision: 1 }));
-    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true, restored_path: "a 2.md", pushed_back: [] });
+    expect(result).toEqual({ path: "a.md", item_id: itemId(1), revision: 3, pushed: true, restored_after_delete: true, restored_path: "a 2.md", pushed_back: [], notes_behind: [] });
     expect(pushes()).toEqual([{ path: expect.stringContaining(itemId(1)), expected: "2" }]);
     expect(await liveText(itemId(1))).toBe("---\npath: a 2.md\ndx-save-count: 2\n---\nEdited here.");
     expect(await liveText(itemId(2))).toBe("---\npath: A.md\ndx-save-count: 1\n---\nThe twin.\n");
@@ -404,6 +415,22 @@ describe("vault_write", () => {
     expect((await pushUnlocked(cache, { unlock: async () => account })).pushed).toHaveLength(1);
     expect(await liveText(result.item_id as string)).toBe("---\npath: a.md\ndx-save-count: 1\n---\nKept here.");
   });
+
+  it("a write that is carried names the notes of the vault the trash still leaves behind, beside its own facts", async () => {
+    await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+    await call("vault_read", { path: "a.md" });
+    // The trash is filled to its bound, so the change of a.md from another device can no longer be taken: the note is marked.
+    const cache = new VaultCache(VAULT_1);
+    for (let n = 0; n < TRASH_MAX_COPIES; n++) {
+      expect(cache.addTrashCopy(earlier(n), "replaced", new Date("2026-12-17T14:00:00Z"), { bounds: false }), `copy ${n}`).toBe("written");
+    }
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", "", 2), { saveCount: 2 });
+    await call("vault_read", { path: "a.md" });
+    // The write of another note goes out; the result carries the notes of the vault still behind, so an agent that calls it can tell the user.
+    const result = parsed(await call("vault_write", { path: "b.md", body: "Written here." }));
+    expect(result).toEqual({ path: "b.md", item_id: expect.stringMatching(ITEM), revision: 1, pushed: true, pushed_back: [], notes_behind: [{ id: itemId(1), path: "a.md" }] });
+    // The 1,000 copies the trash is filled with take longer than the default limit when the suite runs together.
+  }, 30_000);
 
   it("the limits: an invalid or too long path, a body over 8 MiB, more than 100 tags or a tag that is not one, properties over 64 KiB or holding the format's keys", async () => {
     const cases: { args: Record<string, unknown>; why: string }[] = [
@@ -536,7 +563,7 @@ describe("what a tool changed in the vault", () => {
     // The result says it is a conflict, where the copy is, and that it is kept: the guide promises the first two.
     const keptPath = made.conflict_copy_path as string;
     expect(keptPath).toMatch(/^a \(conflict copy \d{4}-\d{2}-\d{2} \d{6} UTC\)\.md$/);
-    expect(made).toEqual({ path: "a.md", item_id: itemId(1), revision: 1, pushed: false, conflict: true, conflict_copy_path: keptPath, kept: true, error: expect.stringContaining("It is kept on this machine and is not pushed again."), pushed_back: [] });
+    expect(made).toEqual({ path: "a.md", item_id: itemId(1), revision: 1, pushed: false, conflict: true, conflict_copy_path: keptPath, kept: true, error: expect.stringContaining("It is kept on this machine and is not pushed again."), pushed_back: [], notes_behind: [] });
     expect(String(made.error)).toContain(keptPath);
     const listed = (parsed(await call("vault_search", { query: "" })).results as { path: string; marked: boolean }[]).filter((found) => found.path === keptPath).map((found) => [found.path, found.marked]);
     expect(listed).toEqual([[keptPath, true]]);

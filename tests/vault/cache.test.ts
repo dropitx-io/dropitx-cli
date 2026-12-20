@@ -6,11 +6,12 @@
  * file and a rename; new files are 0600 and new folders 0700.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { CacheError, CONTAINERS_KEPT, containerSha256, type PendingChange, VaultCache, vaultDir, vaultsRoot, withContainer } from "../../src/vault/cache.js";
 import { type VaultItem } from "../../src/vault/client.js";
+import { ITEM_MAX_CONTAINER_BYTES, type Mark } from "../../src/vault/format.js";
 import { itemId, startFakeApi, VAULT_1 } from "../fake-api.js";
 import { useIsolatedHome } from "../helpers.js";
 
@@ -74,8 +75,26 @@ describe("where the cache lives", () => {
 
 describe("state", () => {
   it("is read before it exists: cursor 0, no pull time, an empty outbox, no counts, and nothing is written for a read", () => {
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} });
+    expect(cache.state()).toEqual({ v: 2, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} });
     expect(existsSync(vaultsRoot())).toBe(false);
+  });
+
+  it("the state file is written as version 2, which an older CLI refuses; versions 1 and 2 are both read", () => {
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 4, pulled_at: null, outbox: [pending(1)], counts: {}, containers: {}, marks: {} });
+    const saved = JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8"));
+    expect(saved.v).toBe(2);
+    expect(cache.state().cursor).toBe(4);
+    // What a CLI of main wrote, an older state of version 1, is read too: the machine can move to this version.
+    mkdirSync(vaultDir(VAULT_1), { recursive: true });
+    writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ v: 1, vault_id: VAULT_1, cursor: 7, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} }));
+    expect(cache.state().cursor).toBe(7);
+  });
+
+  it("a state file of a version that is neither 1 nor 2 is not a state this version can read", () => {
+    mkdirSync(vaultDir(VAULT_1), { recursive: true });
+    writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ v: 3, vault_id: VAULT_1, cursor: 1, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} }));
+    expect(() => cache.state()).toThrow(CacheError);
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).cursor).toBe(1);
   });
 
   it("round-trips through state.json, which holds exactly the eight keys and the sealed outbox entries", () => {
@@ -90,7 +109,7 @@ describe("state", () => {
     expect(saved.counts).toEqual({ [itemId(3)]: 5 });
     expect(saved.containers).toEqual({ [itemId(3)]: ["b".repeat(64)] });
     expect(saved.marks).toEqual({ [itemId(3)]: ["refused-version"] });
-    expect(cache.state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, containers: { [itemId(3)]: ["b".repeat(64)] }, marks: { [itemId(3)]: ["refused-version"] } });
+    expect(cache.state()).toEqual({ v: 2, vault_id: VAULT_1, cursor: 12, pulled_at: "2026-12-17T15:00:00.000Z", outbox: [pending(1), pending(2, "conflict"), back], counts: { [itemId(3)]: 5 }, containers: { [itemId(3)]: ["b".repeat(64)] }, marks: { [itemId(3)]: ["refused-version"] } });
   });
 
   it("a state file without `counts`, `containers` and `marks` reads as empty ones", () => {
@@ -119,6 +138,32 @@ describe("state", () => {
       expect(() => cache.saveState(state as never), JSON.stringify(state)).toThrow(CacheError);
       writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify(state));
       expect(() => cache.state(), JSON.stringify(state)).toThrow(CacheError);
+    }
+  });
+
+  it("every mark of section 9 is a state: it is written and read back, each name as the format has it", () => {
+    const marks: Record<string, Mark[]> = {
+      [itemId(1)]: ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere"],
+    };
+    cache.saveState({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks });
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).marks).toEqual(marks);
+    expect(cache.state().marks).toEqual(marks);
+  });
+
+  it("`came_back`, the items a live version arrived for while this machine held them as tombstones: a state without it reads as none, one with it keeps the ids, and another shape is not a state", () => {
+    const base = { v: 1 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
+    // Nothing came back: the file does not say so, as one written before the field does not.
+    cache.saveState(base);
+    expect(Object.keys(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")))).toEqual(["v", "vault_id", "cursor", "pulled_at", "outbox", "counts", "containers", "marks"]);
+    expect(cache.state().cameBack).toBeUndefined();
+    // An item came back.
+    cache.saveState({ ...base, cameBack: [itemId(3)] });
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).came_back).toEqual([itemId(3)]);
+    expect(cache.state().cameBack).toEqual([itemId(3)]);
+    for (const cameBack of [["../x"], "x", [itemId(3), itemId(3)]]) {
+      expect(() => cache.saveState({ ...base, cameBack } as never), JSON.stringify(cameBack)).toThrow(CacheError);
+      writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ ...base, came_back: cameBack }));
+      expect(() => cache.state(), JSON.stringify(cameBack)).toThrow(CacheError);
     }
   });
 
@@ -283,22 +328,201 @@ describe("accepted and refused versions", () => {
     writeFileSync(join(vaultDir(VAULT_1), "accepted", `${itemId(7)}.json`), JSON.stringify({ id: itemId(7) }));
     expect(() => cache.accepted(itemId(7))).toThrow(CacheError);
   });
+});
 
-  it("trash/<id>.json holds a version and the time of its tombstone, an entry for the same item replaces the last, and a file without a time cannot be read", () => {
-    const blobOf = (text: string): string => Buffer.from(text).toString("base64");
-    cache.saveTrash({ item: stored(itemId(1), blobOf("first")), deletedAt: "2026-12-17T14:30:05.000Z" });
-    cache.saveTrash({ item: stored(itemId(1), blobOf("second"), 3), deletedAt: "2026-12-18T14:30:05.000Z" });
+describe("the trash", () => {
+  const blobOf = (text: string): string => Buffer.from(text).toString("base64");
+  const first = stored(itemId(1), blobOf("first"));
+  const second = stored(itemId(1), blobOf("second"), 3);
+  const hashOf = (item: VaultItem): string => containerSha256(item)!;
+  const day = (hours: number): Date => new Date(Date.parse("2026-12-17T14:30:05Z") + hours * 3_600_000);
+  const copy = (item: VaultItem, why: "delete" | "replaced", came: Date) => ({ item, cameAt: came.toISOString(), why });
+  const trashDir = (of: VaultCache = cache): string => join(of.dir, "trash");
+  /** Every file under a folder. */
+  const filesUnder = (root: string): string[] => readdirSync(root, { recursive: true, encoding: "utf8" }).map((name) => join(root, name)).filter((path) => statSync(path).isFile());
+
+  it("trash/<id>/<sha256>.json holds one copy per container, with the day it came and why; the folders are 0700 and a copy 0600", () => {
+    expect(cache.addTrashCopy(first, "delete", day(0))).toBe("written");
+    expect(cache.addTrashCopy(second, "replaced", day(1))).toBe("written");
     expect(cache.trashIds()).toEqual([itemId(1)]);
-    expect(cache.trash(itemId(1))).toEqual({ item: stored(itemId(1), blobOf("second"), 3), deletedAt: "2026-12-18T14:30:05.000Z" });
-    const file = join(vaultDir(VAULT_1), "trash", `${itemId(1)}.json`);
-    expect(Object.keys(JSON.parse(readFileSync(file, "utf8")))).toEqual(["item", "deleted_at"]);
-    expect(mode(file)).toBe(0o600);
+    expect(cache.trashCopies(itemId(1))).toEqual([copy(first, "delete", day(0)), copy(second, "replaced", day(1))]);
+    const file = join(trashDir(), itemId(1), `${hashOf(first)}.json`);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ item: first, came_at: day(0).toISOString(), why: "delete" });
+    expect([mode(trashDir()), mode(join(trashDir(), itemId(1))), mode(file)]).toEqual([0o700, 0o700, 0o600]);
+    // Ciphertext only: what the container holds is in no file of the trash.
+    for (const path of filesUnder(trashDir())) expect(readFileSync(path).includes(Buffer.from("first")) || readFileSync(path).includes(Buffer.from("second")), path).toBe(false);
     expect(cache.accepted(itemId(1))).toBeNull();
-    cache.removeTrash(itemId(1));
+  });
+
+  it("`trash` answers the copy of the delete, the last that came; an id with only earlier texts has none", () => {
+    cache.addTrashCopy(second, "replaced", day(0));
     expect(cache.trash(itemId(1))).toBeNull();
+    cache.addTrashCopy(first, "delete", day(1));
+    expect(cache.trash(itemId(1))).toEqual(copy(first, "delete", day(1)));
+    expect(cache.trashCopies(itemId(9))).toEqual([]);
+    expect(cache.trash(itemId(9))).toBeNull();
+  });
+
+  it("an entry of a trash made before copies were kept apart (trash/<id>.json) is still read: as the copy of a delete, with the day of the file", () => {
+    mkdirSync(trashDir(), { recursive: true });
+    const old = join(trashDir(), `${itemId(1)}.json`);
+    writeFileSync(old, JSON.stringify({ item: first, deleted_at: "2026-11-01T10:00:00.000Z" }));
+    // The server's time of the delete no longer decides: the day the copy came to this machine does. For such a file that is the day of the file.
+    utimesSync(old, day(-48), day(-48));
+    const ofOld = cache.trashCopies(itemId(1));
+    expect(ofOld.map((one) => [one.item, one.why, Date.parse(one.cameAt)])).toEqual([[first, "delete", day(-48).getTime()]]);
+    expect(cache.trash(itemId(1))).toEqual(ofOld[0]);
+    expect(cache.trashIds()).toEqual([itemId(1)]);
+    expect([cache.hasTrashCopy(itemId(1), hashOf(first)), cache.hasTrashCopy(itemId(1), hashOf(second))]).toEqual([true, false]);
+    // A copy of another container is kept next to it, and the two are told apart.
+    expect(cache.addTrashCopy(second, "replaced", day(1))).toBe("written");
+    expect(cache.trashCopies(itemId(1))).toEqual([ofOld[0], copy(second, "replaced", day(1))]);
+    expect(existsSync(old)).toBe(true);
+    // One of them leaves by its container, the other with the item.
+    cache.removeTrashCopy(itemId(1), hashOf(second));
+    expect(cache.trashCopies(itemId(1))).toEqual([ofOld[0]]);
+    expect(existsSync(join(trashDir(), itemId(1)))).toBe(false);
+    cache.removeTrash(itemId(1));
+    expect([cache.trashIds(), existsSync(old)]).toEqual([[], false]);
+    // A file without a time is not a copy that can be read: it is skipped, with one warning line.
+    writeFileSync(old, JSON.stringify({ item: first, deleted_at: "yesterday" }));
+    expect(cache.trashCopies(itemId(1))).toEqual([]);
+    const said = cache.takeSkippedFiles();
+    expect(said).toEqual([`Skipped a copy of the trash that cannot be read: ${old}.`]);
+    expect(cache.takeSkippedFiles()).toEqual([]);
+  });
+
+  it("a copy file that cannot be read is skipped with one warning line, and the copies that can be read stay", () => {
+    cache.addTrashCopy(first, "delete", day(0));
+    cache.addTrashCopy(second, "replaced", day(1));
+    const file = join(trashDir(), itemId(1), `${hashOf(second)}.json`);
+    for (const bad of [{ item: second, came_at: "yesterday", why: "delete" }, { item: second, came_at: day(0).toISOString(), why: "lost" }, { came_at: day(0).toISOString(), why: "delete" }]) {
+      // Each command of the CLI opens the cache anew, so each finds the damaged file once.
+      const fresh = new VaultCache(VAULT_1);
+      writeFileSync(file, JSON.stringify(bad));
+      expect(fresh.trashCopies(itemId(1)), JSON.stringify(bad)).toEqual([copy(first, "delete", day(0))]);
+      expect(fresh.takeSkippedFiles()).toEqual([`Skipped a copy of the trash that cannot be read: ${file}.`]);
+    }
+    // Whole again, it is a copy again.
+    writeFileSync(file, JSON.stringify({ item: second, came_at: day(1).toISOString(), why: "replaced" }));
+    expect(cache.trashCopies(itemId(1))).toEqual([copy(first, "delete", day(0)), copy(second, "replaced", day(1))]);
+    expect(cache.takeSkippedFiles()).toEqual([]);
+  });
+
+  it("a file of the trash that is not a copy (.DS_Store, a temp file) is skipped with one warning line, and takes no room in the bounds", () => {
+    const bounded = new VaultCache(VAULT_1, join(env.home(), "skipping"), { copies: 1, bytes: 1_000_000 });
+    mkdirSync(trashDir(bounded), { recursive: true });
+    writeFileSync(join(trashDir(bounded), ".DS_Store"), "");
+    writeFileSync(join(trashDir(bounded), `${itemId(1)}.json.0123456789abcdef.tmp`), "");
+    // The trash takes its one copy: the two files take no room in the bounds.
+    expect(bounded.addTrashCopy(first, "delete", day(0))).toBe("written");
+    const third = stored(itemId(3), blobOf("third"));
+    expect(bounded.addTrashCopy(third, "delete", day(2))).toBe("failed");
+    const said = bounded.takeSkippedFiles();
+    expect(said).toHaveLength(2);
+    for (const line of said) expect(line).toMatch(/^Skipped a file of the trash that is not a copy: .+\.(DS_Store|tmp)\.$/);
+    // Said once: the lines are taken.
+    expect(bounded.takeSkippedFiles()).toEqual([]);
+    // The copy itself is still there, read with no warning.
+    expect(bounded.trashCopies(itemId(1))).toEqual([copy(first, "delete", day(0))]);
+    expect(bounded.takeSkippedFiles()).toEqual([]);
+  });
+
+  it("addTrashCopy answers written, there or failed: a copy of that container already in the trash gets nothing, and the trash at its bound of copies takes no more", () => {
+    const bounded = new VaultCache(VAULT_1, join(env.home(), "bounded"), { copies: 2, bytes: 1_000_000 });
+    expect(bounded.addTrashCopy(first, "delete", day(0))).toBe("written");
+    // "A rule sends nothing to the trash when a copy of that container is in the trash already."
+    expect(bounded.addTrashCopy(first, "replaced", day(25))).toBe("there");
+    expect(bounded.trashCopies(itemId(1))).toEqual([copy(first, "delete", day(0))]);
+    expect(bounded.addTrashCopy(second, "replaced", day(1))).toBe("written");
+    // Two copies is this trash's bound: the next is not written, and nothing changed.
+    const third = stored(itemId(3), blobOf("third"));
+    expect(bounded.addTrashCopy(third, "delete", day(2))).toBe("failed");
+    expect(bounded.trashIds()).toEqual([itemId(1)]);
+    expect(existsSync(join(trashDir(bounded), itemId(3)))).toBe(false);
+    // Room again: it is written.
+    bounded.removeTrashCopy(itemId(1), hashOf(first));
+    expect(bounded.addTrashCopy(third, "delete", day(2))).toBe("written");
+    // With the bounds not asked, a copy is written whatever the trash holds.
+    const fourth = stored(itemId(4), blobOf("fourth"));
+    expect(bounded.addTrashCopy(fourth, "delete", day(3))).toBe("failed");
+    expect(bounded.addTrashCopy(fourth, "delete", day(3), { bounds: false })).toBe("written");
+    expect(bounded.trashIds()).toEqual([itemId(1), itemId(3), itemId(4)]);
+  });
+
+  it("the bound of bytes counts the files of the trash", () => {
+    cache.addTrashCopy(first, "delete", day(0));
+    const oneFile = statSync(join(trashDir(), itemId(1), `${hashOf(first)}.json`)).size;
+    const tight = new VaultCache(VAULT_1, join(env.home(), "tight"), { copies: 1_000, bytes: oneFile * 2 - 1 });
+    expect(tight.addTrashCopy(first, "delete", day(0))).toBe("written");
+    expect(tight.addTrashCopy(second, "replaced", day(1))).toBe("failed");
+    // A copy that is there already is found before the bounds are asked.
+    expect(tight.addTrashCopy(first, "replaced", day(1))).toBe("there");
+    tight.removeTrash(itemId(1));
+    expect(tight.addTrashCopy(second, "replaced", day(1))).toBe("written");
+  });
+
+  it("no container over the size limit of section 3 is kept in the trash: it is a copy that cannot be added", () => {
+    // A container two bytes over the limit, as a base64 blob without padding.
+    const over = stored(itemId(1), "A".repeat(Math.ceil((ITEM_MAX_CONTAINER_BYTES + 1) * 4 / 3 / 4) * 4));
+    expect(containerSha256(over)).toHaveLength(64);
+    expect(cache.addTrashCopy(over, "delete", day(0))).toBe("failed");
     expect(cache.trashIds()).toEqual([]);
-    writeFileSync(file, JSON.stringify({ item: stored(itemId(1)), deleted_at: "yesterday" }));
-    expect(() => cache.trash(itemId(1))).toThrow(CacheError);
+    // The size limit is one of the bounds: with them not asked, a tombstone's copy is written as before this change.
+    expect(cache.addTrashCopy(over, "delete", day(0), { bounds: false })).toBe("written");
+  }, 60_000);
+
+  it("a write that fails throws: the copy is not there, no temp file is left, and nothing that needed it may go on", () => {
+    // Where the copy would go, something else is: its path is taken by a folder.
+    mkdirSync(join(trashDir(), itemId(1), `${hashOf(first)}.json`), { recursive: true });
+    writeFileSync(join(trashDir(), itemId(1), `${hashOf(first)}.json`, "taken"), "");
+    expect(() => cache.addTrashCopy(first, "delete", day(0))).toThrow();
+    expect(existsSync(join(trashDir(), itemId(1), `${hashOf(second)}.json`))).toBe(false);
+    expect(readdirSync(trashDir(), { recursive: true, encoding: "utf8" }).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  describe("a link in the trash is refused, never followed", () => {
+    let outside: string;
+    beforeEach(() => {
+      outside = join(cache.dir, "..", "outside-of-the-vault");
+      mkdirSync(outside, { recursive: true });
+    });
+
+    it("a link at trash/<id> pointing out of the vault: nothing is written through it", () => {
+      mkdirSync(join(trashDir()), { recursive: true });
+      symlinkSync(outside, join(trashDir(), itemId(1)));
+      expect(() => cache.addTrashCopy(first, "delete", day(0))).toThrow(CacheError);
+      expect(() => cache.trashCopies(itemId(1))).toThrow(CacheError);
+      expect(() => cache.trashIds()).toThrow(CacheError);
+      // The folder the link points at holds nothing: nothing was read or written through the link.
+      expect(filesUnder(outside)).toEqual([]);
+    });
+
+    it("a link at a copy's path pointing at a well-formed copy of another note: it is not taken for the copy, and the copy is not written over it", () => {
+      cache.addTrashCopy(second, "delete", day(0));
+      const ofAnother = join(trashDir(), itemId(1), `${hashOf(second)}.json`);
+      mkdirSync(join(trashDir(), itemId(1)), { recursive: true });
+      symlinkSync(ofAnother, join(trashDir(), itemId(1), `${hashOf(first)}.json`));
+      expect(() => cache.hasTrashCopy(itemId(1), hashOf(first))).toThrow(CacheError);
+      expect(() => cache.addTrashCopy(first, "replaced", day(1))).toThrow(CacheError);
+      // The linked copy of the other note is untouched.
+      expect(cache.hasTrashCopy(itemId(1), hashOf(second))).toBe(true);
+    });
+
+    it("a link at trash/ itself, and one at the old layout's trash/<id>.json: refused, and nothing is read through them", () => {
+      mkdirSync(cache.dir, { recursive: true });
+      symlinkSync(outside, join(cache.dir, "trash"));
+      expect(() => cache.addTrashCopy(first, "delete", day(0))).toThrow(CacheError);
+      expect(filesUnder(outside)).toEqual([]);
+      // The other shape: a link where the old layout kept the copy of a delete. Every read refuses it; the listing of ids reads no bytes and names the id.
+      rmSync(join(cache.dir, "trash"), { force: true });
+      mkdirSync(trashDir(), { recursive: true });
+      writeFileSync(join(outside, "old.json"), JSON.stringify({ item: first, deleted_at: day(-48).toISOString() }));
+      symlinkSync(join(outside, "old.json"), join(trashDir(), `${itemId(1)}.json`));
+      expect(cache.trashIds()).toEqual([itemId(1)]);
+      expect(() => cache.trashCopies(itemId(1))).toThrow(CacheError);
+      expect(() => cache.hasTrashCopy(itemId(1), hashOf(first))).toThrow(CacheError);
+    });
   });
 });
 

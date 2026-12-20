@@ -111,6 +111,8 @@ export interface OpenedVault {
   syncError: string | null;
   /** The push-backs the server took while opening: this machine's version went back over a refused one. */
   repaired: Repaired[];
+  /** The lines about files of the trash that this opening skipped: a file that is not a copy, a copy that cannot be read. Set only when there are some. */
+  warnings?: string[];
 }
 
 /**
@@ -137,14 +139,20 @@ export async function openVault(vaultId: string, account: UnlockedAccount, proc:
       const staged = (await verifyUnlocked(cache, account)).staged.map((back) => back.id);
       // A read command pushes in this one case: a refused version met with the key already unlocked.
       const repaired = staged.length === 0 ? [] : (await pushPulled(cache, { unlock: async () => account, keyAtHand: true }, staged)).repaired;
-      return { index: await read(), syncError: null, repaired };
+      const opened: OpenedVault = { index: await read(), syncError: null, repaired };
+      const said = cache.takeSkippedFiles();
+      if (said.length > 0) opened.warnings = said;
+      return opened;
     });
   } catch (error) {
     if (error instanceof VaultClientError && error.kind === "network" && existsSync(join(cache.dir, "state.json"))) {
       // What the cache holds can still be checked: that takes the key, not the server. A push-back it stages waits for the next push.
       return await withLock(cache.dir, proc, async () => {
         await verifyUnlocked(cache, account);
-        return { index: await read(), syncError: error.message, repaired: [] };
+        const opened: OpenedVault = { index: await read(), syncError: error.message, repaired: [] };
+        const said = cache.takeSkippedFiles();
+        if (said.length > 0) opened.warnings = said;
+        return opened;
       });
     }
     throw error;
@@ -178,7 +186,12 @@ export async function planSave(cache: VaultCache, index: VaultIndex, account: Un
   const live = index.noteAt(path);
   // A kept copy is a note of this machine only, and its item id may be another note's on the server: saving its path again makes a new note there.
   if (live?.kept === true) return { id: newItemId(), baseRevision: 0, saveCount: 1, replacesKept: live.id };
-  if (live) return { id: live.id, baseRevision: live.revision, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
+  if (live) {
+    // The version the server took is gone again (a 404 `item_not_found` on a replace): the entry waits as a create, and this save continues it, on no revision (section 9, "Other answers to a write").
+    const waiting = cache.state().outbox.find((entry) => entry.id === live.id && entry.state === "pending" && entry.base_revision === 0 && entry.answers === undefined && entry.is_copy !== true);
+    if (waiting !== undefined) return { id: live.id, baseRevision: 0, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
+    return { id: live.id, baseRevision: live.revision, saveCount: Math.max(counts[live.id] ?? 0, live.saveCount ?? 0) + 1 };
+  }
   for (const entry of cache.state().outbox) {
     if (entry.state === "conflict" || (entry.state === "pending" && entry.base_revision !== 0)) continue;
     const staged = await openEntry(entry, account);

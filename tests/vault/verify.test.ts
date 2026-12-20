@@ -73,7 +73,7 @@ describe("what the check accepts", () => {
     try {
       await api.seal(VAULT_1, note("a.md", "First.", 3), { id: itemId(1) });
       const { cache, found } = await opened();
-      expect(found).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(found).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] });
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 1, blob: serverItem(itemId(1)).container!.toString("base64") });
       expect(cache.refusedIds()).toEqual([]);
       expect(state(cache).counts).toEqual({ [itemId(1)]: 3 });
@@ -91,7 +91,7 @@ describe("what the check accepts", () => {
       const first = hashOfServer(itemId(1));
       api.handBack(VAULT_1, itemId(1));
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] });
       // The accepted version is the same container, at the revision the server reports now: the next push uses it without a 409.
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2, blob: serverItem(itemId(1)).container!.toString("base64") });
       expect(state(cache)).toEqual({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: [first] }, marks: { [itemId(1)]: ["replayed-version"] }, outbox: [] });
@@ -120,17 +120,21 @@ describe("what the check accepts", () => {
     }
   });
 
-  it("a new version with a higher count is accepted: it replaces the accepted one and the count follows", async () => {
+  it("a new version with a higher count is accepted: it replaces the accepted one, the count follows, and the text the device had goes to the trash, marked", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
       const { cache } = await opened();
+      const first = cache.accepted(itemId(1))!;
       await api.replace(VAULT_1, itemId(1), note("a.md", "Second.", 5), { saveCount: 5 });
-      await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      await pullUnlocked(cache, { now: () => NOW });
+      expect(await verifyUnlocked(cache, account, { now: () => NOW })).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] });
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
       expect(state(cache).counts).toEqual({ [itemId(1)]: 5 });
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Second.\n");
+      // Nothing of the text the device had is dropped (section 9): the container of the last version it synced is in the trash, and the note is marked.
+      expect(cache.trashCopies(itemId(1))).toEqual([{ item: first, cameAt: NOW.toISOString(), why: "replaced" }]);
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toEqual(["earlier-text-in-trash"]);
     } finally {
       await stop();
     }
@@ -192,7 +196,7 @@ describe("a replay", () => {
       const accepted = cache.accepted(itemId(1));
       api.handBack(VAULT_1, itemId(1), old);
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] });
       // Ours is still the note: the old text was never shown, and nothing went back over it.
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", revision: 3, marks: ["replayed-version"] });
       expect(cache.accepted(itemId(1))).toMatchObject({ blob: accepted!.blob, revision: 3 });
@@ -246,7 +250,8 @@ describe("a replay", () => {
       const pushed = await pushPulled(cache, deps(), [itemId(1)]);
       expect([pushed.pushed, pushed.restored, pushed.conflictCopies]).toEqual([[{ id: itemId(1), revision: 4 }], [{ id: itemId(1), revision: 4 }], []]);
       expect(pushes()).toEqual(["3"]);
-      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version"] });
+      // The edit was made here after the delete and puts the note back: the note is marked so (section 9), next to the mark of the replay.
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n", marks: ["replayed-version", "edited-here-after-delete-elsewhere"] });
     } finally {
       await stop();
     }
@@ -315,7 +320,7 @@ describe("what the check refuses", () => {
       const badHash = hashOfServer(itemId(1));
       await pullUnlocked(cache);
       const found = await verifyUnlocked(cache, account);
-      expect(found).toEqual({ refused: [itemId(1)], aside: [], staged: [{ id: itemId(1), path: "a.md" }], unanswered: [], ignored: [] });
+      expect(found).toEqual({ refused: [itemId(1)], aside: [], staged: [{ id: itemId(1), path: "a.md" }], unanswered: [], ignored: [], stopped: [] });
       // Our version is what the index shows; nothing of the refused one.
       const index = await buildIndex(cache, account);
       expect(index.notes.map((entry) => [entry.id, entry.path, entry.body, entry.revision])).toEqual([[itemId(1), "a.md", "Second.\n", 2]]);
@@ -335,7 +340,7 @@ describe("what the check refuses", () => {
       // The server hands the same refused container back once more: it was answered, so nothing is sent again.
       api.handBack(VAULT_1, itemId(1), bad);
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [], stopped: [] });
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toHaveLength(2);
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Second.\n" });
@@ -381,7 +386,8 @@ describe("what the check refuses", () => {
       const result = await pushPulled(cache, deps());
       expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3 }]);
       expect([result.conflictCopies, result.sameText]).toEqual([[], 0]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 2));
+      // The edit had count 2, one over the count seen: saved once more over the refused version, it counts 3 (section 9, the save count).
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 3));
       expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Edited here.\n", marks: ["refused-version"] });
     } finally {
       await stop();
@@ -394,7 +400,7 @@ describe("what the check refuses", () => {
       await api.seal(VAULT_1, note("a.md", "Good."), { id: itemId(1) });
       await api.seal(VAULT_1, note("b.md", "No count.", null), { id: itemId(2), saveCount: null });
       const { cache, found } = await opened();
-      expect(found).toEqual({ refused: [itemId(2)], aside: [itemId(2)], staged: [], unanswered: [], ignored: [] });
+      expect(found).toEqual({ refused: [itemId(2)], aside: [itemId(2)], staged: [], unanswered: [], ignored: [], stopped: [] });
       expect(cache.acceptedIds()).toEqual([itemId(1)]);
       expect(cache.refusedIds()).toEqual([itemId(2)]);
       expect(cache.refused(itemId(2))).toMatchObject({ revision: 1 });
@@ -421,7 +427,7 @@ describe("what the check refuses", () => {
       expect(cache.refusedIds()).toEqual([itemId(1)]);
       await api.replace(VAULT_1, itemId(1), note("a.md", "Fixed.", 1), { saveCount: 1 });
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] });
       expect(cache.refusedIds()).toEqual([]);
       expect(cache.acceptedIds()).toEqual([itemId(1)]);
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Fixed.\n");
@@ -439,7 +445,7 @@ describe("what the check refuses", () => {
       // An answer outside the contract: a live item at revision 0.
       serverItem(itemId(1)).revision = 0;
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [], stopped: [] });
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toEqual([]);
       expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("First.\n");
@@ -460,7 +466,7 @@ describe("what the check refuses", () => {
       // The server hands a version back that cannot be read.
       await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nOld.\n", { saveCount: null });
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [], stopped: [] });
       expect(cache.state().outbox).toEqual([]);
       expect(pushes()).toEqual([]);
       // A read command is not stopped by it: the note is still this machine's version.
@@ -481,10 +487,11 @@ describe("what the check refuses", () => {
       // A client that refused it would push its own older version back over that edit.
       await api.replace(VAULT_1, itemId(1), `---\npath: a.md\ndx-save-count: "2"\nowner: Dana\n---\nQuoted.\n`, { saveCount: null });
       await pullUnlocked(cache);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] });
       expect(cache.accepted(itemId(1))).toMatchObject({ revision: 2 });
-      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, containers: { [itemId(1)]: [expect.any(String), hashOfServer(itemId(1))] }, marks: {}, outbox: [] });
-      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Quoted.\n", marks: [] });
+      // The quoted count is the newer version: it took the note, and the text the note had is in the trash, marked.
+      expect(state(cache)).toEqual({ counts: { [itemId(1)]: 2 }, containers: { [itemId(1)]: [expect.any(String), hashOfServer(itemId(1))] }, marks: { [itemId(1)]: ["earlier-text-in-trash"] }, outbox: [] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")).toMatchObject({ body: "Quoted.\n", marks: ["earlier-text-in-trash"] });
       expect(pushes()).toEqual([]);
     } finally {
       await stop();
@@ -518,12 +525,33 @@ describe("what the check refuses", () => {
       expect(index.noteAt(`a (conflict copy ${STAMP}).md`)).toMatchObject({ body: "one\ntwo\nthree\n", conflictCopyOf: itemId(1) });
       expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 4 }]);
       expect(cache.state().outbox).toEqual([]);
+      // The note says what happened to it: the text it had first is in the trash, then "When the edit becomes a conflict copy, the note is marked: your edit is a conflict copy", and it met a refused version.
+      expect(cache.state().marks).toEqual({ [itemId(1)]: ["earlier-text-in-trash", "your-edit-is-a-conflict-copy", "refused-version"] });
     } finally {
       await stop();
     }
   });
 
-  it("a concurrent edit met in a 409 body, with an unpushed edit of ours: the conflict rule decides before any same-text rule, so the server's version keeps the item and our text becomes a conflict copy, also when that version is the one the edit started from", async () => {
+  it("a refused version the server reports without a revision to replace: nothing is sent, the check says so, and the note is marked", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      const { cache } = await opened();
+      await api.replace(VAULT_1, itemId(1), "---\npath: a.md\ndx-save-count: 02\n---\nAnother form.\n", { saveCount: null });
+      // An answer outside the contract: a live item at revision 0.
+      serverItem(itemId(1)).revision = 0;
+      await pullUnlocked(cache);
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [itemId(1)], aside: [], staged: [], unanswered: [itemId(1)], ignored: [], stopped: [] });
+      expect(pushes()).toEqual([]);
+      // "A client sends one only when the revision the server reports is 1 or more; with 0 or no revision it sends nothing and marks the note."
+      expect(cache.state().marks).toEqual({ [itemId(1)]: ["no-revision-to-replace"] });
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toEqual(["no-revision-to-replace"]);
+    } finally {
+      await stop();
+    }
+  });
+
+  it("a concurrent edit met in a 409 body, with an unpushed edit of ours, and the version is the one the edit started from: nothing changed for the edit (rule 2), it is saved once more and pushed over it, and no copy is made", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
@@ -533,15 +561,14 @@ describe("what the check refuses", () => {
       await api.replace(VAULT_1, itemId(1), note("a.md", "First.", 1), { saveCount: 1 });
       const otherHash = hashOfServer(itemId(1));
       const result = await pushPulled(cache, deps());
-      const copy = result.conflictCopies[0];
-      expect([result.repaired, result.sameText]).toEqual([[], 0]);
-      expect(result.conflictCopies).toEqual([expect.objectContaining({ path: `a (conflict copy ${STAMP}).md`, because: "changed" })]);
-      expect(result.pushed).toEqual([]);
-      expect(await serverText(itemId(1))).toBe(note("a.md", "First.", 1));
-      expect((await buildIndex(cache, account)).noteAt(`a (conflict copy ${STAMP}).md`)?.body).toBe("Edited here.\n");
-      // The item itself was not written to again: one PUT on the old revision, answered 409, then the copy's create.
-      expect(pushes()).toEqual(["1", "0"]);
-      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 1, [copy!.id]: 1 }, containers: { [itemId(1)]: expect.arrayContaining([otherHash]) }, marks: { [itemId(1)]: ["concurrent-edit"] }, outbox: [] });
+      expect([result.conflictCopies, result.sameText, result.pushedCopies]).toEqual([[], 0, []]);
+      expect(result.repaired).toEqual([{ id: itemId(1), path: "a.md", revision: 3, over: "concurrent" }]);
+      // One over the highest of the count seen (1), the edit's (2) and that version's (1).
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 3));
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.body).toBe("Edited here.\n");
+      // The item itself was written to once over the other version: one PUT on the old revision, answered 409, then the answer on the revision the server reports.
+      expect(pushes()).toEqual(["1", "2"]);
+      expect(state(cache)).toMatchObject({ counts: { [itemId(1)]: 3 }, containers: { [itemId(1)]: expect.arrayContaining([otherHash]) }, marks: {}, outbox: [] });
     } finally {
       await stop();
     }
@@ -578,6 +605,27 @@ describe("what the check refuses", () => {
 });
 
 describe("the count of what this machine seals", () => {
+  it("an answer is saved one over the highest of the count seen and the count of an edit this machine holds and has not pushed (section 9, the save count)", async () => {
+    await start();
+    try {
+      await api.seal(VAULT_1, note("a.md", "First.", 5), { id: itemId(1) });
+      const { cache } = await opened();
+      expect(state(cache).counts).toEqual({ [itemId(1)]: 5 });
+      // An edit of ours whose count is over any count this machine has seen, and that is not pushed.
+      await stageWrite(cache, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.", 7) });
+      // The server holds a version that cannot be read: our text goes back over it, saved once more.
+      await api.replace(VAULT_1, itemId(1), note("a.md", "No count.", null), { saveCount: null });
+      await pullUnlocked(cache, { now: () => NOW });
+      await verifyUnlocked(cache, account, { now: () => NOW });
+      expect(cache.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", save_count: 8, answers: [hashOfServer(itemId(1))] })]);
+      await pushPulled(cache, deps());
+      expect(await serverText(itemId(1))).toBe(note("a.md", "Edited here.", 8));
+      expect(state(cache).counts).toEqual({ [itemId(1)]: 8 });
+    } finally {
+      await stop();
+    }
+  });
+
   it("stageWrite gives every version the highest count seen for the item, plus one: a missing or lower count in the text is raised", async () => {
     await start();
     try {
@@ -706,7 +754,7 @@ describe("a run that stopped between two saves of the check", () => {
       expect(state(cache).counts).toEqual({ [itemId(1)]: 5, [itemId(2)]: 5, [itemId(3)]: 5 });
       loseCounts(cache, itemId(2), itemId(3));
       expect(Object.keys(cache.state().counts)).toEqual([itemId(1)]);
-      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [] });
+      expect(await verifyUnlocked(cache, account)).toEqual({ refused: [], aside: [], staged: [], unanswered: [], ignored: [], stopped: [] });
       expect(state(cache).counts).toEqual({ [itemId(1)]: 5, [itemId(2)]: 5, [itemId(3)]: 5 });
       expect(pushes()).toEqual([]);
     } finally {

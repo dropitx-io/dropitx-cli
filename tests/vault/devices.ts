@@ -9,7 +9,9 @@
  * After every step (`World.step`) the promise is checked on every device: every line a
  * device wrote is on each device that wrote it or pulled it, in the note or in a conflict
  * copy, from the moment it arrives (before anything is pushed over it) until the user
- * deletes its note, whether or not that device saw the tombstone.
+ * deletes its note, whether or not that device saw the tombstone. A text that a version
+ * from the server replaced is also held to be on the device while its copy is in the
+ * trash, for its 30 days (section 9): then it is in no note and no copy, and not gone.
  */
 import { join } from "node:path";
 import { afterEach, beforeEach, expect } from "vitest";
@@ -17,7 +19,7 @@ import { type UnlockedAccount, openOwnerItem, unlockAccountKey } from "../../src
 import { b64urlDecode, utf8Decode } from "../../src/crypto/index.js";
 import { containerSha256, VaultCache } from "../../src/vault/cache.js";
 import { parseNote, preparePutText } from "../../src/vault/format.js";
-import { buildIndex, type NoteRecord } from "../../src/vault/index.js";
+import { buildIndex, type NoteRecord, readStoredItem } from "../../src/vault/index.js";
 import { planSave } from "../../src/vault/service.js";
 import { openEntry, pullUnlocked, pushUnlocked, restoreTrashed, stageWrite, type PushDependencies } from "../../src/vault/sync.js";
 import { type FakeApi, type FakeVaultItem, itemId, PASSPHRASE, startFakeApi, VAULT_1 } from "../fake-api.js";
@@ -98,10 +100,11 @@ export class Device {
     return buildIndex(this.cache, this.world.account).then((index) => index.notes);
   }
 
-  /** The bodies on the device, line by line: its notes, and the writes that wait in its outbox. */
+  /** The bodies on the device, line by line: its notes, the writes that wait in its outbox, and the copies in its trash. */
   private async held(): Promise<string[][]> {
     const held = (await this.notes()).map((entry) => lines(entry.body));
     for (const entry of this.cache.state().outbox) held.push(lines((await openEntry(entry, this.world.account)).body));
+    for (const id of this.cache.trashIds()) for (const copy of this.cache.trashCopies(id)) held.push(lines((await readStoredItem(copy.item, this.world.account))?.body ?? ""));
     return held;
   }
 

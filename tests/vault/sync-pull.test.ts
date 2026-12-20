@@ -34,7 +34,7 @@ describe("pullUnlocked", () => {
   it("an empty vault: nothing to count, the cursor stays, and the pull time is saved", async () => {
     const result = await pullUnlocked(new VaultCache(VAULT_1), { now: () => new Date("2026-12-17T15:04:05Z") });
     expect(counts(result)).toEqual([0, 0, 0, 0, 0]);
-    expect(state()).toEqual({ v: 1, vault_id: VAULT_1, cursor: 0, pulled_at: "2026-12-17T15:04:05.000Z", outbox: [], counts: {}, containers: {}, marks: {} });
+    expect(state()).toEqual({ v: 2, vault_id: VAULT_1, cursor: 0, pulled_at: "2026-12-17T15:04:05.000Z", outbox: [], counts: {}, containers: {}, marks: {} });
     expect(api.state.log.map((r) => `${r.method} ${r.path}${r.search}`)).toEqual([`GET /api/vaults/${VAULT_1}/changes?since=0&limit=100`]);
   });
 

@@ -19,7 +19,7 @@ import { z } from "zod";
 import { type UnlockedAccount } from "../account-key.js";
 import { utf8Encode } from "../crypto/index.js";
 import { VaultCache } from "./cache.js";
-import { isDxKey, isTag, normalizeTags, notePathProblem, propertiesYamlBytes, PROPERTY_KEY_MAX_CODE_POINTS, serializeNote, tagFilterProblem, titleProblem } from "./format.js";
+import { isDxKey, isTag, MARKS, normalizeTags, notePathProblem, propertiesYamlBytes, PROPERTY_KEY_MAX_CODE_POINTS, serializeNote, tagFilterProblem, titleProblem } from "./format.js";
 import { type NoteRecord, type VaultIndex, buildIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 import { type KeySource, VaultChoiceError, findVaultId, openVault, planSave } from "./service.js";
@@ -215,9 +215,7 @@ ${helpers.notice}
         Dict with path, title, tags, properties, body, content (the stored text: the
         front matter and the body), revision, updated_at, conflict_copy_of (the item id
         this note is a conflict copy of, by its dx-conflict-copy-of key, or null) and
-        marks (what marks the note, in the names of the format: no-front-matter,
-        front-matter-unreadable, path-invalid, path-rule7, duplicate-path,
-        meta-path-mismatch, save-count-invalid, refused-version, kept-not-pushed), and
+        marks (what marks the note, in the names of the format: ${MARKS.join(", ")}), and
         pushed_back (the versions this call pushed back over a refused one on the
         server: a list of {id, path, revision}, empty when there was none). Pass
         revision to vault_write as expected_revision, so a write that would overwrite a
@@ -282,10 +280,16 @@ ${helpers.notice}
         a conflict copy the server did not take is a conflict too, with kept true: it
         stays on this machine at conflict_copy_path and is never pushed (read it with
         vault_read; to get it to the server, write it again under that path);
-        a note the server refused is kept on this machine for \`dropitx vault push\`.
+        a note the server refused is kept on this machine for \`dropitx vault push\`;
+        a note whose item the server holds no row for any more is kept on this machine
+        with recreate_next_run true: the next push creates it again;
+        a note whose change on the server could not be taken, because the trash of the
+        vault is full, keeps its text on this machine, marked, and a later push sends it.
         Every result carries pushed_back: the versions this write pushed back over a
         refused one on the server (a list of {id, path, revision}), empty when there
-        was none.
+        was none. Beside it every result carries notes_behind: every note of the vault
+        the trash still leaves behind (a list of {id, path}), empty when there is none,
+        so the caller can tell the user.
         When vault is left out and the account has more than one, the result is
         {error, vaults, pushed_back}.
 
@@ -305,7 +309,7 @@ ${helpers.notice}
       helpers.json("vault_write", async () => {
         checkedWrite(a);
         const vault = await which(a.vault);
-        if ("ask" in vault) return { ...vault.ask, pushed_back: [] };
+        if ("ask" in vault) return { ...vault.ask, pushed_back: [], notes_behind: [] };
         const path = a.path.normalize("NFC");
         const tags = a.tags === undefined ? undefined : normalizeTags((a.tags as string[]).map((tag) => tag.normalize("NFC")));
         const properties = a.properties as Record<string, unknown> | undefined;
@@ -350,12 +354,15 @@ ${helpers.notice}
         );
         indexes.delete(vault.vaultId);
         const { plan, baseRevision, pushed, now } = outcome;
-        // What this call pushed back over a refused version is in the result, whatever else the write did.
-        const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false, pushed_back: pushed.repaired };
+        // What this call pushed back over a refused version is in the result, whatever else the write did, and so are the notes of the vault the trash still leaves behind: the caller can tell the user.
+        const facts = { path, item_id: plan.id, revision: baseRevision, pushed: false, pushed_back: pushed.repaired, notes_behind: pushed.behind ?? [] };
         // A kept copy is a conflict too: the text is on this machine at `conflict_copy_path`, and is never pushed.
         const kept = pushed.kept[0];
         if (kept !== undefined && kept.because !== "concurrent" && pushed.failure !== undefined) return { ...facts, conflict: true, conflict_copy_path: kept.path, kept: true, error: pushed.failure };
         if (pushed.failure !== undefined) return { ...facts, error: pushed.failure };
+        // The trash could not take the text the note had before a change from the server: nothing was copied and nothing was sent for it (section 9).
+        const left = pushed.notCarried[0];
+        if (left !== undefined) return { ...facts, error: "The trash of this vault is full, so nothing was copied and nothing was sent for this note. Its text stays on this machine and the note is marked; a later push sends it once the trash has room: a copy leaves it 30 days after it came." };
         // A copy of the server's text (a concurrent edit) is not this write's conflict.
         const copy = pushed.conflictCopies.find((made) => made.because !== "concurrent");
         if (copy) {
@@ -365,12 +372,16 @@ ${helpers.notice}
           const why = copy.because === "path-taken" ? `A note with this path is already on the server (this machine had not pulled it). ${saved}` : changedTo === null ? `Another note already has this path. ${saved}` : `The note changed on the server (now revision ${changedTo}). ${saved}`;
           return { ...facts, conflict: true, conflict_copy_path: copy.path, current_revision: revisionOf(now), error: why };
         }
+        // The server holds no row for the item (404 item_not_found on a replace): the text stays here, and the next push creates it again.
+        if (pushed.recreate.some((again) => again.id === plan.id)) {
+          return { ...facts, recreate_next_run: true, error: "The server holds no item for this note any more: nothing was sent. The text is kept on this machine, and `dropitx vault push` creates it again." };
+        }
         if (pushed.sameText > 0) {
           return { ...facts, conflict: false, current_revision: revisionOf(now), error: "The server already has this text: nothing was sent." };
         }
         const revision = pushed.pushed[0]?.revision ?? baseRevision;
         const brought = pushed.restored[0];
-        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, ...(brought ? { restored_after_delete: true } : {}), ...(brought?.path === undefined ? {} : { restored_path: brought.path }) };
+        return { path, item_id: plan.id, revision, pushed: true, pushed_back: pushed.repaired, notes_behind: pushed.behind ?? [], ...(brought ? { restored_after_delete: true } : {}), ...(brought?.path === undefined ? {} : { restored_path: brought.path }) };
       }),
   );
 
