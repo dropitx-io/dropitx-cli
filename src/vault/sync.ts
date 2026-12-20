@@ -136,11 +136,13 @@ export async function pullVault(vaultId: string, proc: ProcessView, opts: SyncCl
   });
 }
 
-/** Pulls into a cache whose folder the caller has locked. Needs no account key. At each pull, a trash copy more than 30 days past the day it came is deleted. */
+/** Pulls into a cache whose folder the caller has locked. Needs no account key. Before the changes are read, the trash is walked (a copy more than 30 days past the day it came goes), and a delete that a stopped run left half done is carried out. */
 export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Promise<PullResult> {
   const now = opts.now ?? (() => new Date());
   const maxPages = opts.maxPages ?? PULL_MAX_PAGES;
   const result: PullResult = { added: 0, changed: 0, deleted: 0, cursor: 0, conflicts: 0, restores: 0, repaired: [], stopped: [] };
+  // A delete that a stopped run left half done is carried out before the pages are read: every command pulls first, so the next command heals it, with or without a key.
+  result.deleted += healHeldDeletes(cache, now());
   let state = cache.state();
   let since = state.cursor;
   for (let pages = 1; ; pages += 1) {
@@ -230,6 +232,26 @@ function onTombstone(cache: VaultCache, id: string, now: Date): void {
   }
   cache.removeAccepted(id);
   cache.removeRefused(id);
+}
+
+/**
+ * Carries out every delete that a stopped run left half done: the item's held answer is a
+ * tombstone while its note is still accepted, because `holdItem` wrote and the run stopped
+ * before `onTombstone` (a trash that could not be written, a link in the trash, a quit, a
+ * crash or a power loss between the two writes). Each is carried out exactly as a delete
+ * of a page is: the copy to the trash first, then the removal, and the container this
+ * machine had remembered — so a stop inside the healing leaves it to the next command,
+ * the same way. Needs no key, like the delete itself. Says how many deletes it carried
+ * out, so the command's line counts them.
+ */
+function healHeldDeletes(cache: VaultCache, now: Date): number {
+  let carried = 0;
+  for (const id of cache.itemIds()) {
+    if (cache.item(id)?.kind !== "deleted" || cache.accepted(id) === null) continue;
+    onTombstone(cache, id, now);
+    carried += 1;
+  }
+  return carried;
 }
 
 /** At each pull: a trash copy more than 30 days past the day it came to the trash is deleted. */
