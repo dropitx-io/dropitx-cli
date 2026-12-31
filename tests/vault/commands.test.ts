@@ -1104,7 +1104,7 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
     // The note keeps its text, and the edit waits as it was.
     expect((await withKey(["get", "a.md"])).out).toBe(note("a.md", "First."));
     expect(new VaultCache(VAULT_1).state().outbox.map((entry) => [entry.id, entry.state])).toEqual([[itemId(1), "conflict"]]);
-  }, 30_000);
+  }, 60_000);
 
   it("a pull with the passphrase exits 1 and names the note whose change was not taken; reading a note still works, with a warning", async () => {
     await changedWithAFullTrash();

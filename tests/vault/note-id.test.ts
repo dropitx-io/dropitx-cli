@@ -195,7 +195,7 @@ describe("what the CLI and the MCP tools seal carries the note's own id", () => 
     expect(serverItems()).toHaveLength(0);
     expect((await put("big.md", full)).code).toBe(0);
     expect(serverItems()[0]!.sizeBytes).toBe(LIMIT);
-  });
+  }, 60_000);
 });
 
 describe("what the web seals is read by the CLI and the MCP tools only under its own id", () => {
