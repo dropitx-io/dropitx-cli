@@ -105,9 +105,9 @@ async function expectOwnIds(): Promise<void> {
 const asCached = (item: FakeVaultItem): VaultItem => ({ id: item.id, revision: item.revision, seq: item.seq, deleted: false, enc_version: 1, size_bytes: item.sizeBytes, created_at: item.createdAt, updated_at: item.updatedAt, dek_wrapped: item.dekWrapped!, blob: item.container!.toString("base64") });
 const marksOf = (id: string): string[] => new VaultCache(VAULT_1).state().marks[id] ?? [];
 
-/** Stages a write as an older build did: sealed without the note id, and not sent. */
-async function stageOld(id: string, path: string, text: string, baseRevision = 0): Promise<void> {
-  const sealed = await sealItem(cli.utf8Encode(text), { v: 1, name: path, mime: "text/markdown", kind: "text" }, account);
+/** Stages a write and does not send it: sealed without the note id, as an older build did, or under the id given. */
+async function stageOld(id: string, path: string, text: string, baseRevision = 0, metaId?: string): Promise<void> {
+  const sealed = await sealItem(cli.utf8Encode(text), { v: 1, ...(metaId === undefined ? {} : { id: metaId }), name: path, mime: "text/markdown", kind: "text" }, account);
   const cache = new VaultCache(VAULT_1);
   const state = cache.state();
   cache.saveState({
@@ -240,6 +240,28 @@ describe("what the web seals is read by the CLI and the MCP tools only under its
       await expectOwnIds();
     });
 
+    it(`409 on a conflict copy's own create: a current version with ${what} and the same text is not adopted, and the copy stays on this machine`, async () => {
+      await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
+      await vault(["pull"]);
+      await vault(["get", "a.md"]);
+      await api.replace(VAULT_1, itemId(1), note("a.md", "Theirs.", 2));
+      let copyId: string | undefined;
+      api.setOverride(async (request) => {
+        const id = /\/items\/([^/]+)$/.exec(request.path)?.[1];
+        if (request.method === "PUT" && id !== undefined && id !== itemId(1) && copyId === undefined) {
+          copyId = id;
+          const waiting = new VaultCache(VAULT_1).state().outbox.find((entry) => entry.id === id)!;
+          const { text } = await openWithWeb({ container: Buffer.from(waiting.blob, "base64"), dekWrapped: waiting.dek_wrapped });
+          await api.seal(VAULT_1, text, { id, meta: { id: metaId }, saveCount: null });
+        }
+        return undefined;
+      });
+      await put("a.md", note("a.md", "Mine.", 2));
+      expect(copyId).toBeDefined();
+      expect(new VaultCache(VAULT_1).state().outbox.map((entry) => [entry.id, entry.state])).toEqual([[copyId, "kept"]]);
+      expect((await vault(["search", "Mine."])).out).toContain("conflict copy");
+    });
+
     it(`409 on a replace: a current version with ${what} is not merged or copied, and the edit goes over it`, async () => {
       await api.seal(VAULT_1, note("a.md", "Held."), { id: itemId(1) });
       await vault(["pull"]);
@@ -295,6 +317,19 @@ describe("what the web seals is read by the CLI and the MCP tools only under its
       expect(new VaultCache(VAULT_1).trashCopies(itemId(1))).toHaveLength(1);
     });
   }
+});
+
+describe("a waiting write sealed under another note's id", () => {
+  it("is not sent, and stays on this machine", async () => {
+    await vault(["pull"]);
+    await stageOld(itemId(1), "a.md", note("a.md", "Another note's."), 0, itemId(2));
+    const pushed = await vault(["push"]);
+    expect(pushed.code).not.toBe(0);
+    expect(pushed.err).toContain("sealed as another note");
+    expect(api.state.log.filter((request) => request.method === "PUT")).toHaveLength(0);
+    expect(serverItems()).toHaveLength(0);
+    expect(new VaultCache(VAULT_1).state().outbox).toHaveLength(1);
+  });
 });
 
 describe("an older local note without an id is never lost", () => {
