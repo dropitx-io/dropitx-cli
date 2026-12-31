@@ -295,7 +295,7 @@ describe("a refused container after a delete", () => {
     [
       "one whose text cannot be read as a note",
       async (id) => {
-        const sealed = await sealItem(new Uint8Array([0xff, 0xfe, 0xfd, 0x00]), noteMeta("a.md"), account);
+        const sealed = await sealItem(new Uint8Array([0xff, 0xfe, 0xfd, 0x00]), noteMeta("a.md", id), account);
         try {
           api.handBack(VAULT_1, id, { container: sealed.container, dekWrapped: b64urlEncode(sealed.dekWrapped) });
         } finally {

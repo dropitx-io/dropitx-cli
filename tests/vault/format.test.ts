@@ -82,16 +82,17 @@ describe("section 1 and 3: the item id and the container meta", () => {
   });
 
   it("the meta of a note is exactly the document's: the path as the name, Markdown, text", () => {
-    const meta = noteMeta("projects/alpha/plan.md");
-    expect(JSON.stringify(meta)).toBe('{"v":1,"name":"projects/alpha/plan.md","mime":"text/markdown","kind":"text"}');
-    expect(meta).toEqual({ v: 1, name: "projects/alpha/plan.md", mime: "text/markdown", kind: "text" });
+    const meta = noteMeta("projects/alpha/plan.md", itemId(1));
+    expect(JSON.stringify(meta)).toBe(`{"v":1,"id":"${itemId(1)}","name":"projects/alpha/plan.md","mime":"text/markdown","kind":"text"}`);
+    expect(meta).toEqual({ v: 1, id: itemId(1), name: "projects/alpha/plan.md", mime: "text/markdown", kind: "text" });
   });
 
   it("a container is 16 + plain_len + 32 x count bytes, with plain_len = 4 + the meta + the text", () => {
-    // 4 + 61 bytes of meta + 10 bytes of text = 75; one chunk.
-    expect(containerBytes(10, noteMeta("plan.md"))).toBe(16 + 4 + JSON.stringify(noteMeta("plan.md")).length + 10 + 32);
+    // The meta with its id, its 4 length bytes and 10 bytes of text; one chunk.
+    const meta = noteMeta("plan.md", itemId(1));
+    expect(containerBytes(10, meta)).toBe(16 + 4 + JSON.stringify(meta).length + 10 + 32);
     // Just over one chunk makes a second chunk: 1,048,576 + 1 bytes of plain text.
-    const over = containerBytes(1048576 + 1 - 4 - JSON.stringify(noteMeta("plan.md")).length, noteMeta("plan.md"));
+    const over = containerBytes(1048576 + 1 - 4 - JSON.stringify(meta).length, meta);
     expect(over).toBe(16 + 1048577 + 64);
   });
 

@@ -138,9 +138,9 @@ export function isItemId(id: string): boolean {
 export const ITEM_MAX_CONTAINER_BYTES = 10 * 1024 * 1024;
 export const CHUNK_BYTES = 1048576;
 
-/** The meta of a note: its path as the name, always Markdown, always text. */
-export function noteMeta(path: string): ItemMeta {
-  return validateItemMeta({ v: 1, name: path, mime: "text/markdown", kind: "text" });
+/** The meta of a note: the id of its item, its path as the name, always Markdown, always text (section 3). */
+export function noteMeta(path: string, id: string): ItemMeta {
+  return validateItemMeta({ v: 1, id, name: path, mime: "text/markdown", kind: "text" });
 }
 
 /** How many chunks a plaintext of this length takes. A real plaintext always has its meta, so the count is never 0. */
@@ -850,22 +850,22 @@ function editableDocument(block: string | null): ParsedDocument | null {
  * of the note is in the trash; the trash was full, so a change from the server was not
  * taken; and a conflict copy this machine keeps as a note that is not pushed.
  */
-export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "earlier-text-in-trash" | "trash-full" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "kept-not-pushed";
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "earlier-text-in-trash" | "trash-full" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "another-note" | "kept-not-pushed" | "saved-without-note-id";
 
 /** The problems that mark a note. */
 const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid"]);
 
 /** The marks of section 9 that a device keeps in its state for an item, in the order the section names them. */
-export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "earlier-text-in-trash", "trash-full", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere"];
+export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "earlier-text-in-trash", "trash-full", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere", "another-note"];
 
 /** The marks of section 9 that tell of a wait: each ends when the wait ends. The other marks stay, as what happened to the note. */
 export const WAITING_MARKS: ReadonlySet<Mark> = new Set<Mark>(["left-for-next-run", "trash-full"]);
 
 /** The marks that say the server held a version of the note that is not the note: refused, handed back, concurrent, or changed again while it was being saved. */
-export const OTHER_VERSION_MARKS: readonly Mark[] = ["refused-version", "refused-version-ignored", "left-for-next-run", "replayed-version", "concurrent-edit"];
+export const OTHER_VERSION_MARKS: readonly Mark[] = ["refused-version", "refused-version-ignored", "left-for-next-run", "replayed-version", "concurrent-edit", "another-note"];
 
 /** The marks in the order the format names what they mean: section 8's rows, then section 9, then this package's own. */
-export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", ...STATE_MARKS, "kept-not-pushed"];
+export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", ...STATE_MARKS, "kept-not-pushed", "saved-without-note-id"];
 
 /** What a mark means, in words. */
 export const MARK_TEXT: Readonly<Record<Mark, string>> = {
@@ -887,7 +887,9 @@ export const MARK_TEXT: Readonly<Record<Mark, string>> = {
   "concurrent-edit": "a version made on a device that had not seen this one, kept as a conflict copy",
   "your-edit-is-a-conflict-copy": "your edit is a conflict copy",
   "edited-here-after-delete-elsewhere": "edited here after it was deleted on another device",
+  "another-note": "the server handed back a version that does not say it is this note: it was not taken",
   "kept-not-pushed": "kept on this machine, not pushed",
+  "saved-without-note-id": "saved without its note id by an older build, so other clients do not show it: save the note again",
 };
 
 /** The marks of a note in words, for a line a person reads; an empty string when there are none. */

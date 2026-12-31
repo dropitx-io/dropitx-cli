@@ -1,6 +1,7 @@
 /**
  * Interop proof: the CLI's src/crypto and the web app's own lib/crypto (vendored
- * unchanged under tests/interop/web-crypto/, dropitx-io/dropitx at 7b9eaef)
+ * unchanged under tests/interop/web-crypto/, dropitx-io/dropitx at 7b9eaef, and
+ * item.ts at bc2fa0b, which adds the item id of the meta)
  * produce and accept the same bytes.
  *
  *   A  the copy is exact

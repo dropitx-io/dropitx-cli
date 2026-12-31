@@ -522,7 +522,10 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         const target = await resolveVault(wanted, key);
         const account = await key.get();
         const index = await open(target, account);
-        const content = noteAt(index, path, target).content;
+        const note = noteAt(index, path, target);
+        const content = note.content;
+        // Said on stderr, so the note's bytes on stdout stay as they are.
+        if (note.marks.includes("saved-without-note-id")) io.err(`${p.yellow(`Warning: "${safe(note.path)}" was ${MARK_TEXT["saved-without-note-id"]}.`)}\n`);
         // The note goes to the terminal as it is, byte for byte, as `get` writes a page.
         const write = io.writeBytes;
         if (write) write(utf8Encode(content));

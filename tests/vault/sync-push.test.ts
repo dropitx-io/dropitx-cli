@@ -93,8 +93,8 @@ describe("staging", () => {
     await start();
     try {
       const entry = await stage(note("ideas/plan.md", "My plan."), itemId(5), 0);
-      expect(Object.keys(entry)).toEqual(["id", "base_revision", "dek_wrapped", "blob", "sealed_at", "state", "save_count"]);
-      expect(entry).toMatchObject({ id: itemId(5), base_revision: 0, sealed_at: "2026-12-17T14:00:00.000Z", state: "pending" });
+      expect(Object.keys(entry)).toEqual(["id", "base_revision", "dek_wrapped", "blob", "has_id", "sealed_at", "state", "save_count"]);
+      expect(entry).toMatchObject({ id: itemId(5), base_revision: 0, has_id: true, sealed_at: "2026-12-17T14:00:00.000Z", state: "pending" });
       expect(entry.dek_wrapped).toMatch(/^[A-Za-z0-9_-]{80}$/);
       expect(Buffer.from(entry.blob, "base64").subarray(0, 4).toString("latin1")).toBe("DXE1");
       expect(cache().state().outbox).toEqual([entry]);

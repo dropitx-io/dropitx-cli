@@ -141,12 +141,12 @@ export interface FakeApi {
   addItem: (slug: string, container: Uint8Array, item?: Partial<FakeItem>) => void;
   /** Adds a vault; with `name`, the name is sealed with the web app's own code. The first vault added is VAULT_1. */
   addVault: (opts?: { id?: string; name?: string | null }) => Promise<FakeVault>;
-  /** Stores a note sealed with the web app's own code, wrapped for the fake account. `metaName` defaults to the note's front matter path; `meta` overrides the container meta (a version outside section 3). `saveCount` left out: a note with a front matter is sealed as a device that follows the format seals it, with `dx-save-count` 1 when the block names none; a number writes that count; null leaves the text as it is. */
-  seal: (vaultId: string, content: string, opts?: { id?: string; metaName?: string; meta?: { name?: string; mime?: string; kind?: "text" | "binary" }; saveCount?: number | null }) => Promise<FakeVaultItem>;
+  /** Stores a note sealed with the web app's own code, wrapped for the fake account. `metaName` defaults to the note's front matter path; `meta` overrides the container meta (a version outside section 3); its `id` defaults to the item's own, another string seals another note's, and null leaves it out, as an older build did. `saveCount` left out: a note with a front matter is sealed as a device that follows the format seals it, with `dx-save-count` 1 when the block names none; a number writes that count; null leaves the text as it is. */
+  seal: (vaultId: string, content: string, opts?: { id?: string; metaName?: string; meta?: { id?: string | null; name?: string; mime?: string; kind?: "text" | "binary" }; saveCount?: number | null }) => Promise<FakeVaultItem>;
   /** Another device saved the note: a new container at the next revision, with a save count one higher than the version it replaces (or the one the text names, when that is higher). `saveCount` given writes that count; null leaves the text as it is. */
-  replace: (vaultId: string, id: string, content: string, opts?: { saveCount?: number | null }) => Promise<FakeVaultItem>;
+  replace: (vaultId: string, id: string, content: string, opts?: { saveCount?: number | null; metaId?: string | null }) => Promise<FakeVaultItem>;
   /** Another device put a deleted item back: a new container on the tombstone's revision, so the item is live at the next one. The save count as for `replace`. */
-  restore: (vaultId: string, id: string, content: string, opts?: { saveCount?: number | null }) => Promise<FakeVaultItem>;
+  restore: (vaultId: string, id: string, content: string, opts?: { saveCount?: number | null; metaId?: string | null }) => Promise<FakeVaultItem>;
   /** The server hands a container back as the item's next revision: the one it holds, or an earlier one given. A server that repeats or loses versions does this. */
   handBack: (vaultId: string, id: string, earlier?: { container: Uint8Array; dekWrapped: string }) => void;
   /** Another device deleted the item: the server now holds a tombstone. */
@@ -596,8 +596,11 @@ async function openWithWeb(item: FakeVaultItem, account: FakeAccount): Promise<s
   }
 }
 
+/** The `id` of a note's meta: the item's own as a client that follows the format writes it, another when the test names one, none for null. */
+const idOfMeta = (named: string | null | undefined, own: string): { id?: string } => (named === null ? {} : { id: named ?? own });
+
 /** Seals and wraps with the web app's own code, so the fake holds what a browser would send. */
-async function sealWithWeb(plaintext: Uint8Array, meta: { name: string; mime: string; kind: "text" | "binary" }, account: FakeAccount): Promise<{ container: Buffer; dekWrapped: string }> {
+async function sealWithWeb(plaintext: Uint8Array, meta: { id?: string; name: string; mime: string; kind: "text" | "binary" }, account: FakeAccount): Promise<{ container: Buffer; dekWrapped: string }> {
   const sealed = await web.encryptItem(plaintext, { v: 1, ...meta });
   try {
     const wrapped = await web.wrapItemKey(sealed.container, sealed.dataKey, account.itemWrapKey);
@@ -828,7 +831,7 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
   });
 
   /** Another device's save of one item: of a live one (`replace`), or of a tombstone, which puts it back (`restore`). Either way a new container at the next revision. */
-  const saveElsewhere = async (vaultId: string, id: string, content: string, wasDeleted: boolean, opts: { saveCount?: number | null } = {}): Promise<FakeVaultItem> => {
+  const saveElsewhere = async (vaultId: string, id: string, content: string, wasDeleted: boolean, opts: { saveCount?: number | null; metaId?: string | null } = {}): Promise<FakeVaultItem> => {
     const vault = state.vaults.get(vaultId);
     const item = vault?.items.get(id);
     if (!vault || !item || item.deleted !== wasDeleted) throw new Error(wasDeleted ? `no tombstone for ${id} in vault ${vaultId}` : `no live item ${id} in vault ${vaultId}`);
@@ -839,7 +842,7 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
     const previous = item.deleted ? item.saveCount : saveCountOf((await openWithWeb(item, account)) ?? "");
     const count = opts.saveCount === undefined ? nextCount(content, previous) : opts.saveCount;
     const text = count === null ? content : withSaveCount(content, count);
-    const sealed = await sealWithWeb(utf8Encode(text), { name: metaNameOf(text), mime: "text/markdown", kind: "text" }, account);
+    const sealed = await sealWithWeb(utf8Encode(text), { ...idOfMeta(opts.metaId, id), name: metaNameOf(text), mime: "text/markdown", kind: "text" }, account);
     vault.cursor += 1;
     item.revision += 1;
     item.seq = vault.cursor;
@@ -902,7 +905,7 @@ export async function startFakeApi(opts: { account?: boolean; vault?: boolean } 
       const count = opts.saveCount === undefined ? (hasBlock ? (saveCountOf(content) ?? 1) : null) : opts.saveCount;
       const text = count === null ? content : withSaveCount(content, count);
       const metaName = opts.meta?.name ?? opts.metaName ?? metaNameOf(text);
-      const sealed = await sealWithWeb(utf8Encode(text), { name: metaName, mime: opts.meta?.mime ?? "text/markdown", kind: opts.meta?.kind ?? "text" }, account);
+      const sealed = await sealWithWeb(utf8Encode(text), { ...idOfMeta(opts.meta?.id, id), name: metaName, mime: opts.meta?.mime ?? "text/markdown", kind: opts.meta?.kind ?? "text" }, account);
       const now = new Date().toISOString();
       vault.cursor += 1;
       vault.updatedAt = now;
