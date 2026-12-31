@@ -305,16 +305,22 @@ describe("what the web seals is read by the CLI and the MCP tools only under its
       expect(JSON.parse((await openWithWeb(copies[0]!)).meta).id).toBe(copies[0]!.id);
     });
 
-    it(`restore: a live version with ${what} is not taken for the note`, async () => {
+    it(`restore: a live version with ${what} is not taken for the note, and the trashed text comes back as a conflict copy`, async () => {
       await api.seal(VAULT_1, note("a.md", "Held."), { id: itemId(1) });
       await vault(["pull"]);
       api.tombstone(VAULT_1, itemId(1));
       await vault(["pull"]);
       await api.restore(VAULT_1, itemId(1), note("a.md", "Not this note.", 7), { metaId });
       const restored = await vault(["restore", VAULT_1, itemId(1)]);
-      expect(restored.code).toBe(1);
+      expect(restored.code, restored.err).toBe(0);
       expect((await vault(["get", "a.md"])).out).not.toContain("Not this note.");
       expect(new VaultCache(VAULT_1).trashCopies(itemId(1))).toHaveLength(1);
+      // The server's version stays as it was; the text is a new item with its own id.
+      expect((await openWithWeb(serverItem(itemId(1)))).text).toContain("Not this note.");
+      const copies = serverItems().filter((item) => item.id !== itemId(1));
+      expect(copies).toHaveLength(1);
+      expect((await openWithWeb(copies[0]!)).text).toContain("Held.");
+      expect(JSON.parse((await openWithWeb(copies[0]!)).meta).id).toBe(copies[0]!.id);
     });
   }
 });
@@ -329,6 +335,77 @@ describe("a waiting write sealed under another note's id", () => {
     expect(api.state.log.filter((request) => request.method === "PUT")).toHaveLength(0);
     expect(serverItems()).toHaveLength(0);
     expect(new VaultCache(VAULT_1).state().outbox).toHaveLength(1);
+  });
+});
+
+describe("a write answer that names another item", () => {
+  /** The text of the writes that wait to be sent. */
+  const waitingTexts = (): Promise<string[]> => Promise.all(new VaultCache(VAULT_1).state().outbox.map(async (entry) => (await openWithWeb({ container: Buffer.from(entry.blob, "base64"), dekWrapped: entry.dek_wrapped })).text));
+
+  it("200: is not taken; the other note keeps its text, and ours waits to be sent again", async () => {
+    const other = await api.seal(VAULT_1, note("z.md", "The other note."), { id: itemId(1) });
+    await vault(["pull"]);
+    await vault(["get", "z.md"]);
+    api.setOverride((request) => (request.method === "PUT" ? { status: 201, json: asCached(other) } : undefined));
+    const saved = await put("y.md", note("y.md", "Mine."));
+    expect(saved.code).not.toBe(0);
+    expect(saved.err).toContain("cannot be read");
+    expect((await vault(["get", "z.md"])).out).toBe(note("z.md", "The other note."));
+    expect(await waitingTexts()).toEqual([expect.stringContaining("Mine.")]);
+    api.setOverride(() => undefined);
+    expect((await vault(["push"])).code).toBe(0);
+    expect((await vault(["get", "z.md"])).out).toBe(note("z.md", "The other note."));
+    expect((await vault(["get", "y.md"])).out).toContain("Mine.");
+    expect(serverItems()).toHaveLength(2);
+    await expectOwnIds();
+  });
+
+  for (const deleted of [false, true]) {
+    it(`409: a ${deleted ? "tombstone" : "version"} of another item is not held; both notes keep their text`, async () => {
+      await api.seal(VAULT_1, note("a.md", "Held."), { id: itemId(1) });
+      const other = await api.seal(VAULT_1, note("z.md", "The other note."), { id: itemId(2) });
+      await vault(["pull"]);
+      await vault(["get", "a.md"]);
+      const cached = asCached(other);
+      const current = deleted ? { ...cached, revision: 9, seq: 99, deleted: true, dek_wrapped: null, blob: null } : { ...cached, revision: 9, seq: 99 };
+      api.setOverride((request) => (request.method === "PUT" ? { status: 409, json: { detail: { code: "revision_conflict", current_revision: 9, current } } } : undefined));
+      const saved = await put("a.md", note("a.md", "Mine.", 2));
+      expect(saved.code).not.toBe(0);
+      expect(saved.err).toContain("cannot be read");
+      expect(new VaultCache(VAULT_1).item(itemId(2))).toMatchObject({ kind: "live", item: { revision: 1 } });
+      expect((await vault(["get", "z.md"])).out).toBe(note("z.md", "The other note."));
+      expect(await waitingTexts()).toEqual([expect.stringContaining("Mine.")]);
+      expect(new VaultCache(VAULT_1).state().outbox.map((entry) => entry.id)).toEqual([itemId(1)]);
+    });
+  }
+});
+
+describe("a version this machine already holds under another note's id", () => {
+  /** What an older build, which did not compare the ids, could have left in the cache. */
+  async function holdOthers(): Promise<FakeVaultItem> {
+    const wrong = await api.seal(VAULT_1, note("a.md", "Not this note."), { id: itemId(1), meta: { id: itemId(2) } });
+    expect((await vault(["pull"])).code).toBe(0);
+    new VaultCache(VAULT_1).saveAccepted(asCached(wrong));
+    return wrong;
+  }
+
+  it("is not shown as the note", async () => {
+    await holdOthers();
+    const got = await vault(["get", "a.md"]);
+    expect(got.code).toBe(1);
+    expect(got.out).toBe("");
+    expect((await tool("vault_read", { path: "a.md" })).isError).toBe(true);
+  });
+
+  it("is not brought back from the trash", async () => {
+    await holdOthers();
+    api.tombstone(VAULT_1, itemId(1));
+    await vault(["pull"]);
+    expect(new VaultCache(VAULT_1).trashCopies(itemId(1))).toHaveLength(1);
+    const restored = await vault(["restore", VAULT_1, itemId(1)]);
+    expect(restored.code).toBe(1);
+    expect(restored.err).toContain("cannot be opened");
+    expect(serverItem(itemId(1)).deleted).toBe(true);
   });
 });
 

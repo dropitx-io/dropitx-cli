@@ -1679,7 +1679,12 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   if (held !== null && held.kind === "live") {
     // The item is live on the server. The note is back on this device only when a version of it could be read and was taken as the note.
     const live = cache.accepted(id);
-    if (live === null) return { kind: "changed", revision: held.item.revision };
+    if (live === null) {
+      // A version with another note's id, or none, is never taken, so the item cannot take the text back: it comes back as a conflict copy.
+      const theirs = await openNoteItem(held.item, account);
+      if (theirs === null || theirs.id === id) return { kind: "changed", revision: held.item.revision };
+      return copyTrashed(cache, account, id, note, trashed.why, { now, wait, keptCopies });
+    }
     // The live text is the text of the trash copy, line for line with the save count left out: there is nothing to bring back, and the copy stays.
     const liveNote = await readStoredItem(live, account);
     if (liveNote !== null && sameNoteText(liveNote.content, note.content)) return { kind: "same-text" };

@@ -382,15 +382,22 @@ export function pushForm(id: string, container: Uint8Array, dekWrapped: Uint8Arr
 
 /**
  * PUT /api/vaults/{vault}/items/{item}: 201 for a create (`expectedRevision` 0), 200 for a
- * replace at the revision it names. A 409 answers the item as it is now.
+ * replace at the revision it names. A 409 answers the item as it is now. An answer that
+ * names another item than the one written is a bad answer: nothing is filed from it.
  */
 export async function putItem(vaultId: string, id: string, body: { container: Uint8Array; dekWrapped: Uint8Array; expectedRevision: number }): Promise<VaultItemMeta> {
   if (!isCount(body.expectedRevision)) throw badRequest();
   const form = pushForm(id, body.container, body.dekWrapped, body.expectedRevision);
   const resp = await call({ method: "PUT", path: itemPath(vaultId, id), body: form, timeoutMs: CONTAINER_TIMEOUT_MS });
   const what = { vault: true, item: true, vaultId };
-  if (resp.status !== 200 && resp.status !== 201) throw await failure(resp, what);
-  return answer(resp, SMALL_ANSWER_MAX, toItemMeta, what);
+  if (resp.status !== 200 && resp.status !== 201) {
+    const refused = await failure(resp, what);
+    if (refused.current !== null && refused.current.id !== id) throw badAnswer();
+    throw refused;
+  }
+  const meta = await answer(resp, SMALL_ANSWER_MAX, toItemMeta, what);
+  if (meta.id !== id) throw badAnswer();
+  return meta;
 }
 
 /** GET /api/account: the plan and the storage numbers. */
