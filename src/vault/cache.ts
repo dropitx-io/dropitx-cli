@@ -64,6 +64,11 @@ export interface PendingChange {
   dek_wrapped: string;
   /** Standard base64 of the container. */
   blob: string;
+  /**
+   * The container's meta names the item's id (format document, section 3). An entry an
+   * older build staged has no such flag: it is sealed again before it is sent.
+   */
+  has_id?: true;
   sealed_at: string;
   /**
    * `pending`: to send as it is. `restore`: the note was deleted on another device, and
@@ -233,6 +238,7 @@ function toPendingChange(raw: unknown): PendingChange {
   if (!(raw.save_count === null || (isCount(raw.save_count) && raw.save_count >= 1))) throw notAnEntry();
   if (raw.kept_because !== undefined && (raw.state !== "kept" || raw.kept_because !== "too-large")) throw notAnEntry();
   if (raw.is_copy !== undefined && raw.is_copy !== true) throw notAnEntry();
+  if (raw.has_id !== undefined && raw.has_id !== true) throw notAnEntry();
   if (raw.copy_of !== undefined && (raw.is_copy !== true || !isText(raw.copy_of) || !SHA256.test(raw.copy_of))) throw notAnEntry();
   const answers = raw.answers;
   if (answers !== undefined && (!Array.isArray(answers) || !answers.every((hash) => isText(hash) && SHA256.test(hash)))) throw notAnEntry();
@@ -243,6 +249,7 @@ function toPendingChange(raw: unknown): PendingChange {
   if (answers !== undefined) entry.answers = answers as string[];
   if (raw.kept_because === "too-large") entry.kept_because = raw.kept_because;
   if (raw.is_copy === true) entry.is_copy = true;
+  if (raw.has_id === true) entry.has_id = true;
   if (raw.copy_of !== undefined) entry.copy_of = raw.copy_of;
   if (raw.base_blob !== undefined && raw.base_dek_wrapped !== undefined) {
     entry.base_blob = raw.base_blob;

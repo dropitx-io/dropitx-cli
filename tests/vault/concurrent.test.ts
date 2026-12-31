@@ -270,7 +270,7 @@ describe("a concurrent edit on a note this device holds", () => {
       await verifyUnlocked(cache, account, { now: () => NOW });
       await stageWrite(cache, account, { id: itemId(1), baseRevision: 3, content: note("a.md", "one\ntwo\nthree\nfour", 8) });
       // A bad server hands a version back that was written from the first text, by a device that had seen no more: a container this device never synced, with a line of its own and a lower count.
-      const old = await api.seal(VAULT_1, note("a.md", "one\nother", 6), { id: itemId(90), saveCount: 6 });
+      const old = await api.seal(VAULT_1, note("a.md", "one\nother", 6), { id: itemId(90), meta: { id: itemId(1) }, saveCount: 6 });
       api.state.vaults.get(VAULT_1)!.items.delete(itemId(90));
       api.handBack(VAULT_1, itemId(1), { container: new Uint8Array(old.container!), dekWrapped: old.dekWrapped! });
       const pushed = await pushUnlocked(cache, deps());

@@ -393,7 +393,7 @@ describe("helpers for the vault tests", () => {
         const opened = await openOwnerItem(new Uint8Array(stored.container!), b64urlDecode(stored.dekWrapped!), account);
         // A note with a front matter is sealed with the count a device that follows the format writes.
         expect(utf8Decode(opened.plaintext)).toBe("---\npath: a.md\ndx-save-count: 1\n---\nhello\n");
-        expect(opened.meta).toEqual({ v: 1, name: "a.md", mime: "text/markdown", kind: "text" });
+        expect(opened.meta).toEqual({ v: 1, id: itemId(7), name: "a.md", mime: "text/markdown", kind: "text" });
       } finally {
         account.wipe();
       }

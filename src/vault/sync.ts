@@ -50,7 +50,7 @@ import { decodeStrictBase64 } from "../page-reader.js";
 import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type TrashAnswer, type TrashCopy, type VaultState, withContainer, withoutId } from "./cache.js";
 import { KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
 import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, WAITING_MARKS, conflictCopy, nextFreePath, containerBytes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
-import { buildIndex, readStoredItem, type VaultIndex } from "./index.js";
+import { buildIndex, openNoteItem, readServerItem, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 
 /** The page size of a pull. The API answers 1 to 200 items, or about 8 MiB of ciphertext. */
@@ -325,7 +325,7 @@ function withSaveCount(content: string, path: string, count: number): string {
  * path. Rule 5 of the format: the size is computed before anything is sealed, everywhere
  * a text is sealed.
  */
-const sealedSize = (content: string, path: string): number => containerBytes(utf8Encode(content).length, noteMeta(path));
+const sealedSize = (content: string, path: string, id: string): number => containerBytes(utf8Encode(content).length, noteMeta(path, id));
 
 /** A note text whose container would be over the API's limit for one item: refused before it is sealed (rule 5). `size` is what the container would be. */
 export class NoteTooLargeError extends Error {
@@ -355,8 +355,8 @@ async function sealEntry(
   const parsed = parseNote(write.content, write.id);
   const count = parsed.saveCount !== null && parsed.saveCount > highest ? parsed.saveCount : highest + 1;
   const content = count === parsed.saveCount ? write.content : withSaveCount(write.content, parsed.path, count);
-  const meta = noteMeta(parsed.path);
-  const size = sealedSize(content, parsed.path);
+  const meta = noteMeta(parsed.path, write.id);
+  const size = sealedSize(content, parsed.path, write.id);
   if (size > ITEM_MAX_CONTAINER_BYTES) {
     throw new NoteTooLargeError(`The note is over the limit of ${ITEM_MAX_CONTAINER_BYTES} bytes once sealed (${size} bytes), so it was not saved. Shorten it and save it again.`, size);
   }
@@ -367,6 +367,7 @@ async function sealEntry(
       base_revision: write.baseRevision,
       dek_wrapped: b64urlEncode(sealed.dekWrapped),
       blob: Buffer.from(sealed.container).toString("base64"),
+      has_id: true,
       sealed_at: write.sealedAt ?? now().toISOString(),
       state: write.state,
       save_count: count,
@@ -440,9 +441,33 @@ function sealedParts(entry: Pick<PendingChange, "id" | "blob" | "dek_wrapped">):
 
 /** Opens a staged write and reads it as a note. */
 export async function openEntry(entry: Pick<PendingChange, "id" | "blob" | "dek_wrapped">, account: UnlockedAccount): Promise<ReturnType<typeof parseNote>> {
+  const opened = await openWaiting(entry, account);
+  return parseNote(utf8Decode(opened.plaintext), entry.id);
+}
+
+/** The container of a staged write, opened. One without an id was staged by an older build; one with another note's id is not this note's write. */
+async function openWaiting(entry: Pick<PendingChange, "id" | "blob" | "dek_wrapped">, account: UnlockedAccount): ReturnType<typeof openOwnerItem> {
   const { container, dekWrapped } = sealedParts(entry);
   const opened = await openOwnerItem(container, dekWrapped, account);
-  return parseNote(utf8Decode(opened.plaintext), entry.id);
+  if (opened.meta.id !== undefined && opened.meta.id !== entry.id) throw new CacheError(`The change waiting for item ${entry.id} is sealed as another note, so it was not read.`);
+  return opened;
+}
+
+/**
+ * A write an older build staged, sealed again before it is sent: the same text under a
+ * meta that names its item, and everything else of the entry as it was. Null when the
+ * text is over the limit for one item once the id is counted (rule 5).
+ */
+async function underItsId(account: UnlockedAccount, entry: PendingChange): Promise<PendingChange | null> {
+  const opened = await openWaiting(entry, account);
+  const meta = noteMeta(opened.meta.name, entry.id);
+  if (containerBytes(opened.plaintext.length, meta) > ITEM_MAX_CONTAINER_BYTES) return null;
+  const sealed = await sealItem(opened.plaintext, meta, account);
+  try {
+    return { ...entry, dek_wrapped: b64urlEncode(sealed.dekWrapped), blob: Buffer.from(sealed.container).toString("base64"), has_id: true };
+  } finally {
+    wipe(sealed.dataKey);
+  }
 }
 
 /** A conflict copy the check staged of the server's text: the text of a version the server held, kept as a note of its own. */
@@ -554,7 +579,9 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
   }
   if (accepted === null && cache.refused(id)?.blob === item.blob) return { kind: "aside" };
   const hash = containerSha256(item);
-  const note = hash === null ? null : await readStoredItem(item, account);
+  const opened = hash === null ? null : await openNoteItem(item, account);
+  if (opened !== null && opened.id !== id) return anotherNote(cache, id, item, state);
+  const note = opened?.note ?? null;
   const count = note?.saveCount ?? null;
   if (note === null || count === null || hash === null) return refuse(cache, account, id, item, hash, now, pass);
   if ((state.containers[id] ?? []).includes(hash)) return replay(cache, id, item, state);
@@ -681,17 +708,30 @@ async function stageAnswer(cache: VaultCache, account: UnlockedAccount, id: stri
  * the entry has not seen, it is what it was: an edit again when the accepted version is the
  * one the edit started from, and an edit over a delete when the note is in the trash.
  */
-function replay(cache: VaultCache, id: string, item: VaultItem, state: VaultState): Verdict {
+function replay(cache: VaultCache, id: string, item: VaultItem, state: VaultState, mark: "replayed-version" | "another-note" = "replayed-version"): Verdict {
   const accepted = cache.accepted(id);
   if (accepted !== null && accepted.revision !== item.revision) cache.saveAccepted({ ...accepted, revision: item.revision, seq: item.seq, updated_at: item.updated_at });
-  state.marks = { ...state.marks, [id]: withMark(state.marks[id], "replayed-version") };
+  state.marks = { ...state.marks, [id]: withMark(state.marks[id], mark) };
   state.outbox = state.outbox.map((entry) => {
     if (entry.id !== id || entry.state === "kept") return entry;
+    // A create is never re-aimed at a version of another note, so it cannot write over one: its 409 makes it a conflict copy with a new id.
+    if (mark === "another-note" && entry.base_revision === 0) return entry;
     const again = conflictUndone(entry, accepted, cache.trash(id) !== null);
     return { ...entry, base_revision: item.revision, ...(again === null ? {} : { state: again }) };
   });
   cache.saveState(state);
   return { kind: "replayed" };
+}
+
+/**
+ * A version whose meta has no id, or another than the id it came under (format document,
+ * section 9, "A container of another note"). It gets nothing, as a replay: never shown,
+ * kept or answered. A note this machine holds is marked and remembers the revision, so
+ * its next push uses it; for one it does not hold, nothing is recorded.
+ */
+function anotherNote(cache: VaultCache, id: string, item: VaultItem, state: VaultState): Verdict {
+  const held = cache.accepted(id) !== null || cache.refused(id) !== null || cache.trash(id) !== null || state.counts[id] !== undefined || state.marks[id] !== undefined || state.outbox.some((entry) => entry.id === id);
+  return held ? replay(cache, id, item, state, "another-note") : { kind: "replayed" };
 }
 
 /**
@@ -848,12 +888,14 @@ interface StagedCopyEntry {
  */
 async function stageCopy(account: UnlockedAccount, note: Note, originId: string, now: () => Date, isTaken: (path: string) => boolean, copiedFrom?: string): Promise<StagedCopyEntry> {
   const copy = conflictCopy(note, originId, now(), isTaken);
-  const size = sealedSize(copy.content, copy.path);
+  const id = newItemId();
+  const size = sealedSize(copy.content, copy.path, id);
   const kept = size > ITEM_MAX_CONTAINER_BYTES;
-  const sealed = await sealItem(utf8Encode(copy.content), noteMeta(copy.path), account);
+  const sealed = await sealItem(utf8Encode(copy.content), noteMeta(copy.path, id), account);
   try {
     const entry: PendingChange = {
-      id: newItemId(),
+      id,
+      has_id: true,
       base_revision: 0,
       dek_wrapped: b64urlEncode(sealed.dekWrapped),
       blob: Buffer.from(sealed.container).toString("base64"),
@@ -1344,6 +1386,19 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
             }
           }
         }
+        if (entry.has_id !== true) {
+          const sealed = await underItsId(await key(), entry);
+          if (sealed === null) {
+            // Over the limit with the id: nothing is sent. Its text goes the way of a conflict, to a copy that is kept here.
+            entry = { ...entry, state: "conflict" };
+            state = { ...state, outbox: withEntry(state.outbox, entry) };
+            cache.saveState(state);
+            break;
+          }
+          entry = sealed;
+          state = { ...state, outbox: withEntry(state.outbox, entry) };
+          cache.saveState(state);
+        }
         const sentBase = entry.base_revision;
         const restoring = entry.state === "restore" && entry.answers === undefined;
         const { answered, requests } = await sendEntry(cache, entry, wait, MAX_REQUESTS_PER_ITEM - spent);
@@ -1509,7 +1564,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
       // push went through and the answer was lost, so the item is adopted; with another text, another
       // device holds that id, and the copy stays here as a note that is not pushed.
       if (created.outcome === "conflict" && created.current !== null) {
-        const theirs = created.current.deleted ? null : await readStoredItem(created.current, account);
+        const theirs = created.current.deleted ? null : await readServerItem(created.current, account);
         if (theirs !== null && sameNoteText(theirs.content, copy.content)) {
           state = recordTaken(cache, copyEntry, created.current);
           taken.add(pathKey(copy.path));

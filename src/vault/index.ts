@@ -204,42 +204,70 @@ function bodyOffset(note: Note): number {
   return note.content.slice(0, note.content.length - note.body.length).split("\n").length - 1;
 }
 
-/** Opens a write that waits in the outbox with the account key and reads it as a note; null when it cannot be opened or its container is not a note's. */
-async function readWaitingEntry(entry: Pick<PendingChange, "id" | "blob" | "dek_wrapped">, account: UnlockedAccount): Promise<Note | null> {
-  try {
-    const container = decodeStrictBase64(entry.blob);
-    if (container === null) return null;
-    const opened = await openOwnerItem(container, b64urlDecode(entry.dek_wrapped), account);
-    if (!isNoteMeta(opened.meta)) return null;
-    return parseNote(utf8Decode(opened.plaintext), entry.id);
-  } catch {
-    return null;
-  }
-}
-
 /**
  * The meta of a note's container, exactly as section 3 of the format document writes it.
  * Every container from the server is opened through this rule before it is trusted (the
  * check, a 409 body, a restore, the trash): a version whose meta is anything else
  * does not open as a note, and is refused like one that does not decrypt (section 9).
  * `v` is already enforced by the container's reader; it is named here as the rule names it.
+ * The id of the meta has a rule of its own (`openNoteItem`): the wrong one is not a
+ * refusal.
  */
 export function isNoteMeta(meta: ItemMeta): boolean {
   return meta.v === 1 && meta.mime === "text/markdown" && meta.kind === "text";
 }
 
-/** Opens one stored item with the account key and reads it as a note; null when it cannot be opened or its container is not a note's. */
-export async function readStoredItem(item: { id: string; blob: string; dek_wrapped: string }, account: UnlockedAccount): Promise<Note | null> {
+/** A note's container once opened: the id its meta names, and its text read as a note (null when the text is not one). */
+export interface OpenedNote {
+  id: string | undefined;
+  note: Note | null;
+}
+
+/**
+ * Opens one note container with the account key; null when it does not open or its meta is
+ * not a note's. The caller holds the id of the meta against the id the container came
+ * under (section 3): for a container from the server only the same id will do.
+ */
+export async function openNoteItem(item: { id: string; blob: string; dek_wrapped: string }, account: UnlockedAccount): Promise<OpenedNote | null> {
+  let opened;
   try {
     const container = decodeStrictBase64(item.blob);
     if (container === null) return null;
-    const opened = await openOwnerItem(container, b64urlDecode(item.dek_wrapped), account);
-    if (!isNoteMeta(opened.meta)) return null;
-    return parseNote(utf8Decode(opened.plaintext), item.id, opened.meta.name);
+    opened = await openOwnerItem(container, b64urlDecode(item.dek_wrapped), account);
   } catch {
-    // A container this key does not open, or text that is not UTF-8: skipped and counted by the caller.
+    // A container this key does not open: skipped and counted by the caller.
     return null;
   }
+  if (!isNoteMeta(opened.meta)) return null;
+  try {
+    return { id: opened.meta.id, note: parseNote(utf8Decode(opened.plaintext), item.id, opened.meta.name) };
+  } catch {
+    // Text that is not UTF-8.
+    return { id: opened.meta.id, note: null };
+  }
+}
+
+/**
+ * Reads a container this machine holds: an accepted or refused version, or a trash copy.
+ * One without an id was saved by an older build and stays readable, so its text is never
+ * lost; one with another note's id is not this note.
+ */
+export async function readStoredItem(item: { id: string; blob: string; dek_wrapped: string }, account: UnlockedAccount): Promise<Note | null> {
+  const opened = await openNoteItem(item, account);
+  return opened !== null && (opened.id === undefined || opened.id === item.id) ? opened.note : null;
+}
+
+/** Reads a container the server sent: it is the note only when its meta names the id it came under (section 9). */
+export async function readServerItem(item: { id: string; blob: string; dek_wrapped: string }, account: UnlockedAccount): Promise<Note | null> {
+  const opened = await openNoteItem(item, account);
+  return opened !== null && opened.id === item.id ? opened.note : null;
+}
+
+/** A version this machine holds as the index shows it: the note, and the mark of one saved without its note id. */
+async function readHeld(item: { id: string; blob: string; dek_wrapped: string }, account: UnlockedAccount): Promise<{ note: Note; marks: Mark[] } | null> {
+  const opened = await openNoteItem(item, account);
+  if (opened === null || opened.note === null || (opened.id !== undefined && opened.id !== item.id)) return null;
+  return { note: opened.note, marks: opened.id === undefined ? ["saved-without-note-id"] : [] };
 }
 
 /**
@@ -256,23 +284,23 @@ export async function buildIndex(cache: VaultCache, account: UnlockedAccount): P
   for (const id of cache.acceptedIds()) {
     const item = cache.accepted(id);
     if (item === null) continue;
-    const note = await readStoredItem(item, account);
-    if (note === null) unreadable += 1;
-    else notes.push(record(item, note));
+    const held = await readHeld(item, account);
+    if (held === null) unreadable += 1;
+    else notes.push(record(item, held.note, held.marks));
   }
   for (const id of cache.refusedIds()) {
     const item = cache.refused(id);
     if (item === null) continue;
-    const note = await readStoredItem(item, account);
-    if (note === null) unreadable += 1;
-    else notes.push({ ...record(item, note, ["refused-version"]), path: unsortedPath(id), title: note.titleIsSet ? note.title : id, unsorted: true, refused: true });
+    const held = await readHeld(item, account);
+    if (held === null) unreadable += 1;
+    else notes.push({ ...record(item, held.note, ["refused-version", ...held.marks]), path: unsortedPath(id), title: held.note.titleIsSet ? held.note.title : id, unsorted: true, refused: true });
   }
   for (const entry of cache.state().outbox) {
     if (entry.state !== "kept") continue;
-    const note = await readWaitingEntry(entry, account);
-    if (note === null) unreadable += 1;
+    const held = await readHeld(entry, account);
+    if (held === null) unreadable += 1;
     // A kept copy has nothing on the server: revision 0 and a seq below any the server gives, so a live note of the same path is the note of that path.
-    else notes.push({ ...note, marks: [...note.marks, "kept-not-pushed"], id: entry.id, revision: 0, seq: -1, updatedAt: entry.sealed_at, duplicate: false, refused: false, kept: true, links: [] });
+    else notes.push({ ...held.note, marks: [...held.note.marks, "kept-not-pushed", ...held.marks], id: entry.id, revision: 0, seq: -1, updatedAt: entry.sealed_at, duplicate: false, refused: false, kept: true, links: [] });
   }
   return VaultIndex.of(notes, unreadable);
 }

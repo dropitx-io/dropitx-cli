@@ -175,7 +175,7 @@ describe("with random sequences of the server's answers", () => {
             bytes[bytes.length - 1] ^= 0xff;
             serverItem(live.id).container = bytes;
           } else if (way === 3) {
-            const sealed = await sealItem(new Uint8Array([0xff, 0xfe, 0xfd, 0x00]), noteMeta(live.path), account);
+            const sealed = await sealItem(new Uint8Array([0xff, 0xfe, 0xfd, 0x00]), noteMeta(live.path, live.id), account);
             try {
               api.handBack(VAULT_1, live.id, { container: sealed.container, dekWrapped: b64urlEncode(sealed.dekWrapped) });
             } finally {

@@ -54,10 +54,10 @@ See [[projects/alpha/risks|the risks]] and [[Standup#Monday]].
 describe("a vault item the CLI seals", () => {
   it("opens with the web's own code: the meta is the document's and the text is the note", async () => {
     const owner = await unlocked();
-    const sealed = await sealItem(utf8Encode(DOC_NOTE), noteMeta("projects/alpha/plan.md"), owner);
+    const sealed = await sealItem(utf8Encode(DOC_NOTE), noteMeta("projects/alpha/plan.md", itemId(1)), owner);
     try {
       const opened = await web.decryptItem(sealed.container, sealed.dataKey);
-      expect(JSON.stringify(opened.meta)).toBe('{"v":1,"name":"projects/alpha/plan.md","mime":"text/markdown","kind":"text"}');
+      expect(JSON.stringify(opened.meta)).toBe(`{"v":1,"id":"${itemId(1)}","name":"projects/alpha/plan.md","mime":"text/markdown","kind":"text"}`);
       expect(utf8Decode(opened.plaintext)).toBe(DOC_NOTE);
       // The server's `dek_wrapped` is the owner's copy: the web unwraps it to the same data key.
       expect(b64urlEncode(await web.unwrapItemKey(sealed.container, sealed.dekWrapped, owner.itemWrapKey))).toBe(b64urlEncode(sealed.dataKey));
@@ -71,7 +71,7 @@ describe("a vault item the CLI seals", () => {
     const owner = await unlocked();
     for (const length of [0, 1, 300, 100_000, 1048576 - 80, 1048576 - 60, 3_000_000]) {
       const text = "a".repeat(length);
-      const meta = noteMeta("plan.md");
+      const meta = noteMeta("plan.md", itemId(1));
       const sealed = await sealItem(utf8Encode(text), meta, owner);
       try {
         expect(sealed.container.length, `${length} bytes of text`).toBe(containerBytes(length, meta));
@@ -86,11 +86,11 @@ describe("a vault item the CLI seals", () => {
 describe("a vault item the web's code seals", () => {
   it("opens in the CLI with the owner's copy of the key, and reads as the same note", async () => {
     const owner = await unlocked();
-    const sealed = await web.encryptItem(utf8Encode(DOC_NOTE), { v: 1, name: "projects/alpha/plan.md", mime: "text/markdown", kind: "text" });
+    const sealed = await web.encryptItem(utf8Encode(DOC_NOTE), { v: 1, id: itemId(1), name: "projects/alpha/plan.md", mime: "text/markdown", kind: "text" });
     try {
       const wrapped = await web.wrapItemKey(sealed.container, sealed.dataKey, owner.itemWrapKey);
       const opened = await openOwnerItem(sealed.container, wrapped, owner);
-      expect(JSON.stringify(opened.meta)).toBe('{"v":1,"name":"projects/alpha/plan.md","mime":"text/markdown","kind":"text"}');
+      expect(JSON.stringify(opened.meta)).toBe(`{"v":1,"id":"${itemId(1)}","name":"projects/alpha/plan.md","mime":"text/markdown","kind":"text"}`);
       const note = parseNote(utf8Decode(opened.plaintext), itemId(1));
       expect(note).toMatchObject({ path: "projects/alpha/plan.md", title: "Alpha plan", tags: ["work", "project/alpha"], properties: { owner: "Dana", "estimate-days": 3 }, saveCount: 4, unsorted: false });
     } finally {
@@ -138,7 +138,7 @@ describe("the format fixtures", () => {
       const again = parseNote(text, itemId(2));
       expect({ ...again, content: first.content }, content).toEqual(first);
 
-      const sealed = await sealItem(utf8Encode(text), noteMeta(first.path), owner);
+      const sealed = await sealItem(utf8Encode(text), noteMeta(first.path, itemId(2)), owner);
       try {
         const opened = await web.decryptItem(sealed.container, sealed.dataKey);
         expect(utf8Decode(opened.plaintext)).toBe(text);

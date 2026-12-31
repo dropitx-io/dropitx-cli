@@ -11,7 +11,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Encrypted vaults: notes sealed on your machine with your account key and synced with the
   server's vault routes. The server stores ciphertext only: it never sees a path, a title,
-  a tag, the text or a vault's name.
+  a tag, the text or a vault's name. Every note is sealed with the id of its item, and a
+  version from the server that does not name that id is not taken (format document, section 9,
+  "A container of another note").
 - `dropitx vault list|create|pull|push|status|put|get|search|backlinks|trash|restore`. `put`
   saves a note from a file (or stdin) and `get` prints it as it is stored; `search` finds
   text in the title, the path, the tags and the body; `backlinks` lists the notes that link
