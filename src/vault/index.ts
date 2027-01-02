@@ -28,7 +28,7 @@ import type { ItemMeta } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { type VaultItem } from "./client.js";
 import { type PendingChange, VaultCache } from "./cache.js";
-import { type Mark, type Note, type NoteLink, linksIn, parseNote, pathKey, pathMeetsRule7, prepareRule7Index, resolveLinkId, tagMatches, unsortedPath } from "./format.js";
+import { type Mark, NOT_PUSHED_MARKS, type Note, type NoteLink, linksIn, parseNote, pathKey, pathMeetsRule7, prepareRule7Index, resolveLinkId, tagMatches, unsortedPath } from "./format.js";
 
 /** A link of a note's body, and the note it resolves to (null: unresolved). */
 export interface ResolvedLink extends NoteLink {
@@ -295,12 +295,25 @@ export async function buildIndex(cache: VaultCache, account: UnlockedAccount): P
     if (held === null) unreadable += 1;
     else notes.push({ ...record(item, held.note, ["refused-version", ...held.marks]), path: unsortedPath(id), title: held.note.titleIsSet ? held.note.title : id, unsorted: true, refused: true });
   }
+  const liveIds = new Set(notes.map((note) => note.id));
   for (const entry of cache.state().outbox) {
-    if (entry.state !== "kept") continue;
-    const held = await readHeld(entry, account);
-    if (held === null) unreadable += 1;
-    // A kept copy has nothing on the server: revision 0 and a seq below any the server gives, so a live note of the same path is the note of that path.
-    else notes.push({ ...held.note, marks: [...held.note.marks, "kept-not-pushed", ...held.marks], id: entry.id, revision: 0, seq: -1, updatedAt: entry.sealed_at, duplicate: false, refused: false, kept: true, links: [] });
+    const shown = liveIds.has(entry.id) ? [] : (remembered[entry.id] ?? []).filter((mark) => NOT_PUSHED_MARKS.includes(mark));
+    if (entry.state === "kept") {
+      const held = await readHeld(entry, account);
+      if (held === null) unreadable += 1;
+      // A kept copy has nothing on the server: revision 0 and a seq below any the server gives, so a live note of the same path is the note of that path.
+      else notes.push({ ...held.note, marks: [...held.note.marks, ...shown, "kept-not-pushed", ...held.marks], id: entry.id, revision: 0, seq: -1, updatedAt: entry.sealed_at, duplicate: false, refused: false, kept: true, links: [] });
+      continue;
+    }
+    // A new note (or copy) that is not pushed yet and carries a not-pushed mark stays visible on this machine (section 9).
+    if (entry.base_revision === 0 && shown.length > 0) {
+      const held = await readHeld(entry, account);
+      if (held === null) unreadable += 1;
+      else {
+        liveIds.add(entry.id);
+        notes.push({ ...held.note, marks: [...held.note.marks, ...shown, ...held.marks], id: entry.id, revision: 0, seq: -1, updatedAt: entry.sealed_at, duplicate: false, refused: false, links: [] });
+      }
+    }
   }
   return VaultIndex.of(notes, unreadable);
 }

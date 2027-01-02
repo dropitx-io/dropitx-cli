@@ -48,19 +48,18 @@ import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type TrashAnswer, type TrashCopy, type VaultState, withContainer, withoutId } from "./cache.js";
-import { KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
+import { type ChangesPage, KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
 import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, WAITING_MARKS, conflictCopy, nextFreePath, containerBytes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
 import { buildIndex, openNoteItem, readServerItem, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
 
 /** The page size of a pull. The API answers 1 to 200 items, or about 8 MiB of ciphertext. */
 const PAGE_LIMIT = 100;
-/** After a 429 the push waits the seconds Retry-After names, at most this, and retries once. */
-const WAIT_MAX_SECONDS = 60;
+/** Default hold in seconds when a 429 carries no readable Retry-After header. */
+const DEFAULT_RETRY_AFTER_SECONDS = 60;
 /**
  * Rule 19 (the format document, section 11): a client sends at most three requests to
- * push one item in one sync run, whatever the server answers. A 429 that is waited for
- * and tried again is a second request.
+ * push one item in one sync run, whatever the server answers.
  */
 export const MAX_REQUESTS_PER_ITEM = 3;
 
@@ -137,6 +136,60 @@ export async function pullVault(vaultId: string, proc: ProcessView, opts: SyncCl
 }
 
 /** Pulls into a cache whose folder the caller has locked. Needs no account key. Before the changes are read, the trash is walked (a copy more than 30 days past the day it came goes), and a delete that a stopped run left half done is carried out. */
+/** Marks every outbox entry that is not kept with `mark`. */
+function markOutbox(state: VaultState, mark: Mark, onlyIds?: ReadonlySet<string>): VaultState {
+  let marks = state.marks;
+  let changed = false;
+  for (const entry of state.outbox) {
+    if (entry.state === "kept") continue;
+    if (onlyIds !== undefined && !onlyIds.has(entry.id)) continue;
+    marks = marksWith(marks, entry.id, mark);
+    changed = true;
+  }
+  return changed ? { ...state, marks } : state;
+}
+
+/** Seconds remaining on an active 429 hold at `at`, or null when no hold is active or it has passed. */
+function holdSecondsLeft(state: VaultState, at: Date): { until: string; seconds: number } | null {
+  if (state.writeHoldUntil === undefined) return null;
+  const untilMs = Date.parse(state.writeHoldUntil);
+  if (Number.isNaN(untilMs) || at.getTime() >= untilMs) return null;
+  return { until: state.writeHoldUntil, seconds: Math.max(1, Math.ceil((untilMs - at.getTime()) / 1000)) };
+}
+
+/** Computes the ISO timestamp until which writes are held from a 429 Retry-After value. */
+function holdUntilFromRetryAfter(seconds: number | null, at: Date): string {
+  const waitSeconds = seconds !== null && Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_RETRY_AFTER_SECONDS;
+  const maxDateMs = 8_640_000_000_000_000;
+  return new Date(Math.min(maxDateMs, at.getTime() + waitSeconds * 1000)).toISOString();
+}
+
+/** Sentence shown when a 429 hold stops a write. */
+function rateLimitedMessage(seconds: number | null): string {
+  return `The server limits writes: wait ${seconds ?? DEFAULT_RETRY_AFTER_SECONDS} seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`;
+}
+
+/** Marks waiting outbox entries on a pull failure that section 9 requires marking (400, 401, 403, 404 vault_not_found, 429), then returns the error message; returns null for errors that leave everything untouched (network, 5xx). */
+function markPullFailure(cache: VaultCache, error: VaultClientError): string | null {
+  const mark: Mark | null =
+    error.kind === "bad_request"
+      ? "server-refused"
+      : error.kind === "auth" || error.kind === "no_key"
+        ? "auth-required"
+        : error.kind === "team_key" || error.kind === "scope"
+          ? "key-not-allowed"
+          : error.kind === "vault_not_found"
+            ? "vault-not-found"
+            : error.kind === "rate_limited"
+              ? "rate-limited"
+              : null;
+  if (mark === null) return null;
+  const state = cache.state();
+  const next = markOutbox(state, mark);
+  if (next !== state) cache.saveState(next);
+  return error.message;
+}
+
 export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Promise<PullResult> {
   const now = opts.now ?? (() => new Date());
   const maxPages = opts.maxPages ?? PULL_MAX_PAGES;
@@ -148,7 +201,16 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
   let state = cache.state();
   let since = state.cursor;
   for (let pages = 1; ; pages += 1) {
-    const page = await getChanges(cache.vaultId, since, PAGE_LIMIT);
+    let page: ChangesPage;
+    try {
+      page = await getChanges(cache.vaultId, since, PAGE_LIMIT);
+    } catch (error) {
+      if (error instanceof VaultClientError) {
+        const markedMessage = markPullFailure(cache, error);
+        if (markedMessage !== null) throw new VaultClientError(markedMessage, error.kind, error);
+      }
+      throw error;
+    }
     for (const change of page.items) applyChange(cache, change, result, now);
     // A page that says there is more must move the cursor forward: on one that does not, asking again would
     // fetch the same page forever. The items of the page are kept (the cache takes each change by its seq); the cursor stays.
@@ -1078,7 +1140,7 @@ export interface PushDependencies {
    * one, that edit goes out as it was sealed: a path is inside the container.
    */
   keyAtHand?: boolean;
-  /** Waits the seconds Retry-After named. Default: a timer. Injected, so no test sleeps. */
+  /** Unused (429 no longer sleeps or retries; kept optional so existing callers stay compatible). */
   wait?: (seconds: number) => Promise<void>;
   /** The clock. Default: the system clock. */
   now?: () => Date;
@@ -1138,13 +1200,10 @@ type Sent =
   | { outcome: "pushed"; meta: VaultItemMeta }
   /** The server kept another version: the item as it is now, when the answer carried it. */
   | { outcome: "conflict"; current: VaultChange | null; message: string }
-  /** Nothing was written and the push must stop. */
-  | { outcome: "stopped"; message: string }
+  /** Nothing was written and the push must stop. `errorKind` names a section 9 API error that needs its own mark/hold. */
+  | { outcome: "stopped"; message: string; errorKind?: VaultClientError["kind"]; retryAfterSeconds?: number | null }
   /** The server holds no row for the id (404 `item_not_found` on a replace): the version is kept, and the next run sends it as a create. */
   | { outcome: "no-row" };
-
-/** One answer of a PUT: a result, or the server's write limit with the seconds Retry-After named. */
-type Attempt = Sent | { outcome: "limited"; seconds: number | null };
 
 /** Why a push stops when a note it was putting back changed on the server once too often. */
 const CHANGED_AGAIN = `The note changed again on the server while it was being put back; nothing was overwritten. ${KEPT_NOTE_SENTENCE}`;
@@ -1170,40 +1229,24 @@ function networkStopped(error: VaultClientError): VaultClientError {
   });
 }
 
-/** What sending an entry answered, and how many requests that cost: a 429 that is tried again is a second request (rule 19). */
-interface SentRequests {
-  answered: Sent;
-  requests: number;
-}
-
 /**
- * Sends one entry with the revision it is based on. A 429 is waited for and tried once
- * more when `budget`, the requests left for the item in this run, allows a second one.
+ * Sends one entry with the revision it is based on. On 429, returns immediately with the
+ * Retry-After seconds (section 9: no sleep, no retry; the run ends and writes wait until
+ * that time in later runs).
  */
-async function sendEntry(cache: VaultCache, entry: PendingChange, wait: (seconds: number) => Promise<void>, budget = MAX_REQUESTS_PER_ITEM): Promise<SentRequests> {
-  let requests = 0;
-  const send = async (): Promise<Attempt> => {
-    requests += 1;
-    try {
-      const { container, dekWrapped } = sealedParts(entry);
-      return { outcome: "pushed", meta: await putItem(cache.vaultId, entry.id, { container, dekWrapped, expectedRevision: entry.base_revision }) };
-    } catch (error) {
-      if (!(error instanceof VaultClientError)) throw error;
-      if (error.kind === "conflict") return { outcome: "conflict", current: error.current, message: error.message };
-      // A replace the server answers 404 item_not_found: it holds no row for the id (section 9, "Other answers to a write").
-      if (error.kind === "not_found" && error.code === "item_not_found" && entry.base_revision > 0) return { outcome: "no-row" };
-      if (error.kind !== "rate_limited") return { outcome: "stopped", message: (error.kind === "network" ? networkStopped(error) : error).message };
-      return { outcome: "limited", seconds: error.retryAfterSeconds };
-    }
-  };
-  const stillLimited = (seconds: number | null): SentRequests => ({ answered: { outcome: "stopped", message: `The server still limits writes: wait ${seconds ?? WAIT_MAX_SECONDS} seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}` }, requests });
-  const first = await send();
-  if (first.outcome !== "limited") return { answered: first, requests };
-  if (budget < 2) return stillLimited(first.seconds);
-  await wait(Math.min(WAIT_MAX_SECONDS, first.seconds ?? WAIT_MAX_SECONDS));
-  const second = await send();
-  if (second.outcome !== "limited") return { answered: second, requests };
-  return stillLimited(second.seconds ?? first.seconds);
+async function sendEntry(cache: VaultCache, entry: PendingChange): Promise<Sent> {
+  try {
+    const { container, dekWrapped } = sealedParts(entry);
+    return { outcome: "pushed", meta: await putItem(cache.vaultId, entry.id, { container, dekWrapped, expectedRevision: entry.base_revision }) };
+  } catch (error) {
+    if (!(error instanceof VaultClientError)) throw error;
+    if (error.kind === "conflict") return { outcome: "conflict", current: error.current, message: error.message };
+    // A replace the server answers 404 item_not_found: it holds no row for the id (section 9, "Other answers to a write").
+    if (error.kind === "item_not_found" && entry.base_revision > 0) return { outcome: "no-row" };
+    if (error.kind === "rate_limited") return { outcome: "stopped", message: rateLimitedMessage(error.retryAfterSeconds), errorKind: "rate_limited", retryAfterSeconds: error.retryAfterSeconds };
+    if (error.kind === "network") return { outcome: "stopped", message: networkStopped(error).message, errorKind: "network" };
+    return { outcome: "stopped", message: error.message, errorKind: error.kind };
+  }
 }
 
 /**
@@ -1245,6 +1288,23 @@ export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {
   } catch (error) {
     // The pull of a push that fails on the network stops the push: nothing was sent, and everything in the outbox stays.
     if (error instanceof VaultClientError && error.kind === "network") throw networkStopped(error);
+    // Section 9: 400, 401, 403, 404 vault_not_found or 429 on pull already marked the waiting entries; return the failure cleanly.
+    if (error instanceof VaultClientError && (error.kind === "bad_request" || error.kind === "auth" || error.kind === "no_key" || error.kind === "team_key" || error.kind === "scope" || error.kind === "vault_not_found" || error.kind === "rate_limited")) {
+      const state = cache.state();
+      return {
+        pushed: [],
+        pushedCopies: [],
+        restored: [],
+        repaired: [],
+        kept: [],
+        conflictCopies: [],
+        sameText: 0,
+        recreate: [],
+        notCarried: [],
+        waiting: state.outbox.filter((entry) => entry.state !== "kept").length,
+        failure: error.message,
+      };
+    }
     throw error;
   }
   const result = await pushPulled(cache, deps, only);
@@ -1262,7 +1322,6 @@ export async function pushUnlocked(cache: VaultCache, deps: PushDependencies = {
  */
 export async function pushPulled(cache: VaultCache, deps: PushDependencies = {}, only?: readonly string[]): Promise<PushResult> {
   const now = deps.now ?? (() => new Date());
-  const wait = deps.wait ?? ((seconds: number) => new Promise<void>((resolve) => setTimeout(resolve, seconds * 1000)));
   let unlocking: Promise<UnlockedAccount> | null = null;
   /** The account key, unlocked once, the first time the push cannot do without it. */
   const key = async (): Promise<UnlockedAccount> => {
@@ -1273,6 +1332,20 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
 
   let state: VaultState = cache.state();
   const result: PushResult = { pushed: [], pushedCopies: [], restored: [], repaired: [], kept: [], conflictCopies: [], sameText: 0, recreate: [], notCarried: [], waiting: 0 };
+  // Section 9: a 429 Retry-After hold holds across runs until its time passes.
+  const initialHold = holdSecondsLeft(state, now());
+  if (initialHold !== null) {
+    state = markOutbox(state, "rate-limited");
+    cache.saveState(state);
+    result.failure = rateLimitedMessage(initialHold.seconds);
+    result.waiting = state.outbox.filter((entry) => entry.state !== "kept").length;
+    return result;
+  }
+  if (state.writeHoldUntil !== undefined) {
+    const { writeHoldUntil: _expired, ...cleared } = state;
+    state = cleared;
+    cache.saveState(state);
+  }
   /** The entries that are new notes whose path a live note already has: their copy is not about a change on the server. */
   const pathTaken = new Set<string>();
   /** The paths of the copies this push made, so two of one note never share a path. */
@@ -1320,10 +1393,26 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
   if (deps.keyAtHand) await check(await key());
 
   const sent = new Set<string>();
+  let failure: string | null = null;
   for (;;) {
-    // A kept copy is never sent.
-    const next = oldestFirst(state.outbox).find((entry) => entry.state !== "kept" && !sent.has(entry.id) && (only === undefined || only.includes(entry.id) || stagedHere.has(entry.id)));
-    if (next === undefined) break;
+    failure = null;
+    // A kept copy is never sent. Entries previously refused with 400 or 413 item_too_large are kept on this machine and not sent again automatically (section 9).
+    const next = oldestFirst(state.outbox).find((entry) => {
+      if (entry.state === "kept" || sent.has(entry.id)) return false;
+      if (only !== undefined && !only.includes(entry.id) && !stagedHere.has(entry.id)) return false;
+      const marks = state.marks[entry.id] ?? [];
+      return !marks.includes("server-refused") && !marks.includes("item-too-large");
+    });
+    if (next === undefined) {
+      if (only === undefined && failure === null) {
+        const skippedRefused = oldestFirst(state.outbox).find((entry) => {
+          const marks = state.marks[entry.id] ?? [];
+          return entry.state !== "kept" && marks.includes("server-refused");
+        });
+        if (skippedRefused !== undefined) failure = `The server refused the request for item ${skippedRefused.id}. ${KEPT_NOTE_SENTENCE}`;
+      }
+      break;
+    }
     sent.add(next.id);
     let entry = state.outbox.find((other) => other.id === next.id)!;
 
@@ -1341,8 +1430,6 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         cache.saveState(state);
       }
     }
-
-    let failure: string | null = null;
     /** Set once the edit over a tombstone was looked at: its count and its path are right. */
     let filed = false;
     /** The requests this run sent for the item: at most MAX_REQUESTS_PER_ITEM, whatever the server answered (rule 19). */
@@ -1401,9 +1488,59 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         }
         const sentBase = entry.base_revision;
         const restoring = entry.state === "restore" && entry.answers === undefined;
-        const { answered, requests } = await sendEntry(cache, entry, wait, MAX_REQUESTS_PER_ITEM - spent);
-        spent += requests;
+        const answered = await sendEntry(cache, entry);
+        spent += 1;
         if (answered.outcome === "stopped") {
+          const kind = answered.errorKind;
+          if (kind === "rate_limited") {
+            const until = holdUntilFromRetryAfter(answered.retryAfterSeconds ?? null, now());
+            state = markOutbox({ ...state, outbox: withEntry(state.outbox, entry), writeHoldUntil: until }, "rate-limited");
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
+          if (kind === "bad_request") {
+            state = { ...state, outbox: withEntry(state.outbox, entry), marks: marksWith(state.marks, entry.id, "server-refused") };
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
+          if (kind === "auth" || kind === "no_key") {
+            state = markOutbox({ ...state, outbox: withEntry(state.outbox, entry) }, "auth-required");
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
+          if (kind === "team_key" || kind === "scope") {
+            state = markOutbox({ ...state, outbox: withEntry(state.outbox, entry) }, "key-not-allowed");
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
+          if (kind === "vault_not_found") {
+            state = markOutbox({ ...state, outbox: withEntry(state.outbox, entry) }, "vault-not-found");
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
+          if (kind === "storage_limit") {
+            state = { ...state, outbox: withEntry(state.outbox, entry), marks: marksWith(state.marks, entry.id, "storage-limit") };
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
+          if (kind === "item_too_large") {
+            state = { ...state, outbox: withEntry(state.outbox, entry), marks: marksWith(state.marks, entry.id, "item-too-large") };
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
+          if (kind === "item_limit") {
+            state = { ...state, outbox: withEntry(state.outbox, entry), marks: marksWith(state.marks, entry.id, "vault-full") };
+            cache.saveState(state);
+            failure = answered.message;
+            break settle;
+          }
           failure = answered.message;
           break settle;
         }
@@ -1553,11 +1690,42 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         failure = TOO_LARGE_COPY(size, copy.path);
         break;
       }
-      const { answered: created } = await sendEntry(cache, copyEntry, wait);
+      const created = await sendEntry(cache, copyEntry);
       if (created.outcome === "pushed") {
         state = recordTaken(cache, copyEntry, created.meta);
         taken.add(pathKey(copy.path));
         result.conflictCopies.push({ id: copyEntry.id, path: copy.path, because: pathTaken.has(entry.id) ? "path-taken" : "changed" });
+        break;
+      }
+      if (created.outcome === "stopped") {
+        const kind = created.errorKind;
+        if (kind === "rate_limited") {
+          const until = holdUntilFromRetryAfter(created.retryAfterSeconds ?? null, now());
+          state = markOutbox({ ...cache.state(), writeHoldUntil: until }, "rate-limited");
+          cache.saveState(state);
+        } else if (kind === "bad_request") {
+          state = { ...cache.state(), marks: marksWith(cache.state().marks, copyEntry.id, "server-refused") };
+          cache.saveState(state);
+        } else if (kind === "auth" || kind === "no_key") {
+          state = markOutbox(cache.state(), "auth-required");
+          cache.saveState(state);
+        } else if (kind === "team_key" || kind === "scope") {
+          state = markOutbox(cache.state(), "key-not-allowed");
+          cache.saveState(state);
+        } else if (kind === "vault_not_found") {
+          state = markOutbox(cache.state(), "vault-not-found");
+          cache.saveState(state);
+        } else if (kind === "storage_limit") {
+          state = { ...cache.state(), marks: marksWith(cache.state().marks, copyEntry.id, "storage-limit") };
+          cache.saveState(state);
+        } else if (kind === "item_too_large") {
+          state = { ...cache.state(), marks: marksWith(cache.state().marks, copyEntry.id, "item-too-large") };
+          cache.saveState(state);
+        } else if (kind === "item_limit") {
+          state = { ...cache.state(), marks: marksWith(cache.state().marks, copyEntry.id, "vault-full") };
+          cache.saveState(state);
+        }
+        failure = created.message;
         break;
       }
       // A conflict copy is made once. A 409 means the id exists on the server: with the copy's text, the
@@ -1655,7 +1823,6 @@ const STAYS_IN_TRASH = "The note stays in the trash: run `dropitx vault restore`
  */
 export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount, id: string, deps: PushDependencies = {}): Promise<RestoreOutcome> {
   const now = deps.now ?? (() => new Date());
-  const wait = deps.wait ?? ((seconds: number) => new Promise<void>((resolve) => setTimeout(resolve, seconds * 1000)));
   await pullUnlocked(cache, { now });
   await verifyUnlocked(cache, account, { now });
   // Every copy can be brought back. Of several copies of the item, this command brings back the copy of the delete, the last that came; else the last copy that came.
@@ -1676,6 +1843,10 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   }
   const note = await readStoredItem(trashed.item, account);
   if (note === null) return { kind: "failed", message: `The trashed copy of the note cannot be opened, so it was not brought back. ${STAYS_IN_TRASH}` };
+  const activeHold = holdSecondsLeft(cache.state(), now());
+  if (activeHold !== null) {
+    return { kind: "failed", message: `${rateLimitedMessage(activeHold.seconds)} ${STAYS_IN_TRASH}` };
+  }
   if (held !== null && held.kind === "live") {
     // The item is live on the server. The note is back on this device only when a version of it could be read and was taken as the note.
     const live = cache.accepted(id);
@@ -1683,12 +1854,12 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
       // A version with another note's id, or none, is never taken, so the item cannot take the text back: it comes back as a conflict copy.
       const theirs = await openNoteItem(held.item, account);
       if (theirs === null || theirs.id === id) return { kind: "changed", revision: held.item.revision };
-      return copyTrashed(cache, account, id, note, trashed.why, { now, wait, keptCopies });
+      return copyTrashed(cache, account, id, note, trashed.why, { now, keptCopies });
     }
     // The live text is the text of the trash copy, line for line with the save count left out: there is nothing to bring back, and the copy stays.
     const liveNote = await readStoredItem(live, account);
     if (liveNote !== null && sameNoteText(liveNote.content, note.content)) return { kind: "same-text" };
-    return copyTrashed(cache, account, id, note, trashed.why, { now, wait, keptCopies });
+    return copyTrashed(cache, account, id, note, trashed.why, { now, keptCopies });
   }
   // Another live note on this device may have the path of the trash copy: the restored note gets the next free path.
   const live = await buildIndex(cache, account);
@@ -1714,7 +1885,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
     }
     throw error;
   }
-  const { answered: sent } = await sendEntry(cache, entry, wait);
+  const sent = await sendEntry(cache, entry);
   if (sent.outcome === "no-row") {
     // The server holds no row for the id (404 item_not_found): what this machine holds stays, and the next run sends the version as a create.
     cache.removeItem(id);
@@ -1726,6 +1897,10 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
     return { kind: "changed", revision: sent.current?.revision ?? null };
   }
   if (sent.outcome === "stopped") {
+    if (sent.errorKind === "rate_limited") {
+      const until = holdUntilFromRetryAfter(sent.retryAfterSeconds ?? null, now());
+      cache.saveState(markOutbox({ ...cache.state(), writeHoldUntil: until }, "rate-limited"));
+    }
     const said = sent.message.replaceAll("`dropitx vault push`", "`dropitx vault restore`").replace(KEPT_NOTE_SENTENCE, "").trimEnd();
     return { kind: "failed", message: `${said} ${STAYS_IN_TRASH}` };
   }
@@ -1734,7 +1909,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
   // The copy goes out now, as the copies the check stages do. One the server or the network refuses waits for a later push.
   if (copy !== undefined) {
     try {
-      await pushPulled(cache, { unlock: async () => account, now, wait }, [copy.id]);
+      await pushPulled(cache, { unlock: async () => account, now }, [copy.id]);
     } catch {
       // The push stopped on the network: the copy is safe in the outbox.
     }
@@ -1748,7 +1923,7 @@ export async function restoreTrashed(cache: VaultCache, account: UnlockedAccount
  * conflict copy, a new item with the name of one, and goes out as any copy. The trash
  * copy stays in the trash for the rest of its 30 days.
  */
-async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: string, note: Note, why: TrashCopy["why"], deps: Pick<PushDependencies, "now" | "wait"> & { keptCopies?: KeptCopies }): Promise<RestoreOutcome> {
+async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: string, note: Note, why: TrashCopy["why"], deps: Pick<PushDependencies, "now"> & { keptCopies?: KeptCopies }): Promise<RestoreOutcome> {
   const now = deps.now ?? (() => new Date());
   const live = await buildIndex(cache, account);
   const staged = await stageCopy(account, note, id, now, (path: string) => live.hasPath(path));
@@ -1757,6 +1932,6 @@ async function copyTrashed(cache: VaultCache, account: UnlockedAccount, id: stri
   const copied = (taken: { revision: number | null; failure?: string }): RestoreOutcome => ({ kind: "copied", id: staged.entry.id, path: staged.path, why, ...(deps.keptCopies === undefined ? {} : { keptCopies: deps.keptCopies }), ...taken });
   // Over the limit for one item (rule 5): kept as a note that is not pushed.
   if (staged.kept) return copied({ revision: null, failure: TOO_LARGE_COPY(staged.size, staged.path) });
-  const pushed = await pushPulled(cache, { unlock: async () => account, now, wait: deps.wait }, [staged.entry.id]);
+  const pushed = await pushPulled(cache, { unlock: async () => account, now }, [staged.entry.id]);
   return copied({ revision: pushed.pushed.find((taken) => taken.id === staged.entry.id)?.revision ?? null, ...(pushed.failure === undefined ? {} : { failure: pushed.failure }) });
 }

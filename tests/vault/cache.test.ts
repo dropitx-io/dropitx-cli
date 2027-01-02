@@ -167,6 +167,22 @@ describe("state", () => {
     }
   });
 
+  it("`write_hold_until`: absent when none is set, kept when valid ISO timestamp, and refused for bad shapes", () => {
+    const base = { v: 2 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
+    cache.saveState(base);
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).write_hold_until).toBeUndefined();
+    expect(cache.state().writeHoldUntil).toBeUndefined();
+    const until = "2027-01-03T00:01:00.000Z";
+    cache.saveState({ ...base, writeHoldUntil: until });
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).write_hold_until).toBe(until);
+    expect(cache.state().writeHoldUntil).toBe(until);
+    for (const bad of [123, "", "not-a-date", null]) {
+      expect(() => cache.saveState({ ...base, writeHoldUntil: bad } as never), JSON.stringify(bad)).toThrow(CacheError);
+      writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ ...base, write_hold_until: bad }));
+      expect(() => cache.state(), JSON.stringify(bad)).toThrow(CacheError);
+    }
+  });
+
   it("a list of containers keeps the last 128 of an item: when it is full, the oldest goes", () => {
     const hash = (n: number): string => n.toString(16).padStart(64, "0");
     expect(CONTAINERS_KEPT).toBe(128);

@@ -135,6 +135,11 @@ export interface VaultState {
    * makes the item live. Absent when there are none, and in a state file written before this field.
    */
   cameBack?: string[];
+  /**
+   * ISO timestamp from a 429 `Retry-After` header (section 9): no write is sent for this vault
+   * until this time, across runs. Cleared once the time passes. Absent when none is active.
+   */
+  writeHoldUntil?: string;
 }
 
 /** The most containers the state remembers for one item (format document, section 9: at least the last 128). */
@@ -301,6 +306,13 @@ function toCameBack(raw: unknown): string[] | undefined {
   return raw as string[];
 }
 
+/** `write_hold_until` from JSON: an ISO timestamp string, or absent. */
+function toWriteHoldUntil(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (!isText(raw) || Number.isNaN(Date.parse(raw))) throw new Error("shape");
+  return raw;
+}
+
 /** A list of item ids without `id`: none left reads as undefined. */
 export function withoutId(ids: readonly string[] | undefined, id: string): string[] | undefined {
   const rest = ids?.filter((one) => one !== id) ?? [];
@@ -369,8 +381,10 @@ export class VaultCache {
       if (!isObject(raw) || (raw.v !== 1 && raw.v !== 2) || raw.vault_id !== this.vaultId || !isCount(raw.cursor)) throw new Error("shape");
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
       const cameBack = toCameBack(raw.came_back);
+      const writeHoldUntil = toWriteHoldUntil(raw.write_hold_until);
       const state: VaultState = { v: raw.v, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
       if (cameBack !== undefined) state.cameBack = cameBack;
+      if (writeHoldUntil !== undefined) state.writeHoldUntil = writeHoldUntil;
       return state;
     } catch {
       throw new CacheError(`The local state of this vault cannot be read: ${file}.`);
@@ -389,16 +403,29 @@ export class VaultCache {
     let containers: Record<string, string[]>;
     let marks: Record<string, Mark[]>;
     let cameBack: string[] | undefined;
+    let writeHoldUntil: string | undefined;
     try {
       counts = toCounts(state.counts);
       containers = toHashes(state.containers);
       marks = toMarks(state.marks);
       cameBack = toCameBack(state.cameBack === undefined ? undefined : [...state.cameBack]);
+      writeHoldUntil = toWriteHoldUntil(state.writeHoldUntil);
     } catch {
       throw new CacheError("The counts, the containers, the marks or the items that came back of this vault cannot be stored.");
     }
     mkdirSync(this.dir, { recursive: true, mode: DIR_MODE });
-    const json = JSON.stringify({ v: 2, vault_id: state.vault_id, cursor: state.cursor, pulled_at: state.pulled_at, outbox, counts, containers, marks, ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }) });
+    const json = JSON.stringify({
+      v: 2,
+      vault_id: state.vault_id,
+      cursor: state.cursor,
+      pulled_at: state.pulled_at,
+      outbox,
+      counts,
+      containers,
+      marks,
+      ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }),
+      ...(writeHoldUntil === undefined ? {} : { write_hold_until: writeHoldUntil }),
+    });
     writeFileAtomic(join(this.dir, STATE_FILE), json);
   }
 

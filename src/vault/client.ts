@@ -37,13 +37,18 @@ export const KEPT_NOTE_SENTENCE = "The note is kept on this machine, and `dropit
 
 /** What kind of failure an error is: the sync decides by it (a conflict, a retry, a stop). */
 export type VaultErrorKind =
-  /** The caller passed an id that is not one. No request was made. */
+  /** The caller passed an id or revision that is not one. No request was made. */
+  | "bad_request_local"
+  /** HTTP 400: the server refused the request as malformed. */
   | "bad_request"
   | "no_key"
   | "auth"
   | "team_key"
   | "scope"
-  | "not_found"
+  /** 404 vault_not_found (or a codeless 404 on a vault route). */
+  | "vault_not_found"
+  /** 404 item_not_found (or a 404 on a non-vault route). */
+  | "item_not_found"
   /** 409 revision_conflict: the server kept the other version and wrote nothing. */
   | "conflict"
   /** The five limit answers of the API. Nothing was written. */
@@ -56,6 +61,7 @@ export type VaultErrorKind =
   | "network"
   /** A 2xx answer that is not what its route answers with. */
   | "bad_answer"
+  /** HTTP 5xx or another server error. */
   | "other";
 
 interface ErrorFacts {
@@ -144,7 +150,7 @@ export interface AccountInfo {
 }
 
 const badAnswer = (): VaultClientError => new VaultClientError(BAD_ANSWER_MESSAGE, "bad_answer");
-const badRequest = (): VaultClientError => new VaultClientError("That is not a vault id or an item id.", "bad_request");
+const badRequest = (message = "That is not a vault id or an item id."): VaultClientError => new VaultClientError(message, "bad_request_local");
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -252,6 +258,7 @@ async function failure(resp: Response, what: { vault: boolean; item: boolean; va
   const base = { status: resp.status, code };
   const { status } = resp;
 
+  if (status === 400) return new VaultClientError(`The server refused the request (${code ?? shown}). ${KEPT_NOTE_SENTENCE}`, "bad_request", base);
   if (status === 401) return new VaultClientError(`Invalid or missing API key (${shown}). Run \`dropitx config set-key <key>\` or set DROPITX_API_KEY.`, "auth", base);
   if (status === 403 && code === "team_key_not_allowed") return new VaultClientError("A personal API key is needed: team keys cannot use vaults.", "team_key", base);
   // The server's detail is not shown: here it is a JSON object, not words.
@@ -269,8 +276,8 @@ async function failure(resp: Response, what: { vault: boolean; item: boolean; va
     return new VaultClientError(`The vault is full: ${count}${limit} items. Nothing was sent. ${KEPT_NOTE_SENTENCE}`, "item_limit", { ...base, numbers });
   }
   if (status === 404) {
-    if (code === "item_not_found" || !what.vault) return new VaultClientError("The server does not have that item: it may have been deleted.", "not_found", base);
-    return new VaultClientError(`The server does not have vault ${what.vaultId ?? "that"}.`, "not_found", base);
+    if (code === "item_not_found" || (!what.vault && code !== "vault_not_found")) return new VaultClientError("The server does not have that item: it may have been deleted.", "item_not_found", base);
+    return new VaultClientError(`The server does not have vault ${what.vaultId ?? "that"}.`, "vault_not_found", base);
   }
   if (status === 409 && code === "revision_conflict") {
     let current: VaultChange | null = null;
@@ -355,8 +362,15 @@ export async function createVault(name: { name: string; name_dek_wrapped: string
   return answer(resp, SMALL_ANSWER_MAX, toVaultSummary, { vault: false, item: false });
 }
 
+/** One page returned by `GET /api/vaults/{vault}/changes`. */
+export interface ChangesPage {
+  items: VaultChange[];
+  cursor: number;
+  has_more: boolean;
+}
+
 /** GET /api/vaults/{vault}/changes: the items changed after `since`, oldest first, tombstones included. */
-export async function getChanges(vaultId: string, since: number, limit = 100): Promise<{ items: VaultChange[]; cursor: number; has_more: boolean }> {
+export async function getChanges(vaultId: string, since: number, limit = 100): Promise<ChangesPage> {
   const query = new URLSearchParams({ since: String(since), limit: String(limit) });
   const path = vaultPath(vaultId);
   const resp = await call({ method: "GET", path: `${path}/changes?${query}`, timeoutMs: PAGE_TIMEOUT_MS });
@@ -386,7 +400,7 @@ export function pushForm(id: string, container: Uint8Array, dekWrapped: Uint8Arr
  * names another item than the one written is a bad answer: nothing is filed from it.
  */
 export async function putItem(vaultId: string, id: string, body: { container: Uint8Array; dekWrapped: Uint8Array; expectedRevision: number }): Promise<VaultItemMeta> {
-  if (!isCount(body.expectedRevision)) throw badRequest();
+  if (!isCount(body.expectedRevision)) throw badRequest("That is not an expected revision.");
   const form = pushForm(id, body.container, body.dekWrapped, body.expectedRevision);
   const resp = await call({ method: "PUT", path: itemPath(vaultId, id), body: form, timeoutMs: CONTAINER_TIMEOUT_MS });
   const what = { vault: true, item: true, vaultId };
