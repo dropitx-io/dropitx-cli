@@ -1398,9 +1398,9 @@ describe("vault search", () => {
 
   it("a note from the server with a property key over 200 code points is marked, and its key and value are kept", async () => {
     const key = "k".repeat(201);
-    await api.seal(VAULT_1, `---\npath: ideas/plan.md\ndx-save-count: 1\n${key}: hello\n---\nBody.\n`, { id: itemId(1) });
-    const found = await withKey(["search", "Body"]);
-    expect(outLines(found.io)).toEqual(["ideas/plan.md  plan  [marked: a property key over 200 code points]  1: Body."]);
+    await api.seal(VAULT_1, `---\npath: ideas/plan.md\ndx-save-count: 1\n${key}: hello\n---\nUnique body.\n`, { id: itemId(1) });
+    const found = await withKey(["search", "Unique body"]);
+    expect(outLines(found.io)).toEqual(["ideas/plan.md  plan  [marked: a property key over 200 code points]  6: Unique body."]);
     const status = await withKey(["status"]);
     expect(status.out).toContain("Marks: a property key over 200 code points: 1");
     const read = await withKey(["get", "ideas/plan.md"]);
