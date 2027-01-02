@@ -799,6 +799,16 @@ describe("vault put", () => {
     expect(api.state.vaults.get(VAULT_1)!.items.size).toBe(0);
   });
 
+  it("a path with a character rule 3 of section 5 forbids is a usage error before anything is read, for each one the web refuses since 22 Dec 2026", async () => {
+    // What the web files under Unsorted/ and marks, the CLI must not save under that path at all.
+    for (const cp of [0x180f, 0x17b4, 0x17b5, 0x2800, 0xfff0, 0xfff8]) {
+      const path = `notes/a${String.fromCodePoint(cp)}b.md`;
+      const refused = await withKey(["put", VAULT_1, path, "-"], note("a.md"));
+      expect([refused.code, errors(refused.io)[0]], `U+${cp.toString(16)}`).toEqual([2, `Error: "${path}" is not a valid note path: A part of the path has a character that is not allowed in it (a control, format or invisible one).`]);
+    }
+    expect(api.state.vaults.get(VAULT_1)!.items.size).toBe(0);
+  });
+
   it("a first put on a machine that never pulled, for a path the server has: the sentence says that, not that the note changed", async () => {
     await api.seal(VAULT_1, note("ideas/plan.md", "From the server."), { id: itemId(1) });
     const file = join(env.home(), "plan.md");
@@ -1386,6 +1396,18 @@ describe("vault search", () => {
     expect(outLines(found.io)).toEqual([`Unsorted/${itemId(7)}.md  ${itemId(7)}  [marked: no front matter at its start; a refused version on the server]  1: # Loose body`]);
   });
 
+  it("a note from the server with a property key over 200 code points is marked, and its key and value are kept", async () => {
+    const key = "k".repeat(201);
+    await api.seal(VAULT_1, `---\npath: ideas/plan.md\ndx-save-count: 1\n${key}: hello\n---\nBody.\n`, { id: itemId(1) });
+    const found = await withKey(["search", "Body"]);
+    expect(outLines(found.io)).toEqual(["ideas/plan.md  plan  [marked: a property key over 200 code points]  1: Body."]);
+    const status = await withKey(["status"]);
+    expect(status.out).toContain("Marks: a property key over 200 code points: 1");
+    const read = await withKey(["get", "ideas/plan.md"]);
+    // Nothing is changed in the text: the note is marked, not repaired.
+    expect(read.out).toContain(`${key}: hello\n`);
+  });
+
   it("an empty query lists every note: a control character never reaches the terminal, and a format character is a visible escape", async () => {
     const { code, out } = await withKey(["search", ""]);
     expect(code).toBe(0);
@@ -1431,6 +1453,13 @@ describe("vault search", () => {
       expect(err, tag.slice(0, 12)).toMatch(/Error: (A tag is at most 100 characters \([0-9]+\)\.|That is not a valid tag\.)\nUsage: dropitx vault search \[vault\] <query>\n$/);
     }
     expect(api.state.log.length).toBe(before);
+  });
+
+  it("a --tag with a character rule 3 of section 5 forbids is not a valid tag, as the web judges it", async () => {
+    for (const cp of [0x034f, 0x115f, 0x17b4, 0x17b5, 0x180b, 0x180f]) {
+      const { code, err } = await withKey(["search", "", "--tag", `a${String.fromCodePoint(cp)}b`]);
+      expect([code, err], `U+${cp.toString(16)}`).toEqual([2, "Error: That is not a valid tag.\nUsage: dropitx vault search [vault] <query>\n"]);
+    }
   });
 
   it("when the pull fails on the network it searches the local copy and says so on stderr", async () => {
