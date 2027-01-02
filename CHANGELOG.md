@@ -27,6 +27,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of the delete, else the last that came), and an earlier copy can be brought back by no
   command. `<vault>` is a
   vault's id or its exact name, and is left out when the account has one.
+- Vault write rate limits (`429` with `Retry-After`): `vault push`, `vault put` and
+  `vault restore` stop immediately without sleeping or retrying, record the `Retry-After`
+  hold in `state.json` across runs, mark unpushed notes (`rate-limited`), and send no
+  writes until the `Retry-After` time passes. Every API error that leaves a note unpushed
+  (`400`, `401`, `403`, `404 vault_not_found`, `413 storage_limit`, `413 item_too_large`,
+  `403 item_limit_reached`) marks the note with its own reason and stops further blocked
+  requests in the run.
 - `vault pull`, `vault status` and `vault trash` never ask for the passphrase: a `<vault>`
   named by its name needs the passphrase given with `--key-stdin` or `DROPITX_PASSPHRASE`,
   and without it the command exits 2 and says how to name a vault.

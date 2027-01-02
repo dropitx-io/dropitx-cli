@@ -48,9 +48,8 @@ async function stage(content: string, id: string, baseRevision: number, at = "20
 }
 
 /** The deps of a push: the account is already unlocked, the clock is fixed, and the wait is recorded. */
-function deps(extra: Partial<PushDependencies> = {}): PushDependencies & { waits: number[] } {
-  const waits: number[] = [];
-  return { unlock: async () => account, keyAtHand: true, now: () => NOW, wait: async (seconds) => void waits.push(seconds), ...extra, waits };
+function deps(extra: Partial<PushDependencies> = {}): PushDependencies {
+  return { unlock: async () => account, keyAtHand: true, now: () => NOW, ...extra };
 }
 
 /** The text of an item the server holds, opened with the account key. */
@@ -551,32 +550,28 @@ describe("the conflict path", () => {
     }
   });
 
-  it("rule 19: one item gets at most three requests in one run, whatever the server answers: a 429, a 409 and a 429 again stop at three", async () => {
+  it("rule 19: one item gets at most three requests in one run across 409s; a 429 ends the run at once and holds writes until Retry-After", async () => {
     await start();
     try {
       await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
       const local = await pulled();
       await stageWrite(local, account, { id: itemId(1), baseRevision: 1, content: note("a.md", "Edited here.") });
       api.tombstone(VAULT_1, itemId(1));
-      let puts = 0;
+      let answered = 0;
       api.setOverride(async (request) => {
         if (request.method !== "PUT") return undefined;
-        puts += 1;
-        if (puts % 2 === 1) return { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "1" } };
-        // Every even request meets a tombstone newer than the one before.
+        answered += 1;
+        if (answered === 3) return { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "1" } };
         await api.restore(VAULT_1, itemId(1), note("a.md", "Back elsewhere."));
         api.tombstone(VAULT_1, itemId(1));
         return undefined;
       });
-      const d = deps();
-      const result = await pushUnlocked(local, d);
-      // Three requests: the 429, its retry that met a tombstone, and one 429 more. A 429 counts as a request, so there is no second retry.
-      expect(puts).toBe(3);
-      expect(pushes()).toEqual(["2", "2", "4"]);
+      const result = await pushUnlocked(local, deps());
+      expect(pushes()).toEqual(["2", "4", "6"]);
       expect(result.pushed).toEqual([]);
-      expect(result.failure).toBe(`The server still limits writes: wait 1 seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
-      expect(d.waits).toEqual([1]);
-      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 4 })]);
+      expect(result.failure).toBe(`The server limits writes: wait 1 seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
+      expect(local.state().outbox).toEqual([expect.objectContaining({ id: itemId(1), state: "restore", base_revision: 6 })]);
+      expect(local.state().marks[itemId(1)]).toContain("rate-limited");
     } finally {
       await stop();
     }
@@ -887,7 +882,7 @@ describe("the limit answers", () => {
     }
   });
 
-  it("429: waits the seconds Retry-After names and retries once; a retry that succeeds pushes the entry", async () => {
+  it("429: ends the run immediately with no retry, marks the note rate-limited, holds writes until Retry-After, and a later run after Retry-After pushes the entry", async () => {
     await start();
     try {
       await stage(note("one.md"), itemId(1), 0);
@@ -897,48 +892,54 @@ describe("the limit answers", () => {
         puts += 1;
         return puts === 1 ? { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "3" } } : undefined;
       });
-      const d = deps();
-      const result = await pushUnlocked(cache(), d);
-      expect(result.pushed).toEqual([{ id: itemId(1), revision: 1 }]);
-      expect(result.failure).toBeUndefined();
-      expect(d.waits).toEqual([3]);
+      const first = await pushUnlocked(cache(), deps());
+      expect(first.pushed).toEqual([]);
+      expect(first.failure).toBe(`The server limits writes: wait 3 seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
+      expect(puts).toBe(1);
+      expect(cache().state().marks).toEqual({ [itemId(1)]: ["rate-limited"] });
+      // Next run after Retry-After passes: pushes the same entry and clears the mark.
+      const second = await pushUnlocked(cache(), deps({ now: () => new Date(NOW.getTime() + 3_000) }));
+      expect(second.pushed).toEqual([{ id: itemId(1), revision: 1 }]);
+      expect(second.failure).toBeUndefined();
       expect(puts).toBe(2);
+      expect(cache().state().marks).toEqual({});
     } finally {
       await stop();
     }
   });
 
-  it("the wait is at most 60 seconds", async () => {
+  it("429 with a long Retry-After (600 s) holds writes across runs until the full 600 seconds have elapsed", async () => {
     await start();
     try {
       await stage(note("one.md"), itemId(1), 0);
-      let puts = 0;
-      api.setOverride((req) => {
-        if (req.method !== "PUT") return undefined;
-        puts += 1;
-        return puts === 1 ? { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "600" } } : undefined;
-      });
-      const d = deps();
-      await pushUnlocked(cache(), d);
-      expect(d.waits).toEqual([60]);
+      api.setOverride((req) => (req.method === "PUT" ? { status: 429, json: { detail: { code: "rate_limited" } }, headers: { "Retry-After": "600" } } : undefined));
+      const first = await pushUnlocked(cache(), deps());
+      expect(first.pushed).toEqual([]);
+      expect(first.failure).toContain("wait 600 seconds");
+      // 60 seconds later: still held, no PUT sent.
+      const putsBefore = api.state.log.filter((r) => r.method === "PUT").length;
+      api.setOverride(() => undefined);
+      const stillHeld = await pushUnlocked(cache(), deps({ now: () => new Date(NOW.getTime() + 60_000) }));
+      expect(stillHeld.pushed).toEqual([]);
+      expect(stillHeld.failure).toContain("540 seconds");
+      expect(api.state.log.filter((r) => r.method === "PUT")).toHaveLength(putsBefore);
     } finally {
       await stop();
     }
   });
 
-  it("still limited after the retry: the push stops with the seconds to wait, the entry stays, and no other request is sent", async () => {
+  it("429 when the server stays limited: the push stops after one PUT with the seconds to wait, marks the note, and sends no other request", async () => {
     await start();
     try {
       await stage(note("one.md"), itemId(1), 0);
       api.state.limits.writesLeft = 0;
       api.state.limits.retryAfter = 7;
-      const d = deps();
-      const result = await pushUnlocked(cache(), d);
+      const result = await pushUnlocked(cache(), deps());
       expect(result.pushed).toEqual([]);
-      expect(result.failure).toBe(`The server still limits writes: wait 7 seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
-      expect(d.waits).toEqual([7]);
+      expect(result.failure).toBe(`The server limits writes: wait 7 seconds, then run \`dropitx vault push\`. Nothing was sent. ${KEPT_NOTE_SENTENCE}`);
       expect(cache().state().outbox.map((e) => e.id)).toEqual([itemId(1)]);
-      expect(api.state.log.map((r) => r.method)).toEqual(["GET", "PUT", "PUT"]);
+      expect(cache().state().marks).toEqual({ [itemId(1)]: ["rate-limited"] });
+      expect(api.state.log.map((r) => r.method)).toEqual(["GET", "PUT"]);
       expect(liveIds()).toEqual([]);
     } finally {
       await stop();

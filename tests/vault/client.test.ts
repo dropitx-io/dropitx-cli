@@ -140,13 +140,13 @@ describe("getChanges", () => {
 
   it("refuses an id that is not a vault id before any request", async () => {
     for (const bad of ["../account", "VAULT_1", "", "00000000-0000-4000-8000-00000000000x"]) {
-      await expect(getChanges(bad, 0)).rejects.toMatchObject({ kind: "bad_request" });
+      await expect(getChanges(bad, 0)).rejects.toMatchObject({ kind: "bad_request_local" });
     }
     expect(api.state.log).toEqual([]);
   });
 
-  it("a 404 vault_not_found is not_found", async () => {
-    await expect(getChanges(VAULT_2, 0)).rejects.toMatchObject({ kind: "not_found", code: "vault_not_found" });
+  it("a 404 vault_not_found is vault_not_found", async () => {
+    await expect(getChanges(VAULT_2, 0)).rejects.toMatchObject({ kind: "vault_not_found", code: "vault_not_found" });
   });
 
   it("an answer over 16 MiB is refused as it arrives and not parsed", async () => {
@@ -264,7 +264,7 @@ describe("putItem", () => {
 
   it("a 404 item_not_found for a revision on an id the vault does not hold", async () => {
     const error = (await putItem(VAULT_1, itemId(5), body(3)).catch((e: unknown) => e)) as VaultClientError;
-    expect(kind(error)).toBe("not_found");
+    expect(kind(error)).toBe("item_not_found");
     expect(error.code).toBe("item_not_found");
   });
 
