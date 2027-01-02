@@ -114,6 +114,10 @@ export async function startStub(reply: StubReplyFn): Promise<Stub> {
       }
     });
   });
+  // Idle connections stay open longer than any test's timeout (180 s at most), so a slow test that
+  // stops this event loop for seconds finds its connection still there. Node closes one after 5 s,
+  // and on Node 20 the next timed request then goes out on it and is reset (NEX-148).
+  server.keepAliveTimeout = 300_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
