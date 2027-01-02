@@ -830,13 +830,13 @@ function editableDocument(block: string | null): ParsedDocument | null {
  * of the note is in the trash; the trash was full, so a change from the server was not
  * taken; and a conflict copy this machine keeps as a note that is not pushed.
  */
-export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "property-key-too-long" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "earlier-text-in-trash" | "trash-full" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "another-note" | "rate-limited" | "server-refused" | "auth-required" | "key-not-allowed" | "vault-not-found" | "storage-limit" | "item-too-large" | "vault-full" | "kept-not-pushed" | "saved-without-note-id";
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "property-key-too-long" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "earlier-text-in-trash" | "trash-full" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "another-note" | "rate-limited" | "server-refused" | "auth-required" | "key-not-allowed" | "vault-not-found" | "storage-limit" | "item-too-large" | "vault-full" | "unreadable-local" | "kept-not-pushed" | "saved-without-note-id";
 
 /** The problems that mark a note. */
 const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", "property-key-too-long"]);
 
 /** The marks of section 9 that a device keeps in its state for an item, in the order the section names them. */
-export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "earlier-text-in-trash", "trash-full", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere", "another-note", "rate-limited", "server-refused", "auth-required", "key-not-allowed", "vault-not-found", "storage-limit", "item-too-large", "vault-full"];
+export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "earlier-text-in-trash", "trash-full", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere", "another-note", "rate-limited", "server-refused", "auth-required", "key-not-allowed", "vault-not-found", "storage-limit", "item-too-large", "vault-full", "unreadable-local"];
 
 /** The marks of section 9 that tell of a wait: each ends when the wait ends. The other marks stay, as what happened to the note. */
 export const WAITING_MARKS: ReadonlySet<Mark> = new Set<Mark>(["left-for-next-run", "trash-full", "rate-limited", "auth-required", "key-not-allowed", "vault-not-found"]);
@@ -880,6 +880,7 @@ export const MARK_TEXT: Readonly<Record<Mark, string>> = {
   "storage-limit": "not pushed, the account's storage is full",
   "item-too-large": "not pushed, the server holds the item as too large",
   "vault-full": "not pushed, the vault is full",
+  "unreadable-local": "a local copy cannot be opened, so it was not sent to the trash",
   "kept-not-pushed": "kept on this machine, not pushed",
   "saved-without-note-id": "saved without its note id by an older build, so other clients do not show it: save the note again",
 };

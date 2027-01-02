@@ -47,8 +47,8 @@
 import { type UnlockedAccount, openOwnerItem, sealItem } from "../account-key.js";
 import { b64urlDecode, b64urlEncode, utf8Decode, utf8Encode, wipe } from "../crypto/index.js";
 import { decodeStrictBase64 } from "../page-reader.js";
-import { CacheError, type CachedItem, CONTAINERS_KEPT, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type TrashAnswer, type TrashCopy, type VaultState, withContainer, withoutId } from "./cache.js";
-import { type ChangesPage, KEPT_NOTE_SENTENCE, VaultClientError, getChanges, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
+import { CacheError, type CachedItem, CONTAINERS_KEPT, REFETCH_MAX_PER_RUN, VaultCache, cachedRevision, cachedSeq, containerSha256, type PendingChange, type TrashAnswer, type TrashCopy, type VaultState, withContainer, withoutId } from "./cache.js";
+import { type ChangesPage, KEPT_NOTE_SENTENCE, VaultClientError, getChanges, getItem, putItem, type VaultChange, type VaultItem, type VaultItemMeta } from "./client.js";
 import { ITEM_MAX_CONTAINER_BYTES, type Mark, type Note, WAITING_MARKS, conflictCopy, nextFreePath, containerBytes, newItemId, noteMeta, parseNote, pathKey, preparePutText, sameNoteText, scalarText, serializeNote, splitNoteText } from "./format.js";
 import { buildIndex, openNoteItem, readServerItem, readStoredItem, type VaultIndex } from "./index.js";
 import { type ProcessView, withLock } from "./lock.js";
@@ -200,6 +200,7 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
   result.deleted += healHeldDeletes(cache, now());
   let state = cache.state();
   let since = state.cursor;
+  const seenInPull = new Set<string>();
   for (let pages = 1; ; pages += 1) {
     let page: ChangesPage;
     try {
@@ -211,7 +212,10 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
       }
       throw error;
     }
-    for (const change of page.items) applyChange(cache, change, result, now);
+    for (const change of page.items) {
+      seenInPull.add(change.id);
+      applyChange(cache, change, result, now);
+    }
     // A page that says there is more must move the cursor forward: on one that does not, asking again would
     // fetch the same page forever. The items of the page are kept (the cache takes each change by its seq); the cursor stays.
     if (page.has_more && page.cursor <= since) {
@@ -227,6 +231,10 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
     }
     since = page.cursor;
   }
+
+  // Section 9, "Deletes": any item whose server change could not be carried out earlier (e.g. trash full) is asked for again via GET /items/{id}, at most 100 in one run, oldest waiting first.
+  await refetchItems(cache, result, now, seenInPull);
+  state = cache.state();
 
   // A staged write is based on a revision. When the server has moved its item on, the two
   // diverged while this machine was not looking, and the entry is marked from the item the cache holds.
@@ -244,15 +252,25 @@ export async function pullUnlocked(cache: VaultCache, opts: SyncClock = {}): Pro
   return result;
 }
 
-/** Stores a change the cache does not have, or has at a lower seq; counts it. */
+/** Stores a change the cache does not have, or has at a lower seq; counts it. When a tombstone's trash copy cannot be written (full trash or write failure), the delete is not carried out: the note stays accepted, is marked trash-full, and the item is queued for re-read. */
 function applyChange(cache: VaultCache, change: VaultChange, result: PullResult, now: () => Date): void {
   const cached = cache.item(change.id);
-  if (cached !== null && cachedSeq(cached) >= change.seq) return;
-  holdItem(cache, change);
+  if (cached !== null && cachedSeq(cached) >= change.seq) {
+    clearRefetch(cache, change.id);
+    return;
+  }
   if (change.deleted) {
-    onTombstone(cache, change.id, now());
-    if (cached?.kind === "live") result.deleted += 1;
-  } else if (cached === null) result.added += 1;
+    if (onTombstone(cache, change.id, now())) {
+      holdItem(cache, change);
+      clearRefetch(cache, change.id);
+      if (cached?.kind === "live") result.deleted += 1;
+    } else {
+      queueRefetch(cache, change.id, now);
+    }
+    return;
+  }
+  holdItem(cache, change);
+  if (cached === null) result.added += 1;
   else result.changed += 1;
 }
 
@@ -276,43 +294,113 @@ function holdItem(cache: VaultCache, change: VaultChange): void {
 export const TRASH_DAYS = 30;
 const TRASH_MS = TRASH_DAYS * 24 * 60 * 60 * 1000;
 
+/** Records an item id as waiting to be re-read from the server, preserving its earliest waiting time. */
+function queueRefetch(cache: VaultCache, id: string, now: () => Date): void {
+  const state = cache.state();
+  const existing = state.refetch?.[id];
+  if (existing !== undefined) return;
+  cache.saveState({ ...state, refetch: { ...(state.refetch ?? {}), [id]: now().toISOString() } });
+}
+
+/** Removes an item id from the refetch queue once its change has been carried out. */
+function clearRefetch(cache: VaultCache, id: string): void {
+  const state = cache.state();
+  if (state.refetch?.[id] === undefined) return;
+  const rest = { ...state.refetch };
+  delete rest[id];
+  const { refetch: _old, ...without } = state;
+  cache.saveState(Object.keys(rest).length === 0 ? without : { ...without, refetch: rest });
+}
+
+/**
+ * Re-reads items whose server change could not be carried out earlier (section 9, "Deletes"):
+ * at most REFETCH_MAX_PER_RUN (100) items in one run, oldest waiting first. A failed read
+ * changes nothing for that item and leaves it waiting for the next run.
+ */
+async function refetchItems(cache: VaultCache, result: PullResult, now: () => Date, seenInPull: ReadonlySet<string>): Promise<void> {
+  const initial = cache.state().refetch;
+  if (initial === undefined) return;
+  const ordered = Object.entries(initial)
+    .sort(([idA, atA], [idB, atB]) => atA.localeCompare(atB) || idA.localeCompare(idB))
+    .slice(0, REFETCH_MAX_PER_RUN);
+  for (const [id] of ordered) {
+    if (seenInPull.has(id)) {
+      // Already received in the changes pages of this run: applyChange already processed it.
+      continue;
+    }
+    let fetched: VaultChange;
+    try {
+      fetched = await getItem(cache.vaultId, id);
+    } catch (error) {
+      if (error instanceof VaultClientError) {
+        if (error.kind === "vault_not_found") {
+          const markedMessage = markPullFailure(cache, error);
+          if (markedMessage !== null) throw new VaultClientError(markedMessage, error.kind, error);
+        }
+        // A failed read (network, 5xx, 404 item_not_found, etc.) changes nothing for this item: it stays waiting for the next run.
+        continue;
+      }
+      throw error;
+    }
+    if (fetched.deleted) {
+      if (onTombstone(cache, id, now())) {
+        holdItem(cache, fetched);
+        clearRefetch(cache, id);
+        result.deleted += 1;
+      }
+    } else {
+      const cached = cache.item(id);
+      if (cached === null || cachedSeq(cached) < fetched.seq) {
+        holdItem(cache, fetched);
+        clearRefetch(cache, id);
+        if (cached === null) result.added += 1;
+        else result.changed += 1;
+      } else {
+        clearRefetch(cache, id);
+      }
+    }
+  }
+}
+
 /**
  * What a tombstone leaves of an item: the last version this machine synced goes to the
- * trash, with the day it came, and nothing of the item is a live note. A version kept
- * aside goes too: the server dropped the item. The container this machine had is remembered
- * for the id: handed back by the server, it is a replay and never brings the note back by
- * itself (section 9).
- *
- * A tombstone's copy is written whatever the trash holds, as it was before the trash had
- * bounds: that a full trash stops a tombstone too, with the note marked, is not built yet.
+ * trash first, with the day it came, and only when that copy is on disk (or already in the
+ * trash) are the accepted version and any kept-aside version removed (section 9, "Deletes").
+ * Returns true when the delete was carried out, or false when the trash could not take the
+ * copy (in which case the note stays accepted and is marked `trash-full`).
  */
-function onTombstone(cache: VaultCache, id: string, now: Date): void {
+function onTombstone(cache: VaultCache, id: string, now: Date): boolean {
   const accepted = cache.accepted(id);
   if (accepted !== null) {
-    cache.addTrashCopy(accepted, "delete", now, { bounds: false });
+    const answer = cache.addTrashCopy(accepted, "delete", now);
+    if (answer === "failed") {
+      const state = cache.state();
+      cache.saveState({ ...state, marks: marksWith(state.marks, id, "trash-full") });
+      return false;
+    }
     const state = cache.state();
-    cache.saveState({ ...state, containers: { ...state.containers, [id]: withContainer(state.containers[id], containerSha256(accepted) ?? "") } });
+    // Remember the container before deleting, without prematurely adding it when the tombstone itself arrives on a fresh pull (replay check uses state.containers only for future live versions; keep the container remembered just as before).
+    cache.saveState({ ...state, containers: { ...state.containers, [id]: withContainer(state.containers[id], containerSha256(accepted) ?? "") }, marks: marksWithout(state.marks, id, "trash-full") });
   }
   cache.removeAccepted(id);
   cache.removeRefused(id);
+  return true;
 }
 
 /**
  * Carries out every delete that a stopped run left half done: the item's held answer is a
  * tombstone while its note is still accepted, because `holdItem` wrote and the run stopped
- * before `onTombstone` (a trash that could not be written, a link in the trash, a quit, a
- * crash or a power loss between the two writes). Each is carried out exactly as a delete
- * of a page is: the copy to the trash first, then the removal, and the container this
- * machine had remembered — so a stop inside the healing leaves it to the next command,
- * the same way. Needs no key, like the delete itself. Says how many deletes it carried
- * out, so the command's line counts them.
+ * before `onTombstone`. If the trash cannot take the copy, the delete waits and the note is
+ * marked `trash-full` (and queued for re-read if not already queued).
  */
 function healHeldDeletes(cache: VaultCache, now: Date): number {
   let carried = 0;
   for (const id of cache.itemIds()) {
     if (cache.item(id)?.kind !== "deleted" || cache.accepted(id) === null) continue;
-    onTombstone(cache, id, now);
-    carried += 1;
+    if (onTombstone(cache, id, now)) {
+      clearRefetch(cache, id);
+      carried += 1;
+    }
   }
   return carried;
 }
@@ -661,7 +749,7 @@ async function checkItem(cache: VaultCache, account: UnlockedAccount, id: string
     if (settled !== null) return settled;
     // "When a valid version from the server takes the note and its text is another text: ... the container of the last version it synced goes to the trash, as ciphertext, for its 30 days; and the note is marked: an earlier text is in the trash. The trash copy is written first: the version takes the note, and the note gets that mark, only when the copy is on disk." (section 9)
     const kept = await keepEarlierText(cache, account, state, id, accepted, note.content, waitingEdit(state.outbox, id), now);
-    if (kept === "stopped") return { kind: "stopped" };
+    if (kept === "stopped" || kept === "unreadable") return { kind: "stopped" };
     // A stop of an earlier run, when the trash was full, is over now.
     state.marks = kept === "kept" ? marksWith(marksWithout(state.marks, id, "trash-full"), id, "earlier-text-in-trash") : marksWithout(state.marks, id, "trash-full");
     // "When the last synced state on this device was a tombstone, this is how the note comes back, the note is then marked: back after a delete" (section 9). Asked before the count of this version is counted as seen: after that, nothing tells a note that comes back from one seen for the first time.
@@ -1038,11 +1126,15 @@ async function keepEarlierText(
   taken: string,
   waiting: PendingChange | undefined,
   now: () => Date,
-): Promise<"kept" | "none" | "stopped"> {
+): Promise<"kept" | "none" | "unreadable" | "stopped"> {
   if (accepted === null) return "none";
   const earlier = await readStoredItem(accepted, account);
-  // A version this machine accepted and cannot open any more is no text it holds.
-  if (earlier === null) return "none";
+  // Section 9 ("Deletes"): a container of this device that does not open never goes to the trash; the note stays unpushed and is marked unreadable, and the server change does not take the note.
+  if (earlier === null) {
+    state.marks = marksWith(state.marks, id, "unreadable-local");
+    cache.saveState(state);
+    return "unreadable";
+  }
   const shown = waiting === undefined ? earlier : ((await openEntry(waiting, account)) ?? earlier);
   if (sameNoteText(shown.content, taken)) return "none";
   if (cache.addTrashCopy(accepted, "replaced", now()) !== "failed") return "kept";
@@ -1104,12 +1196,14 @@ export async function verifyUnlocked(cache: VaultCache, account: UnlockedAccount
   for (const id of cache.itemIds()) {
     const verdict = await checkItem(cache, account, id, now, pass);
     if (verdict.kind === "nothing" || verdict.kind === "replayed") continue;
-    // The trash could not take the text the note had: its change is not taken, the note is marked, and the state was saved there.
+    // The trash could not take the text the note had (or local container unreadable): its change is not taken, the note is marked, and the state was saved there.
     if (verdict.kind === "stopped") {
+      if (state.marks[id]?.includes("trash-full")) queueRefetch(cache, id, now);
       result.stopped.push(id);
       continue;
     }
     if (verdict.kind === "accepted") {
+      if (state.refetch?.[id] !== undefined) clearRefetch(cache, id);
       unsaved += 1;
       if (unsaved >= STATE_SAVE_EVERY) save();
       continue;
@@ -1556,6 +1650,7 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         }
         if (answered.outcome === "pushed") {
           state = recordTaken(cache, entry, answered.meta);
+          clearRefetch(cache, entry.id);
           result.pushed.push({ id: entry.id, revision: answered.meta.revision });
           if (entry.is_copy === true) result.pushedCopies.push(entry.id);
           if (restoring) {
@@ -1577,9 +1672,15 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
         // decides what the entry becomes: a tombstone sends the text again on that revision, a
         // refused live version gets this machine's version back over it, anything else is a conflict.
         if (answered.current) {
-          holdItem(cache, answered.current);
-          if (answered.current.deleted) onTombstone(cache, entry.id, now());
-          else {
+          if (answered.current.deleted) {
+            if (onTombstone(cache, entry.id, now())) {
+              holdItem(cache, answered.current);
+              clearRefetch(cache, entry.id);
+            } else {
+              queueRefetch(cache, entry.id, now);
+            }
+          } else {
+            holdItem(cache, answered.current);
             // One item, checked on the state as it is on disk now; an accepted version's count is saved with it.
             const held = cache.state();
             const account = await key();
@@ -1591,13 +1692,18 @@ export async function pushPulled(cache: VaultCache, deps: PushDependencies = {},
               },
               filed: (path: string) => void taken.add(pathKey(path)),
             });
-            if (verdict.kind === "accepted") cache.saveState(held);
+            if (verdict.kind === "accepted") {
+              cache.saveState(held);
+              clearRefetch(cache, entry.id);
+            }
             if (verdict.kind === "stopped") {
-              // The trash could not take the text the note had, so the server's version is not taken, and nothing is sent for the note (section 9). The entry stays as it was; the other entries go on.
+              // The trash could not take the text the note had (or local container unreadable), so the server's version is not taken, and nothing is sent for the note (section 9). The entry stays as it was; the other entries go on.
+              if (cache.state().marks[entry.id]?.includes("trash-full")) queueRefetch(cache, entry.id, now);
               stopped.add(entry.id);
               result.notCarried.push({ id: entry.id, path: (await openEntry(entry, account)).path });
             }
             if (verdict.kind === "pushing") {
+              clearRefetch(cache, entry.id);
               paths.set(entry.id, verdict.path);
               stagedHere.add(entry.id);
               if (verdict.copy !== undefined) stagedCopy(entry.id, verdict.copy);

@@ -414,6 +414,15 @@ export async function putItem(vaultId: string, id: string, body: { container: Ui
   return meta;
 }
 
+/** GET /api/vaults/{vault}/items/{item}: one item or tombstone as the server holds it now. */
+export async function getItem(vaultId: string, id: string): Promise<VaultChange> {
+  const resp = await call({ method: "GET", path: itemPath(vaultId, id), timeoutMs: CONTAINER_TIMEOUT_MS });
+  const what = { vault: true, item: true, vaultId };
+  const change = await answer(resp, PAGE_ANSWER_MAX, toVaultChange, what);
+  if (change.id !== id) throw badAnswer();
+  return change;
+}
+
 /** GET /api/account: the plan and the storage numbers. */
 export async function getAccount(): Promise<AccountInfo> {
   const resp = await call({ method: "GET", path: "/api/account", timeoutMs: KEY_TIMEOUT_MS });

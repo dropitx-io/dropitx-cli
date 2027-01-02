@@ -14,14 +14,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a tag, the text or a vault's name. Every note is sealed with the id of its item, and a
   version from the server that does not name that id is not taken (format document, section 9,
   "A container of another note").
-- `dropitx vault list|create|pull|push|status|put|get|search|backlinks|trash|restore`. `put`
+- `dropitx vault list|create|pull|push|status|put|get|search|backlinks|trash|trash remove|restore`. `put`
   saves a note from a file (or stdin) and `get` prints it as it is stored; `search` finds
   text in the title, the path, the tags and the body; `backlinks` lists the notes that link
   to one; `trash` lists the copies in the trash (the last version of a deleted note, and
   the text a note had before another device changed it), each kept for 30 days from the
-  day it came, at most 1,000 copies and 1 GiB of the copies a replaced text leaves (a
-  deleted note's copy is still written when the trash is full, until a later change stops
-  that too); `restore
+  day it came, at most 1,000 copies and 1 GiB across all trash copies (including deletes)
+  and no container over 10 MiB; `trash remove [vault] <id> [--copy <cameAt>]` removes
+  trash copies for good; a full trash or failed trash write stops deletes from the server
+  as well as replacements, marks the note `trash-full`, and queues the item to be re-read
+  from the server in subsequent runs (at most 100 items per run, oldest waiting first);
+  `restore
   <vault> <id>` brings a copy back: a deleted note as a new version of the same note, any
   other copy as a conflict copy; of several copies of an item it brings back one (the copy
   of the delete, else the last that came), and an earlier copy can be brought back by no

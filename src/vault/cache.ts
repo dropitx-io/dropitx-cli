@@ -140,10 +140,18 @@ export interface VaultState {
    * until this time, across runs. Cleared once the time passes. Absent when none is active.
    */
   writeHoldUntil?: string;
+  /**
+   * Item ids whose change from the server could not be carried out (e.g. trash full or failed
+   * trash write), mapped to the ISO timestamp when each first started waiting (section 9,
+   * "Deletes"): each run re-reads up to 100 items via `GET /items/{id}`, oldest waiting first.
+   */
+  refetch?: Record<string, string>;
 }
 
 /** The most containers the state remembers for one item (format document, section 9: at least the last 128). */
 export const CONTAINERS_KEPT = 128;
+/** Maximum number of items re-read from the server in one run (section 9, "Deletes"). */
+export const REFETCH_MAX_PER_RUN = 100;
 
 /**
  * A list of containers with the given ones at its end, each once, keeping the last
@@ -313,6 +321,18 @@ function toWriteHoldUntil(raw: unknown): string | undefined {
   return raw;
 }
 
+/** `refetch` from JSON: item id -> ISO timestamp string, or absent. */
+function toRefetch(raw: unknown): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isObject(raw)) throw new Error("shape");
+  const map: Record<string, string> = {};
+  for (const [id, since] of Object.entries(raw)) {
+    if (!isItemId(id) || !isText(since) || Number.isNaN(Date.parse(since))) throw new Error("shape");
+    map[id] = since;
+  }
+  return Object.keys(map).length === 0 ? undefined : map;
+}
+
 /** A list of item ids without `id`: none left reads as undefined. */
 export function withoutId(ids: readonly string[] | undefined, id: string): string[] | undefined {
   const rest = ids?.filter((one) => one !== id) ?? [];
@@ -382,9 +402,11 @@ export class VaultCache {
       if (!(raw.pulled_at === null || isText(raw.pulled_at)) || !Array.isArray(raw.outbox)) throw new Error("shape");
       const cameBack = toCameBack(raw.came_back);
       const writeHoldUntil = toWriteHoldUntil(raw.write_hold_until);
+      const refetch = toRefetch(raw.refetch);
       const state: VaultState = { v: raw.v, vault_id: this.vaultId, cursor: raw.cursor, pulled_at: raw.pulled_at, outbox: raw.outbox.map(toPendingChange), counts: toCounts(raw.counts), containers: toHashes(raw.containers), marks: toMarks(raw.marks) };
       if (cameBack !== undefined) state.cameBack = cameBack;
       if (writeHoldUntil !== undefined) state.writeHoldUntil = writeHoldUntil;
+      if (refetch !== undefined) state.refetch = refetch;
       return state;
     } catch {
       throw new CacheError(`The local state of this vault cannot be read: ${file}.`);
@@ -404,12 +426,14 @@ export class VaultCache {
     let marks: Record<string, Mark[]>;
     let cameBack: string[] | undefined;
     let writeHoldUntil: string | undefined;
+    let refetch: Record<string, string> | undefined;
     try {
       counts = toCounts(state.counts);
       containers = toHashes(state.containers);
       marks = toMarks(state.marks);
       cameBack = toCameBack(state.cameBack === undefined ? undefined : [...state.cameBack]);
       writeHoldUntil = toWriteHoldUntil(state.writeHoldUntil);
+      refetch = toRefetch(state.refetch === undefined ? undefined : { ...state.refetch });
     } catch {
       throw new CacheError("The counts, the containers, the marks or the items that came back of this vault cannot be stored.");
     }
@@ -425,6 +449,7 @@ export class VaultCache {
       marks,
       ...(cameBack === undefined || cameBack.length === 0 ? {} : { came_back: cameBack }),
       ...(writeHoldUntil === undefined ? {} : { write_hold_until: writeHoldUntil }),
+      ...(refetch === undefined ? {} : { refetch }),
     });
     writeFileAtomic(join(this.dir, STATE_FILE), json);
   }
@@ -610,14 +635,10 @@ export class VaultCache {
    * The one way into the trash (section 9, "Deletes"). A copy of that container already in
    * the trash: `there`, and nothing is written. Written now: `written`. Not written, and
    * nothing changed: `failed`, because the trash cannot take it: it holds 1,000 copies or
-   * 1 GiB already, or the container is over the size limit of section 3.
+   * 1 GiB already, the container is over the size limit of section 3, or the write fails
+   * (for example a read-only trash folder). Symlinks are still refused immediately.
    *
-   * A write that fails throws, and the copy is not there: nothing that needed it may go on
-   * as if it were.
-   *
-   * With `bounds` false the bounds are not asked, and the copy is written whatever the
-   * trash holds. A tombstone's copy is written so, as it was before the bounds existed:
-   * that a full trash stops a tombstone too is not built yet.
+   * With `bounds` false the bounds are not asked (used only by tests setting up fixtures).
    */
   addTrashCopy(item: VaultItem, why: TrashCopy["why"], now: Date, opts: { bounds?: boolean } = {}): TrashAnswer {
     const hash = containerSha256(item);
@@ -628,11 +649,16 @@ export class VaultCache {
     const trashDir = this.trashRoot();
     // The folder the copy goes into is looked at without following a link: a link there is refused.
     kindOf(join(trashDir, item.id));
-    mkdirSync(join(trashDir, item.id), { recursive: true, mode: DIR_MODE });
     const target = this.copyFile(item.id, hash);
-    // A copy is a file of its own: the name of a hard link goes first, and the file it shared keeps its content.
-    this.unlinkSharedName(target);
-    writeFileAtomic(target, json);
+    try {
+      mkdirSync(join(trashDir, item.id), { recursive: true, mode: DIR_MODE });
+      // A copy is a file of its own: the name of a hard link goes first, and the file it shared keeps its content.
+      this.unlinkSharedName(target);
+      writeFileAtomic(target, json);
+    } catch {
+      // Section 9: a failed write means the trash copy could not be added; the caller stops the rule and marks trash-full.
+      return "failed";
+    }
     this.trashUsage = null;
     return "written";
   }

@@ -38,7 +38,7 @@ import { type Paint, formatTable } from "../output.js";
 import { decodeStrictBase64 } from "../page-reader.js";
 import type { CliIO } from "../program.js";
 import { terminalSafe } from "../terminal.js";
-import { VaultCache } from "./cache.js";
+import { VaultCache, containerSha256 } from "./cache.js";
 import { createVault, getAccount, listVaults } from "./client.js";
 import { isItemId, MARKS, MARK_TEXT, type Mark, marksText, OTHER_VERSION_MARKS, VAULT_NAME_META, normalizeVaultName, notePathProblem, preparePutText, tagFilterProblem, vaultNameProblem, visibleEscapes } from "./format.js";
 import { buildIndex, type NoteRecord, readStoredItem, type VaultIndex } from "./index.js";
@@ -144,7 +144,7 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
    * the command is a usage error that says how to name a vault. `given` says whether one
    * was, as the command started: the environment is read once, and not after that.
    */
-  const resolveVaultWithoutAsking = async (wanted: string | undefined, given: boolean, key: KeySource | null, command: "pull" | "status" | "trash", usage: string): Promise<string> => {
+  const resolveVaultWithoutAsking = async (wanted: string | undefined, given: boolean, key: KeySource | null, command: "pull" | "status" | "trash" | "trash remove", usage: string): Promise<string> => {
     if (wanted !== undefined && !isItemId(wanted) && !given) {
       return ctx.failUsage(
         `Error: To name a vault by its name, pass the passphrase with --key-stdin or DROPITX_PASSPHRASE: \`dropitx vault ${command}\` never asks for it. Or name the vault by its id, as \`dropitx vault list\` shows it.`,
@@ -592,9 +592,9 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
       });
     });
 
-  vault
+  const trashCmd = vault
     .command("trash")
-    .description("List the copies in the trash, each kept for 30 days from the day it came: the last version of a deleted note, and the text a note had before another device changed it. Paths are shown when the passphrase is given with --key-stdin or DROPITX_PASSPHRASE; this command never asks.")
+    .description("List the copies in the trash, or remove them for good with `trash remove`. Each copy is kept for 30 days from the day it came. Paths are shown when the passphrase is given with --key-stdin or DROPITX_PASSPHRASE; this command never asks.")
     .argument("[vault]", "A vault id, or its exact name with the passphrase given with --key-stdin or DROPITX_PASSPHRASE (this command never asks); left out when the account has one vault")
     .option("--key-stdin", KEY_STDIN)
     .action(async (wanted: string | undefined, flags: KeyFlags) =>
@@ -625,6 +625,49 @@ export function registerVaultCommands(program: Command, ctx: VaultCommandContext
         if (key === null && entries.rows.length > 0) line("Paths are locked: pass the passphrase with --key-stdin, or set DROPITX_PASSPHRASE, to show them.");
       }),
     );
+
+  trashCmd
+    .command("remove")
+    .description("Remove trash copies for good to free room in the trash. Never asks for the passphrase.")
+    .usage("[vault] <id> [--copy <cameAt>]")
+    .argument("[vault]", "A vault id, or its exact name with the passphrase given with --key-stdin or DROPITX_PASSPHRASE; left out when the account has one vault")
+    .argument("[id]", "The item id, as `dropitx vault trash` lists it")
+    .option("--copy <cameAt>", "Remove only the copy with this cameAt timestamp (as `vault trash` lists it)")
+    .option("--key-stdin", KEY_STDIN)
+    .action(async (vaultArg: string | undefined, idArg: string | undefined, flags: KeyFlags & { copy?: string }) => {
+      ctx.refuseKeyStdinOnTerminal(flags);
+      const usage = "Usage: dropitx vault trash remove [vault] <id> [--copy <cameAt>]";
+      const wanted = vaultOf([vaultArg, idArg], usage);
+      const id = wanted === undefined ? vaultArg : idArg;
+      if (id === undefined) return ctx.failUsage("Error: trash remove needs the item id.", usage);
+      if (!isItemId(id)) return ctx.failUsage(`Error: "${safe(id)}" is not an item id.`, usage);
+      await withGivenKey(flags, async (key) => {
+        const target = await resolveVaultWithoutAsking(wanted, key !== null, key, "trash remove", usage);
+        const outcome = await orFail(async () => {
+          const cache = new VaultCache(target);
+          return withLock(cache.dir, proc, async () => {
+            const copies = cache.trashCopies(id);
+            if (copies.length === 0) return { kind: "missing" as const, said: cache.takeSkippedFiles() };
+            if (flags.copy !== undefined) {
+              const matched = copies.filter((copy) => copy.cameAt === flags.copy);
+              if (matched.length === 0) return { kind: "copy-missing" as const, said: cache.takeSkippedFiles() };
+              for (const copy of matched) {
+                const hash = containerSha256(copy.item);
+                if (hash !== null) cache.removeTrashCopy(id, hash);
+              }
+              return { kind: "removed" as const, count: matched.length, said: cache.takeSkippedFiles() };
+            }
+            const count = copies.length;
+            cache.removeTrash(id);
+            return { kind: "removed" as const, count, said: cache.takeSkippedFiles() };
+          });
+        });
+        saySkipped(outcome.said);
+        if (outcome.kind === "missing") return ctx.fail(`Error: Item ${id} is not in the trash of vault ${target}.`, "Run `dropitx vault trash` to list the copies in the trash.");
+        if (outcome.kind === "copy-missing") return ctx.fail(`Error: Item ${id} has no trash copy from "${safe(flags.copy ?? "")}".`, "Run `dropitx vault trash` to list the copies and their timestamps.");
+        line(outcome.count === 1 ? `Removed 1 trash copy of item ${id} for good.` : `Removed ${outcome.count} trash copies of item ${id} for good.`);
+      });
+    });
 
   vault
     .command("restore")

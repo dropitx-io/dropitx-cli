@@ -617,7 +617,8 @@ describe("the copy of a replaced version (section 9)", () => {
     await api.seal(VAULT_1, note("b.md", "Other."), { id: itemId(2) });
     await pullUnlocked(cache, { now: () => NOW });
     await verifyUnlocked(cache, account, { now: () => NOW });
-    expect(cache.addTrashCopy(cache.accepted(itemId(2))!, "delete", NOW, { bounds: false })).toBe("written");
+    // Write the filler copy directly under a wider cache view so even bytes: 1 tests start filled.
+    expect(new VaultCache(VAULT_1, undefined, { copies: 10, bytes: TRASH_MAX_BYTES }).addTrashCopy(cache.accepted(itemId(2))!, "delete", NOW)).toBe("written");
     expect(cache.trashIds()).toEqual([itemId(2)]);
   }
 
@@ -861,15 +862,16 @@ describe("the copy of a replaced version (section 9)", () => {
     }
   });
 
-  it("a tombstone's copy is written whatever the trash holds: that a full trash stops a tombstone too is the next change, not this one", async () => {
+  it("a tombstone's copy is stopped when the trash is full: the note stays accepted, marked trash-full, and is queued for re-read", async () => {
     await start();
     try {
       const cache = await holding({ copies: 1, bytes: 1 });
       api.tombstone(VAULT_1, id);
       await pullUnlocked(cache, { now: () => NOW });
-      expect(copiesOf(cache)).toEqual(["delete"]);
-      expect((await buildIndex(cache, account)).notes).toEqual([]);
-      expect(cache.state().marks).toEqual({});
+      expect(copiesOf(cache)).toEqual([]);
+      expect(cache.accepted(id)).not.toBeNull();
+      expect((await buildIndex(cache, account)).noteAt("a.md")?.marks).toContain("trash-full");
+      expect(cache.state().marks).toEqual({ [id]: ["trash-full"] });
     } finally {
       await stop();
     }
