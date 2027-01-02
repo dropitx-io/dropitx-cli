@@ -18,6 +18,9 @@ import {
   isItemId,
   isNotePath,
   isTag,
+  isValidPath,
+  isValidTag,
+  isValidTitle,
   linksIn,
   newItemId,
   normalizeTags,
@@ -733,6 +736,75 @@ describe("the document's second round (7acdeb3)", () => {
   it("a format character is shown as a visible escape where a string is shown", () => {
     expect(visibleEscapes("a\u200Eb\u202Ec\u200B")).toBe("a\\u{200E}b\\u{202E}c\\u{200B}");
     expect(visibleEscapes("plain \u00e9 text")).toBe("plain \u00e9 text");
+  });
+});
+
+describe("the web's rulings of 22 Dec 2026 (dropitx-io/dropitx 0b6067d), which both clients read alike", () => {
+  /** Rule 3 of section 5 since the seventh draft: U+180B to U+180F, U+17B4, U+17B5, U+2800, and U+FFF0 to U+FFFB. */
+  const RULE_3_SINCE_SEVENTH_DRAFT = [0x180e, 0x180f, 0x17b4, 0x17b5, 0x2800, ...Array.from({ length: 12 }, (_, i) => 0xfff0 + i)];
+  const char = (cp: number): string => String.fromCodePoint(cp);
+  const name = (cp: number): string => `U+${cp.toString(16).toUpperCase()}`;
+
+  it("a path with each character rule 3 names is not valid by rule 3, as the web judges it", () => {
+    for (const cp of RULE_3_SINCE_SEVENTH_DRAFT) {
+      expect(isValidPath(`notes/a${char(cp)}b.md`), name(cp)).toEqual({ valid: false, rule: 3, code: "forbidden-char" });
+    }
+    expect(notePathProblem("notes/a\u2800b.md")).toBe("A part of the path has a character that is not allowed in it (a control, format or invisible one).");
+    // Plain text is fine.
+    expect(isValidPath("notes/plan.md")).toEqual({ valid: true });
+  });
+
+  it("a title with each character rule 3 names is refused, as the web refuses it", () => {
+    for (const cp of RULE_3_SINCE_SEVENTH_DRAFT) {
+      expect(isValidTitle(`Plan ${char(cp)}`), name(cp)).toBe(false);
+      expect(titleProblem(`Plan ${char(cp)}`), name(cp)).toBe("The title has a character that is not allowed in it (a control, format or invisible one).");
+    }
+    expect(titleProblem("Plan")).toBeNull();
+  });
+
+  it("a tag has no character that rule 3 forbids, first, last, after the 50th and as the 100th: it is named `forbidden`, before the digits are counted", () => {
+    // The web's own list (lib/vault/note.test.mjs): every character of rule 3 that is also a tag character.
+    for (const cp of [0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180b, 0x180f, 0x3164, 0xfe0f, 0xe01ef, 0xffa0]) {
+      expect(isValidTag(`${char(cp)}work`), name(cp)).toEqual({ valid: false, code: "forbidden" });
+      expect(isValidTag(`work${char(cp)}`), name(cp)).toEqual({ valid: false, code: "forbidden" });
+      expect(isValidTag("k".repeat(50) + char(cp) + "k"), name(cp)).toEqual({ valid: false, code: "forbidden" });
+      expect(isValidTag("k".repeat(99) + char(cp)), name(cp)).toEqual({ valid: false, code: "forbidden" });
+    }
+    // A mark a reader cannot see is named before the all-digits rule.
+    expect(isValidTag("\u0661\u0662\u17b4")).toEqual({ valid: false, code: "forbidden" });
+    expect(isValidTag("\u0661\u0662\u0663")).toEqual({ valid: false, code: "all-digits" });
+    // A combining mark that NFC keeps is a fine tag, and so is a precomposed letter.
+    expect(isValidTag("\u05d0\u05b7x")).toEqual({ valid: true });
+    expect(isValidTag("d\u1ee5-\u00e9x")).toEqual({ valid: true });
+    // The blank braille and U+FFF0 are outside the tag charset anyway.
+    expect(isValidTag("a\u2800b")).toEqual({ valid: false, code: "charset" });
+    expect(isValidTag("a\ufff0b")).toEqual({ valid: false, code: "charset" });
+  });
+
+  it("a property key over 200 code points marks the note, and the key and its value stay", () => {
+    const long = "k".repeat(201);
+    const note = parseNote(withFrontMatter(`path: "plan.md"\n${SAVE_COUNT_KEY}: 1\n${long}: hello\n`, "\nbody"), ID);
+    expect(note.problems).toEqual(["property-key-too-long"]);
+    expect(note.marks).toEqual(["property-key-too-long"]);
+    expect(note.marked).toBe(true);
+    expect(note).toMatchObject({ path: "plan.md", unsorted: false, properties: { [long]: "hello" }, body: "\nbody" });
+    // 200 code points is the cap.
+    const exact = parseNote(withFrontMatter(`path: "plan.md"\n${SAVE_COUNT_KEY}: 1\n${"k".repeat(200)}: hello\n`, "\nbody"), ID);
+    expect(exact.problems).toEqual([]);
+    expect(exact.marked).toBe(false);
+  });
+
+  it("the cap counts code points, exempts exactly the keys of the format, and reads every entry", () => {
+    const A = "\u{1D400}"; // one code point, two UTF-16 units
+    const problemsOf = (lines: string): string[] => parseNote(withFrontMatter(`path: "plan.md"\n${SAVE_COUNT_KEY}: 1\n${lines}\n`), ID).problems;
+    expect(problemsOf(`${A.repeat(200)}: 1`)).toEqual([]); // 400 UTF-16 units are 200 code points
+    expect(problemsOf(`${A.repeat(201)}: 1`)).toEqual(["property-key-too-long"]);
+    expect(problemsOf(`dx${"k".repeat(300)}: 1`)).toEqual(["property-key-too-long"]); // no dash: a property
+    expect(problemsOf(`DX-${"k".repeat(300)}: 1`)).toEqual(["property-key-too-long"]); // upper case: a property
+    expect(problemsOf(`dx-${"k".repeat(300)}: 1`)).toEqual([]); // a key of the format
+    expect(problemsOf(`dx-future`.repeat(30) + ": 1")).toEqual([]); // a key of the format, not a user property
+    // The long key is the last of six entries, after other properties.
+    expect(problemsOf(`owner: Dana\nestimate: 3\nstatus: wip\ntags: [wip]\n${"k".repeat(201)}: 1`)).toEqual(["property-key-too-long"]);
   });
 });
 

@@ -27,11 +27,14 @@ import YAML from "yaml";
 import { type ItemMeta, validateItemMeta } from "../crypto/index.js";
 import { bodyTags, findLinks, foldCase, isLivePath, isValidTag, type Link, type LinkResolution, type LinkScan, MAX_SAVE_COUNT, type NoteProblem, parseSaveCount, pathMeetsRule7, prepareLivePaths, prepareRule7Index, type PreparedLivePaths, prepareTakenPaths, type SaveCountParse, samePath, type TagScan, type TagValidity } from "./web/index.js";
 import { resolveLink } from "./web/index.js";
+import { hasForbiddenPathChar, isForbiddenPathChar } from "./web/unicode.js";
 
 export {
   bodyTags,
   findLinks,
   foldCase,
+  hasForbiddenPathChar,
+  isForbiddenPathChar,
   isValidTag,
   isLivePath,
   MAX_SAVE_COUNT,
@@ -85,27 +88,6 @@ const UNSAFE_CHARACTER = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 
 /** A noncharacter: U+FDD0 to U+FDEF, and U+FFFE or U+FFFF of any plane. */
 const isNoncharacter = (point: number): boolean => (point >= 0xfdd0 && point <= 0xfdef) || (point & 0xffff) >= 0xfffe;
-
-/**
- * A character no path segment may hold (document, section 5, rule 3): a control, format,
- * separator or lone surrogate character, a noncharacter, a variation selector, U+034F,
- * a Mongolian variation selector, or a Hangul filler. A title forbids the same ones.
- */
-export function isForbiddenPathChar(character: string): boolean {
-  const point = character.codePointAt(0) ?? 0;
-  if (UNSAFE_CHARACTER.test(character)) return true;
-  if (isNoncharacter(point)) return true;
-  if (point >= 0xfe00 && point <= 0xfe0f) return true;
-  if (point >= 0xe0100 && point <= 0xe01ef) return true;
-  if (point === 0x34f) return true;
-  if (point >= 0x180b && point <= 0x180d) return true;
-  return point === 0x115f || point === 0x1160 || point === 0x3164 || point === 0xffa0;
-}
-
-function hasForbiddenPathChar(text: string): boolean {
-  for (const character of text) if (isForbiddenPathChar(character)) return true;
-  return false;
-}
 
 /** `\ / : * ? " < > | # [ ] ^`: they break a link, Markdown, or a file name on Windows. `^` is excluded there by the web. */
 const WINDOWS_CHARS = new Set("\\/:*?\"<>|#[]^".split(""));
@@ -234,8 +216,8 @@ export function isValidPath(path: string): PathValidity {
     if (bytes < 1 || bytes > MAX_SEGMENT_BYTES) return { valid: false, rule: 2, code: "segment-bytes" };
     if (hasWhitespaceEnds(segment)) return { valid: false, rule: 2, code: "edge-whitespace" };
     if (segment.startsWith(".")) return { valid: false, rule: 2, code: "dot-start" };
+    if (hasForbiddenPathChar(segment)) return { valid: false, rule: 3, code: "forbidden-char" };
     for (const character of segment) {
-      if (isForbiddenPathChar(character)) return { valid: false, rule: 3, code: "forbidden-char" };
       if (isWindowsReservedChar(character)) return { valid: false, rule: 4, code: "windows-char" };
     }
   }
@@ -333,9 +315,7 @@ export function titleProblem(title: string): string | null {
   const count = codePointCount(title);
   if (count > MAX_TITLE_CODE_POINTS) return `The title is over ${MAX_TITLE_CODE_POINTS} characters (${count}).`;
   if (hasWhitespaceEnds(title)) return "The title has whitespace at one of its ends.";
-  for (const character of title) {
-    if (isForbiddenPathChar(character)) return "The title has a character that is not allowed in it (a control, format or invisible one).";
-  }
+  if (hasForbiddenPathChar(title)) return "The title has a character that is not allowed in it (a control, format or invisible one).";
   return null;
 }
 
@@ -850,10 +830,10 @@ function editableDocument(block: string | null): ParsedDocument | null {
  * of the note is in the trash; the trash was full, so a change from the server was not
  * taken; and a conflict copy this machine keeps as a note that is not pushed.
  */
-export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "earlier-text-in-trash" | "trash-full" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "another-note" | "kept-not-pushed" | "saved-without-note-id";
+export type Mark = "no-front-matter" | "front-matter-unreadable" | "path-invalid" | "path-rule7" | "duplicate-path" | "meta-path-mismatch" | "save-count-invalid" | "property-key-too-long" | "refused-version" | "no-revision-to-replace" | "refused-version-ignored" | "left-for-next-run" | "replayed-version" | "earlier-text-in-trash" | "trash-full" | "back-after-delete" | "concurrent-edit" | "your-edit-is-a-conflict-copy" | "edited-here-after-delete-elsewhere" | "another-note" | "kept-not-pushed" | "saved-without-note-id";
 
 /** The problems that mark a note. */
-const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid"]);
+const MARKING: ReadonlySet<NoteProblem> = new Set<NoteProblem>(["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", "property-key-too-long"]);
 
 /** The marks of section 9 that a device keeps in its state for an item, in the order the section names them. */
 export const STATE_MARKS: readonly Mark[] = ["refused-version", "no-revision-to-replace", "refused-version-ignored", "left-for-next-run", "replayed-version", "earlier-text-in-trash", "trash-full", "back-after-delete", "concurrent-edit", "your-edit-is-a-conflict-copy", "edited-here-after-delete-elsewhere", "another-note"];
@@ -865,7 +845,7 @@ export const WAITING_MARKS: ReadonlySet<Mark> = new Set<Mark>(["left-for-next-ru
 export const OTHER_VERSION_MARKS: readonly Mark[] = ["refused-version", "refused-version-ignored", "left-for-next-run", "replayed-version", "concurrent-edit", "another-note"];
 
 /** The marks in the order the format names what they mean: section 8's rows, then section 9, then this package's own. */
-export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", ...STATE_MARKS, "kept-not-pushed", "saved-without-note-id"];
+export const MARKS: readonly Mark[] = ["no-front-matter", "front-matter-unreadable", "path-invalid", "path-rule7", "duplicate-path", "meta-path-mismatch", "save-count-invalid", "property-key-too-long", ...STATE_MARKS, "kept-not-pushed", "saved-without-note-id"];
 
 /** What a mark means, in words. */
 export const MARK_TEXT: Readonly<Record<Mark, string>> = {
@@ -876,6 +856,7 @@ export const MARK_TEXT: Readonly<Record<Mark, string>> = {
   "duplicate-path": "the same path as another note",
   "meta-path-mismatch": "a path that differs from the one in its container",
   "save-count-invalid": "no valid save count",
+  "property-key-too-long": "a property key over 200 code points",
   "refused-version": "a refused version on the server",
   "no-revision-to-replace": "a replace not sent, the server reporting no revision to send it from",
   "refused-version-ignored": "a refused version on the server, ignored after the delete: nothing is pushed over it",
@@ -988,6 +969,7 @@ export function readNoteText(text: string, id: string, options: NoteReadOptions 
   if (title === null && titleValue !== undefined) problems.push("title-invalid");
   const tagsValue = modelValue(model, "tags");
   if (tagsValue !== undefined && tagsAreDropped(tagsValue)) problems.push("tag-invalid");
+  if (model.entries.some((entry) => !isReservedKey(entry.key) && codePointCount(entry.key) > PROPERTY_KEY_MAX_CODE_POINTS)) problems.push("property-key-too-long");
   return {
     ok: true,
     text,

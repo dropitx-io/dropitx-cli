@@ -3,8 +3,8 @@
  * functions: every group of the file, one test per vector, with the web's own assertions
  * (lib/vault/vectors.test.mjs).
  *
- * The file is the web's own `lib/vault/vectors.json` at dropitx-io/dropitx `b7c41de`
- * (branch feat/vault-item-format-module), copied unchanged, and so is
+ * The file is the web's own `lib/vault/vectors.json` at dropitx-io/dropitx `3b6336b`
+ * (branch main), copied unchanged, and so is
  * `web-corpus.json` (`lib/vault/corpus-links-expected.json`): the 44 notes of the corpus
  * are part of the format, and their group here is that file. The two clients must agree
  * item for item, so a vector that fails here is a finding against this package: the code
