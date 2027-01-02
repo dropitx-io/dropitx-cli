@@ -445,6 +445,16 @@ async function vaultRoute(state: FakeApiState, req: RecordedRequest): Promise<St
   }
 
   const itemPath = /^\/api\/vaults\/([^/]+)\/items\/([^/]+)$/.exec(path);
+  if (itemPath && method === "GET") {
+    const no = refused(false);
+    if (no) return no;
+    const vault = state.vaults.get(itemPath[1]);
+    if (!vault) return json({ detail: { code: "vault_not_found" } }, 404);
+    const item = vault.items.get(itemPath[2]);
+    if (!item) return json({ detail: { code: "item_not_found" } }, 404);
+    return json(itemJson(item));
+  }
+
   if (itemPath && method === "PUT") {
     const no = refused(true) ?? write();
     if (no) return no;

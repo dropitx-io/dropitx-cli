@@ -1146,13 +1146,14 @@ describe("a full trash (section 9: at most 1,000 copies and 1 GiB)", () => {
   it("a restore brings the copy back, and still exits 1 naming the note the trash leaves behind", async () => {
     await api.seal(VAULT_1, note("a.md", "First."), { id: itemId(1) });
     await withKey(["get", "a.md"]);
-    fillTrash();
-    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", 2), { saveCount: 2 });
-    // The copy to bring back: a second note deleted on the server while the trash is full — the copy a delete leaves is written all the same.
+    // A second note deleted BEFORE the trash fills: its copy is in the trash.
     await api.seal(VAULT_1, note("b.md", "Later gone."), { id: itemId(2) });
     await withKey(["get", "b.md"]);
     api.tombstone(VAULT_1, itemId(2));
     await withKey(["pull"]);
+    await api.replace(VAULT_1, itemId(1), note("a.md", "Edited elsewhere.", 2), { saveCount: 2 });
+    fillTrash();
+    await withKey(["get", "a.md"]);
     // The restore brings its own copy back, but one note of the vault is still behind: the command did not leave every note in step, so it exits 1 and names it.
     const restored = await withKey(["restore", VAULT_1, itemId(2)]);
     expect(restored.code).toBe(1);

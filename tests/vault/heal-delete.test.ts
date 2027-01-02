@@ -187,7 +187,7 @@ describe("a delete that a stopped pull left half done, and the trash looked at b
   );
 
   it(
-    "road 2: a delete that met a read-only trash waits, and the trash writable again the next pull carries it out",
+    "road 2: a delete that met a read-only trash waits without holding the tombstone, marks trash-full, and the trash writable again the next pull re-reads and carries it out",
     async () => {
       if (asRoot) return; // Root writes a folder whatever its permissions.
       await seededVault();
@@ -195,9 +195,9 @@ describe("a delete that a stopped pull left half done, and the trash looked at b
       chmodSync(trashRoot(), 0o500);
       api.tombstone(VAULT_1, itemId(1));
       const refused = await cli(["vault", "pull", VAULT_1], { passphrase: true });
-      expect(refused.code).toBe(1);
-      expect(refused.stderr).toContain("EACCES");
-      expect(heldTombstone(itemId(1))).toBe(true);
+      expect(refused.code).toBe(0);
+      // W11: tombstone is NOT held when trash cannot take the copy; live note stays accepted, marked trash-full, and queued for re-read.
+      expect(heldTombstone(itemId(1))).toBe(false);
       expect(noteIsLive(itemId(1))).toBe(true);
       chmodSync(trashRoot(), 0o700);
       const again = await cli(["vault", "pull", VAULT_1], { passphrase: true });
@@ -212,16 +212,18 @@ describe("a delete that a stopped pull left half done, and the trash looked at b
   );
 
   it(
-    "road 3: a run stopped right after it held the tombstone, and the next pull carries the delete out",
+    "road 3: a run killed after holding a tombstone (legacy crash state) is healed by the next pull",
     async () => {
       await seededVault();
       api.tombstone(VAULT_1, itemId(1));
-      const killed = await killedPull(itemId(1));
-      expect(killed.signal).toBe("SIGKILL");
+      // Simulate an older build or crash that wrote the tombstone file before removing accepted.
+      const tomb = api.state.vaults.get(VAULT_1)!.items.get(itemId(1))!;
+      writeFileSync(heldFile(itemId(1)), JSON.stringify({ id: tomb.id, revision: tomb.revision, seq: tomb.seq, deleted: true }));
       expect(heldTombstone(itemId(1))).toBe(true);
       expect(noteIsLive(itemId(1))).toBe(true);
       const again = await cli(["vault", "pull", VAULT_1], { passphrase: true });
       expect(again.code).toBe(0);
+      expect(again.stdout).toContain("1 deleted");
       expect(noteIsLive(itemId(1))).toBe(false);
       expect(trashCopiesOf(itemId(1))).toHaveLength(1);
       expect(trashCopiesOf(itemId(1))[0]?.why).toBe("delete");
@@ -230,12 +232,12 @@ describe("a delete that a stopped pull left half done, and the trash looked at b
   );
 
   it(
-    "road 3: a run stopped right after it held the tombstone, and vault get with the key carries the delete out",
+    "road 3: a run killed after holding a tombstone (legacy crash state) is healed by vault get with the key",
     async () => {
       await seededVault();
       api.tombstone(VAULT_1, itemId(2));
-      const killed = await killedPull(itemId(2));
-      expect(killed.signal).toBe("SIGKILL");
+      const tomb = api.state.vaults.get(VAULT_1)!.items.get(itemId(2))!;
+      writeFileSync(heldFile(itemId(2)), JSON.stringify({ id: tomb.id, revision: tomb.revision, seq: tomb.seq, deleted: true }));
       expect(heldTombstone(itemId(2))).toBe(true);
       expect(noteIsLive(itemId(2))).toBe(true);
       const read = await cli(["vault", "get", VAULT_1, "notes/beta.md"], { passphrase: true });
@@ -249,15 +251,12 @@ describe("a delete that a stopped pull left half done, and the trash looked at b
   );
 
   it(
-    "the healed delete remembers the container it had, and a replay of that container does not bring the note back",
+    "a delete remembers the container it had, and a replay of that container does not bring the note back",
     async () => {
       await seededVault();
       api.tombstone(VAULT_1, itemId(1));
-      const killed = await killedPull(itemId(1));
-      expect(killed.signal).toBe("SIGKILL");
-      expect(heldTombstone(itemId(1))).toBe(true);
-      const healed = await cli(["vault", "pull", VAULT_1], { passphrase: true });
-      expect(healed.code).toBe(0);
+      const pulled = await cli(["vault", "pull", VAULT_1], { passphrase: true });
+      expect(pulled.code).toBe(0);
       expect(noteIsLive(itemId(1))).toBe(false);
       const copies = trashCopiesOf(itemId(1));
       expect(copies).toHaveLength(1);

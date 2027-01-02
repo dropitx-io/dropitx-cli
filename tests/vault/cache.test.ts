@@ -167,6 +167,22 @@ describe("state", () => {
     }
   });
 
+  it("`refetch`: absent when none are waiting, keeps id->timestamp map, drops empty map, and refuses bad shapes", () => {
+    const base = { v: 2 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
+    const since = "2027-01-03T00:00:00.000Z";
+    cache.saveState({ ...base, refetch: { [itemId(1)]: since } });
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).refetch).toEqual({ [itemId(1)]: since });
+    expect(cache.state().refetch).toEqual({ [itemId(1)]: since });
+    cache.saveState({ ...base, refetch: {} });
+    expect(JSON.parse(readFileSync(join(vaultDir(VAULT_1), "state.json"), "utf8")).refetch).toBeUndefined();
+    expect(cache.state().refetch).toBeUndefined();
+    for (const bad of ["x", [itemId(1)], { "../x": since }, { [itemId(1)]: "not-a-date" }]) {
+      expect(() => cache.saveState({ ...base, refetch: bad } as never), JSON.stringify(bad)).toThrow(CacheError);
+      writeFileSync(join(vaultDir(VAULT_1), "state.json"), JSON.stringify({ ...base, refetch: bad }));
+      expect(() => cache.state(), JSON.stringify(bad)).toThrow(CacheError);
+    }
+  });
+
   it("`write_hold_until`: absent when none is set, kept when valid ISO timestamp, and refused for bad shapes", () => {
     const base = { v: 2 as const, vault_id: VAULT_1, cursor: 0, pulled_at: null, outbox: [], counts: {}, containers: {}, marks: {} };
     cache.saveState(base);
@@ -488,11 +504,11 @@ describe("the trash", () => {
     expect(cache.addTrashCopy(over, "delete", day(0), { bounds: false })).toBe("written");
   }, 60_000);
 
-  it("a write that fails throws: the copy is not there, no temp file is left, and nothing that needed it may go on", () => {
+  it("a write that fails answers failed: the copy is not there, no temp file is left, and nothing that needed it may go on", () => {
     // Where the copy would go, something else is: its path is taken by a folder.
     mkdirSync(join(trashDir(), itemId(1), `${hashOf(first)}.json`), { recursive: true });
     writeFileSync(join(trashDir(), itemId(1), `${hashOf(first)}.json`, "taken"), "");
-    expect(() => cache.addTrashCopy(first, "delete", day(0))).toThrow();
+    expect(cache.addTrashCopy(first, "delete", day(0))).toBe("failed");
     expect(existsSync(join(trashDir(), itemId(1), `${hashOf(second)}.json`))).toBe(false);
     expect(readdirSync(trashDir(), { recursive: true, encoding: "utf8" }).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
